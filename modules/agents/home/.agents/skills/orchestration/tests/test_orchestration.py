@@ -162,6 +162,7 @@ class ResourceWatchTests(unittest.TestCase):
         *,
         extra_runs: list[tuple[str, int, str, str, str | None]] = (),
         archived_ids: set[str] = frozenset(),
+        settled_ids: set[str] = frozenset(),
     ) -> None:
         db = self.home / ".t3/userdata/statev2.sqlite"
         db.parent.mkdir(parents=True, exist_ok=True)
@@ -178,6 +179,8 @@ class ResourceWatchTests(unittest.TestCase):
             payload: dict[str, object] = {"lineage": {"relationshipToParent": "subagent", "parentThreadId": parent_id}}
             if wt is not None:
                 payload["worktreePath"] = wt
+            if tid in settled_ids:
+                payload["settledAt"] = updated_at
             archived_at = "2026-11-26T00:00:00Z" if tid in archived_ids else None
             completed_at = updated_at if status not in ("running", "starting", "preparing", "queued") else None
             conn.execute(
@@ -348,12 +351,18 @@ class ResourceWatchTests(unittest.TestCase):
         self.assertEqual(snap_proc.returncode, 0, snap_proc.stderr)
         self.assertTrue(json.loads(snap_proc.stdout)["ok"])
 
-        # Missing webhook env var, missing webhook file, conflicting flags, and --interval <= 0 must fail cleanly.
+        # Missing webhook env var, missing webhook file, conflicting flags, and invalid thresholds must fail cleanly.
         for bad_args in (
             ["watch", "--home", str(self.home), "--webhook-env", "ORCH_UNSET_TEST_VAR"],
             ["watch", "--home", str(self.home), "--webhook-file", str(self.home / "nope")],
             ["watch", "--home", str(self.home), "--webhook-env", "A", "--webhook-file", str(self.home / "b")],
             ["watch", "--home", str(self.home), "--interval", "0"],
+            ["snapshot", "--home", str(self.home), "--max-review-rounds", "-1"],
+            ["snapshot", "--home", str(self.home), "--max-builder-runs", "-1"],
+            ["snapshot", "--home", str(self.home), "--max-diff-lines", "-1"],
+            ["snapshot", "--home", str(self.home), "--lookback-hours", "-1"],
+            ["snapshot", "--home", str(self.home), "--base-ref", "invalid-nonexistent-ref"],
+            ["snapshot", "--home", str(self.home), "--path", str(self.home / "missing-dir"), "--base-ref", "invalid-nonexistent-ref"],
         ):
             proc = subprocess.run(
                 [sys.executable, "-I", "-B", str(SCRIPTS / "resource_watch.py"), *bad_args],
@@ -364,6 +373,275 @@ class ResourceWatchTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 2, bad_args)
+
+    def test_loop_anomalies_breaches_and_shared_classification_parity(self):
+        ts = "2026-11-28T12:00:00Z"
+        settled = {f"thread:delegated-task:cmd%3Adelegate-task%3Aorch-old-99-review-r{i}" for i in range(1, 8)}
+        # R6: Persist an explicit `role: research` launch with a non-keyword title ("Survey codec options").
+        model_guard._record_declared_launch_roles({
+            "tool_name": "mcp__t3-code__delegate_task",
+            "parent_thread_id": "parent-a",
+            "tool_input": {
+                "clientRequestId": "survey-codec",
+                "title": "Survey codec options",
+                "role": "research",
+                "task": "Compare candidate decoders.",
+            },
+        }, home=self.home)
+        rows = [
+            # R2: Active runaway loop on #42 split across custom IDs, mid-loop descriptive title ("resource guard"),
+            # a renamed refresh ID, and generated UUIDs — all must collapse into ONE `#42` loop.
+            ("thread:delegated-task:cmd%3Adelegate-task%3Apr42-review-r1", "Review #42 R1: check", None, "parent-a", "completed", ts, ts),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Apr42-review-r2", "Review #42 resource guard R2", None, "parent-a", "completed", ts, ts),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Apr42-refresh-review", "Review #42 R3: refresh", None, "parent-a", "completed", ts, ts),
+            ("thread:delegated-task:cmd%3Adelegate-task%3A11111111-2222-3333-4444-555555555551", "Review #42 resource guard R4", None, "parent-a", "completed", ts, ts),
+            ("thread:delegated-task:cmd%3Adelegate-task%3A11111111-2222-3333-4444-555555555552", "Review #42 R5: uuid", None, "parent-a", "completed", ts, ts),
+            ("thread:delegated-task:cmd%3Adelegate-task%3A11111111-2222-3333-4444-555555555553", "Review #42 R6: uuid", None, "parent-a", "completed", ts, ts),
+            # R4: Completed R5 on #89 followed by a failed retry run (ordinal 2) must still retain all 5 rounds!
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Apr89-review-r{i}",
+               f"Review #89 R{i}", None, "parent-a", "completed", ts, ts)
+              for i in range(1, 6)],
+            # Explicit distinct waves on #77 must stay separate (3 rounds each -> below warn threshold 4).
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Aorch-77-wa-review-r{i}",
+               f"Review #77 Wave A R{i}", None, "parent-a", "completed", ts, ts)
+              for i in range(1, 4)],
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Aorch-77-wb-review-r{i}",
+               f"Review #77 Wave B R{i}", None, "parent-a", "completed", ts, ts)
+              for i in range(1, 4)],
+            # Historical settled R7 loop on #99: visible in anomalies, NOT an active breach.
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Aorch-old-99-review-r{i}",
+               f"Review #99 R{i}: old", None, "parent-a", "completed", ts, ts)
+              for i in range(1, 8)],
+            # Active bloated builder (6 runs) vs healthy 2-run builder vs 6-run named research
+            # vs 6-run declared-role research ("Survey codec options", R6) vs fix-adversary builder.
+            ("thread:delegated-task:cmd%3Adelegate-task%3Aworker-42", "Implement #42", "/tmp/w42", "parent-a", "completed", ts, ts),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Aworker-ok", "Implement #10", "/tmp/w10", "parent-a", "completed", ts, ts),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Aresearch-codec", "Research codec options", None, "parent-a", "completed", ts, ts),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Asurvey-codec", "Survey codec options", None, "parent-a", "completed", ts, ts),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Afix-42-adversary-findings", "Fix #42 adversary findings", "/tmp/w42f", "parent-a", "completed", ts, ts),
+        ]
+        extra = [
+            *[("thread:delegated-task:cmd%3Adelegate-task%3Aworker-42", i, "completed", ts, ts) for i in range(2, 7)],
+            *[("thread:delegated-task:cmd%3Adelegate-task%3Aresearch-codec", i, "completed", ts, ts) for i in range(2, 7)],
+            *[("thread:delegated-task:cmd%3Adelegate-task%3Asurvey-codec", i, "completed", ts, ts) for i in range(2, 7)],
+            ("thread:delegated-task:cmd%3Adelegate-task%3Apr89-review-r5", 2, "failed", ts, ts),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Aworker-ok", 2, "completed", ts, ts),
+        ]
+        self._seed_statev2(rows, extra_runs=extra, settled_ids=settled)
+        now_ts = resource_watch._parse_iso_ts("2026-11-28T12:30:00Z")
+        anomalies = resource_watch.loop_anomalies(self.home, parent_thread="parent-a", now_ts=now_ts)
+        loop_keys = {(item["loop_key"], item["rounds"], item["active"]) for item in anomalies["review_loops"]}
+        self.assertEqual(loop_keys, {("#42", 6, True), ("#89", 5, True), ("#99", 7, False)})
+        self.assertEqual(len(anomalies["bloated_builders"]), 1)
+        self.assertEqual(anomalies["bloated_builders"][0]["slug"], "worker-42")
+        self.assertEqual(anomalies["bloated_builders"][0]["completed_runs"], 6)
+
+        healthy = {"mem_avail_gib": 32.0, "root_free_gib": 50.0, "workspace_free_gib": 50.0, "shm_free_gib": 20.0, "shm_total_gib": 32.0}
+        breaches = resource_watch.evaluate_breaches(healthy, anomalies=anomalies)
+        self.assertEqual(breaches, [
+            "review_loop:#42:review:6r>5r",
+            "bloated_builder:worker-42:6runs>=6",
+        ])
+
+        # Guard and watcher share identical loop key & role classification helpers from model_guard.
+        self.assertEqual(
+            resource_watch._review_loop_key("pr42-refresh-review", "Review #42 resource guard"),
+            model_guard.canonical_loop_key("pr42-review-r1", "Review #42 R1"),
+        )
+        self.assertEqual(
+            model_guard.canonical_loop_key("", "Review #42 (Wave A)"),
+            model_guard.canonical_loop_key("", "Review #42 Wave A"),
+        )
+        self.assertEqual(model_guard.classify_thread_role("fix-42-adversary-findings", "Fix #42 adversary findings"), "builder")
+        self.assertEqual(model_guard.classify_thread_role("research-codec", "Research codec options"), "research")
+
+        # R11: A shared-slug review with an unnumbered title must NOT merge conflicting explicit targets (#42 vs #43),
+        # and guard + watchdog must report exact round-count parity on the same fixture.
+        with tempfile.TemporaryDirectory(prefix="orch-r11-") as r11_td:
+            r11_home = Path(r11_td)
+            old_home = self.home
+            self.home = r11_home
+            try:
+                self._seed_statev2([
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Ashared-review-r1", "Review #42 R1", None, "p-r11", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Ashared-review-r2", "Review #42 R2", None, "p-r11", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Ashared-review-r3", "Review #42 R3", None, "p-r11", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Ashared-review-r4", "Review #43 R1", None, "p-r11", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Ashared-review-r5", "Review #43 R2", None, "p-r11", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Ashared-review-bridge", "Code Review", None, "p-r11", "completed", ts, ts),
+                ])
+            finally:
+                self.home = old_home
+            r11_anom = resource_watch.loop_anomalies(
+                r11_home, parent_thread="p-r11", warn_review_rounds=1, now_ts=now_ts,
+            )
+            by_key = {item["loop_key"]: item["rounds"] for item in r11_anom["review_loops"]}
+            self.assertEqual(by_key, {"#42": 4, "#43": 3})
+            self.assertEqual(resource_watch.evaluate_breaches(healthy, anomalies=r11_anom), [])
+            # Exact parity with model_guard._review_rounds_in_statev2.
+            g42_n, g42_u = model_guard._review_rounds_in_statev2(
+                r11_home, parent_thread="p-r11", title_key="#42", slug_key="shared", lane="review", now_ts=now_ts,
+            )
+            g43_n, g43_u = model_guard._review_rounds_in_statev2(
+                r11_home, parent_thread="p-r11", title_key="#43", slug_key="shared", lane="review", now_ts=now_ts,
+            )
+            self.assertEqual(model_guard.effective_review_rounds(g42_n, g42_u), by_key["#42"])
+            self.assertEqual(model_guard.effective_review_rounds(g43_n, g43_u), by_key["#43"])
+
+        # R11 (free-text non-transitive parity): Five free-text rounds chained via alternating slugs/titles
+        # or a titleless shared-slug bridge must NOT join transitively; guard and watchdog must match exactly.
+        with tempfile.TemporaryDirectory(prefix="orch-r11-ft-") as ft_td:
+            ft_home = Path(ft_td)
+            old_home = self.home
+            self.home = ft_home
+            try:
+                self._seed_statev2([
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aslug1-review-a", "Review alpha", None, "p-ft", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aslug2-review-a", "Review alpha", None, "p-ft", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aslug2-review-b", "Review beta", None, "p-ft", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aslug3-review-b", "Review beta", None, "p-ft", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aslug3-review-c", "Review gamma", None, "p-ft", "completed", ts, ts),
+                    # Titleless shared-slug bridge between free-text loops auth and billing must not merge them.
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Asharedft-review-a1", "Review auth", None, "p-ft2", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Asharedft-review-a2", "Review auth", None, "p-ft2", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Asharedft-review-b1", "Review billing", None, "p-ft2", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Asharedft-review-b2", "Review billing", None, "p-ft2", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Asharedft-review-bridge", "Code Review", None, "p-ft2", "completed", ts, ts),
+                ])
+            finally:
+                self.home = old_home
+            ft_anom = resource_watch.loop_anomalies(
+                ft_home, parent_thread="p-ft", warn_review_rounds=1, now_ts=now_ts,
+            )
+            ft_by_key = {item["loop_key"]: item["rounds"] for item in ft_anom["review_loops"]}
+            self.assertEqual(ft_by_key, {"alpha": 2, "beta": 2, "gamma": 1})
+            for tkey, skey in (("alpha", "slug1"), ("beta", "slug2"), ("gamma", "slug3")):
+                gn, gu = model_guard._review_rounds_in_statev2(
+                    ft_home, parent_thread="p-ft", title_key=tkey, slug_key=skey, lane="review", now_ts=now_ts,
+                )
+                self.assertEqual(model_guard.effective_review_rounds(gn, gu), ft_by_key[tkey], tkey)
+
+            ft2_anom = resource_watch.loop_anomalies(
+                ft_home, parent_thread="p-ft2", warn_review_rounds=1, now_ts=now_ts,
+            )
+            ft2_by_key = {item["loop_key"]: item["rounds"] for item in ft2_anom["review_loops"]}
+            self.assertEqual(ft2_by_key, {"auth": 3, "billing": 3})
+            for tkey in ("auth", "billing"):
+                gn, gu = model_guard._review_rounds_in_statev2(
+                    ft_home, parent_thread="p-ft2", title_key=tkey, slug_key="sharedft", lane="review", now_ts=now_ts,
+                )
+                self.assertEqual(model_guard.effective_review_rounds(gn, gu), ft2_by_key[tkey], tkey)
+
+            # R11 (slug-independent parity on titled loops): Two `Review auth` threads under different slugs
+            # plus four title-less threads matching one slug must count 6 in BOTH watchdog AND guard regardless of slug!
+            with tempfile.TemporaryDirectory(prefix="orch-r11-slugs-") as s_td:
+                s_home = Path(s_td)
+                old_home2 = self.home
+                self.home = s_home
+                try:
+                    self._seed_statev2([
+                        ("thread:delegated-task:cmd%3Adelegate-task%3Aalpha-review-1", "Review auth", None, "p-sl", "completed", ts, ts),
+                        ("thread:delegated-task:cmd%3Adelegate-task%3Abeta-review-1", "Review auth", None, "p-sl", "completed", ts, ts),
+                        *[(f"thread:delegated-task:cmd%3Adelegate-task%3Abeta-review-{i}", "Code Review", None, "p-sl", "completed", ts, ts)
+                          for i in range(2, 6)],
+                    ])
+                finally:
+                    self.home = old_home2
+                s_anom = resource_watch.loop_anomalies(
+                    s_home, parent_thread="p-sl", warn_review_rounds=1, now_ts=now_ts,
+                )
+                s_by_key = {item["loop_key"]: item["rounds"] for item in s_anom["review_loops"]}
+                self.assertEqual(s_by_key, {"auth": 6})
+                for probe_slug in ("alpha", "beta", None):
+                    gn, gu = model_guard._review_rounds_in_statev2(
+                        s_home, parent_thread="p-sl", title_key="auth", slug_key=probe_slug, lane="review", now_ts=now_ts,
+                    )
+                    self.assertEqual(model_guard.effective_review_rounds(gn, gu), 6, probe_slug)
+
+    def test_worktree_diff_anomalies_handles_trunk_staged_explicit_base_active_priority_and_rotation(self):
+        git_id = ["-c", "user.name=t", "-c", "user.email=t@e"]
+
+        # R7: Local repo with non-standard default branch `trunk`, no remote.
+        # An invalid explicit base must fail even when only the primary worktree exists.
+        repo = self.home / "repo-trunk"
+        wt = self.home / "wt-staged"
+        subprocess.run(["git", "init", "-q", "-b", "trunk", str(repo)], check=True)
+        (repo / "base.txt").write_text("seed\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), *git_id, "add", "base.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), *git_id, "commit", "-qm", "init"], check=True)
+        with self.assertRaises(ValueError):
+            resource_watch.worktree_diff_anomalies(repo, max_diff_lines=10, base_ref="nonexistent-ref")
+        self.assertEqual(resource_watch.worktree_diff_anomalies(repo, max_diff_lines=10, base_ref="trunk"), [])
+
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "feat/staged", str(wt)], check=True)
+        (wt / "staged.txt").write_text("line\n" * 25, encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt), "add", "staged.txt"], check=True)
+
+        flagged = resource_watch.worktree_diff_anomalies(repo, max_diff_lines=10)
+        self.assertEqual(len(flagged), 1)
+        self.assertEqual(flagged[0]["branch"], "feat/staged")
+        self.assertEqual(flagged[0]["changed_lines"], 25)
+        self.assertEqual(resource_watch.worktree_diff_anomalies(repo, max_diff_lines=10, base_ref="trunk")[0]["changed_lines"], 25)
+        with self.assertRaises(ValueError):
+            resource_watch.worktree_diff_anomalies(repo, max_diff_lines=10, base_ref="nonexistent-ref")
+        self.assertEqual(resource_watch.worktree_diff_anomalies(repo, max_diff_lines=100), [])
+        self.assertEqual(resource_watch.worktree_diff_anomalies(repo, max_diff_lines=0), [])
+
+        # R8: 21 secondary worktrees where ONLY the 21st (explicitly backdated!) exceeds the limit.
+        wts: list[Path] = [wt]
+        for idx in range(2, 22):
+            p = self.home / f"wt-{idx:02d}"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", f"feat/wt-{idx:02d}", str(p)], check=True)
+            wts.append(p)
+        wt21 = wts[-1]
+        # Clean the first staged wt so ONLY the 21st worktree is over the limit.
+        subprocess.run(["git", "-C", str(wt), "reset", "-q", "--hard", "HEAD"], check=True)
+        (wt21 / "overflow.txt").write_text("x\n" * 25, encoding="utf-8")
+        subprocess.run(["git", "-C", str(wt21), *git_id, "add", "overflow.txt"], check=True)
+        subprocess.run(["git", "-C", str(wt21), *git_id, "commit", "-qm", "big"], check=True)
+        # Backdate wt21 so it sits last by mtime, proving both active prioritization and bounded rotation reach it.
+        old_ns = 1_000_000_000_000_000_000
+        os.utime(wt21, ns=(old_ns, old_ns))
+        gitdir = Path((wt21 / ".git").read_text(encoding="utf-8").split(":", 1)[1].strip())
+        for fname in ("HEAD", "index"):
+            if (gitdir / fname).exists():
+                os.utime(gitdir / fname, ns=(old_ns, old_ns))
+
+        # Active worktree prioritization catches wt21 on the very first bounded scan.
+        pri = resource_watch.worktree_diff_anomalies(
+            repo, max_diff_lines=10, active_worktrees={wt21}, max_worktrees=5, scan_offset=0,
+        )
+        self.assertEqual([item["branch"] for item in pri], ["feat/wt-21"])
+
+        # R8: Even when 20 active delegates fill the 20-worktree scan budget, reserved rotation capacity
+        # still inspects the inactive 21st worktree instead of starving it forever.
+        ts = "2026-11-28T12:00:00Z"
+        self._seed_statev2([
+            (f"thread:delegated-task:cmd%3Adelegate-task%3Aw-{idx}", f"Implement #{idx}", str(p), "parent-w", "running", ts, ts)
+            for idx, p in enumerate(wts[:20], start=1)
+        ])
+        healthy = {"mem_avail_gib": 32.0, "root_free_gib": 50.0, "workspace_free_gib": 50.0, "shm_free_gib": 20.0, "shm_total_gib": 32.0}
+        clock = [0.0]
+
+        def advance(dt: float) -> None:
+            clock[0] += dt
+
+        with patch.object(resource_watch, "host_resources", return_value=healthy), \
+             patch("sys.stdout", new_callable=io.StringIO) as buf:
+            code = resource_watch.run_watch(
+                self.home,
+                workspace_path=repo,
+                max_diff_lines=10,
+                max_worktrees=20,
+                interval_s=60.0,
+                max_minutes=10.0,
+                once_on_breach=True,
+                sleep_fn=advance,
+                monotonic_fn=lambda: clock[0],
+            )
+        self.assertEqual(code, 2)
+        emitted = json.loads(buf.getvalue())
+        self.assertIn("large_worktree_diff:feat/wt-21:25>10", emitted["breaches"])
 
 
 if __name__ == "__main__":
