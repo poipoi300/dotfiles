@@ -1,0 +1,9 @@
+[Unit]
+Description=Sync shared ~/.agents skills, roles, and hooks from dotfiles
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=%h/.agents/launch.py
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if [ -d "$HOME/.config/arcus/.git" ]; then git -C "$HOME/.config/arcus" pull --ff-only || true; fi; python3 -I -B "$HOME/.agents/launch.py" sync'

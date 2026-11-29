@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Idempotent bootstrap for headless Ubuntu/Debian T3 Code compute worker VMs.
+# Installs the T3 Code CLI (default nightly train) and runs `t3 up --lan --connect`.
+set -euo pipefail
+
+CHANNEL="${T3CODE_CHANNEL:-nightly}"
+
+mkdir -p "$HOME/.local/bin" "$HOME/src"
+
+if ! command -v t3 >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/t3" ]]; then
+  echo "==> Installing T3 Code CLI (channel=${CHANNEL})..."
+  tmp="$(mktemp)"
+  trap 'rm -f "$tmp"' EXIT
+  curl -fsSL "https://t3.codes/install.sh" -o "$tmp"
+  T3CODE_CHANNEL="$CHANNEL" sh "$tmp"
+fi
+
+if [[ -f "$HOME/.agents/launch.py" ]]; then
+  echo "==> Syncing ~/.agents..."
+  python3 -I -B "$HOME/.agents/launch.py" sync || true
+fi
+
+echo "==> T3 Code CLI ready: $("$HOME/.local/bin/t3" --version)"
+echo "Next steps:"
+echo "  1. Enable remote access & service: t3 up --lan --connect"
+echo "  2. Protect server from agent OOM:  t3 service protect"
+echo "  3. Mint pairing link/QR for phone: t3 pair"

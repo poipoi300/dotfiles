@@ -1,0 +1,11 @@
+description = "Headless Debian/Ubuntu server base CLI and build tools"
+category    = "server"
+
+[packages]
+apt = [
+  "ca-certificates", "curl", "git", "gh", "jq", "unzip",
+  "ripgrep", "fd-find", "htop", "btop", "tmux", "rsync",
+  "openssh-client", "build-essential", "pkg-config", "libssl-dev",
+  "clang", "lld", "cmake", "sccache", "python3", "python3-venv",
+  "wireguard-tools",
+]

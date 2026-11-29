@@ -1,0 +1,2 @@
+# Headless Debian/Ubuntu T3 Code build and agent compute worker (TrueNAS blade VMs).
+modules = ["server-base", "agents", "t3-worker"]

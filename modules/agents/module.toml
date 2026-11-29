@@ -11,6 +11,7 @@ links = { ".claude/CLAUDE.md" = ".agents/AGENTS.md", ".claude/RTK.md" = ".agents
 # nodejs/npm: `npx -y <pkg>` MCP servers; uv: `uvx` MCP servers; graphviz: lays out the
 # statechart skill's charts.
 pacman = ["python", "python-yaml", "python-tomlkit", "nodejs", "npm", "uv", "graphviz"]
+apt    = ["python3", "python3-yaml", "python3-tomlkit", "nodejs", "npm", "graphviz"]
 # openai-codex-bin comes from the dev module; Claude Code is its native install (dev README);
 # agy (antigravity-cli) and grok (grok-build) come from the ai module.
 # tla-tools: TLC (tla2tools.jar 1.7.4, the version the statechart skill pins) for that skill.
