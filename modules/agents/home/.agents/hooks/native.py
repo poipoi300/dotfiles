@@ -47,6 +47,7 @@ GROK_TOOLS = {
 ANTIGRAVITY_TOOLS = {
     "run_command": "Bash",
     "invoke_subagent": "invoke_subagent",
+    "send_message": "send_message",
     "mcp_t3-code_delegate_task": "mcp__t3-code__delegate_task",
     "mcp_t3-code_t3_thread_launch": "mcp__t3-code__t3_thread_launch",
     "mcp_t3-code_create_threads": "mcp__t3-code__create_threads",
@@ -90,6 +91,7 @@ def canonical(provider: str, payload: dict) -> dict:
     result = {"hook_event_name": payload.get("hookEventName"), "cwd": payload.get("cwd"),
               "session_id": payload.get("conversationId"), "model_name": payload.get("modelName"),
               "transcript_path": payload.get("transcriptPath"),
+              "tool_use_id": call.get("id"),
               "last_user_input": payload.get("lastUserInput")}
     if tool == "Bash":
         result.update(tool_name=tool, tool_input={"command": arguments.get("CommandLine")},

@@ -325,6 +325,54 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(denied_send["decision"], "deny")
         self.assertIn("fresh delegate_task", denied_send["reason"])
 
+        # Antigravity native send_message enforces the 5-round cap on spawned reviewer subagents,
+        # while ignoring failed TOOL_RESPONSE status=ERROR turns so a retry of round 5 succeeds (R12).
+        with tempfile.TemporaryDirectory(prefix="agy-rev-cont-") as td:
+            home = Path(td)
+            tr = home / "transcript.jsonl"
+            steps = [
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"id": "c1", "name": "invoke_subagent", "arguments": {
+                        "TypeName": "reviewer", "Role": "Review #42 R1", "Prompt": "Review #42.",
+                    }}
+                ]},
+                {"step_index": 2, "type": "TOOL_RESPONSE", "tool_call_id": "c1",
+                 "content": '{"conversationId": "conv-rev-42"}'},
+            ]
+            for idx in range(2, 5):  # turns 2, 3, 4 succeed (4 successful turns total)
+                steps.append({"step_index": idx * 2, "type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"id": f"m{idx}", "name": "send_message", "arguments": {
+                        "Recipient": "conv-rev-42", "Message": f"Re-review round {idx}.",
+                    }}
+                ]})
+                steps.append({"step_index": idx * 2 + 1, "type": "TOOL_RESPONSE", "tool_call_id": f"m{idx}", "content": "ok"})
+            # Round 5 attempt fails with TOOL_RESPONSE status=ERROR -> must NOT count against cap!
+            steps.append({"step_index": 10, "type": "PLANNER_RESPONSE", "tool_calls": [
+                {"id": "m5_err", "name": "send_message", "arguments": {
+                    "Recipient": "conv-rev-42", "Message": "Re-review round 5.",
+                }}
+            ]})
+            steps.append({"step_index": 11, "type": "TOOL_RESPONSE", "tool_call_id": "m5_err",
+                          "status": "ERROR", "content": "transient timeout"})
+            tr.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+            with patch.object(Path, "home", return_value=home):
+                retry_r5 = {**antigravity("send_message", {"Recipient": "conv-rev-42", "Message": "Retry round 5."}),
+                            "transcriptPath": str(tr)}
+                self.assertEqual(native.dispatch("antigravity", retry_r5), {})
+                # Once round 5 succeeds, round 6 is denied.
+                steps.append({"step_index": 12, "type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"id": "m5_ok", "name": "send_message", "arguments": {
+                        "Recipient": "conv-rev-42", "Message": "Retry round 5.",
+                    }}
+                ]})
+                steps.append({"step_index": 13, "type": "TOOL_RESPONSE", "tool_call_id": "m5_ok", "content": "ok"})
+                tr.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+                cont = {**antigravity("send_message", {"Recipient": "conv-rev-42", "Message": "Verify R5 fixes."}),
+                        "transcriptPath": str(tr)}
+                denied_cont = native.dispatch("antigravity", cont)
+                self.assertEqual(denied_cont["decision"], "deny")
+                self.assertIn("[extend-review:", denied_cont["reason"])
+
 
 class RegistrationTests(unittest.TestCase):
     def setUp(self):
@@ -483,7 +531,7 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(config["lint"], other["lint"])
         entry = config[register.ANTIGRAVITY_HOOK]
         self.assertEqual([group["matcher"] for group in entry["PreToolUse"]], [
-            "run_command", "invoke_subagent", "mcp_t3-code_delegate_task",
+            "run_command", "invoke_subagent", "send_message", "mcp_t3-code_delegate_task",
             "mcp_t3-code_t3_thread_launch", "mcp_t3-code_create_threads",
             "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_configure",
         ])

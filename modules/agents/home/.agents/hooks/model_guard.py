@@ -10,15 +10,21 @@ Enforces model-agnostic checks without hardcoding model version slugs:
 7. Block Antigravity subagents from inheriting a non-Gemini third-party (`3p`) pool model.
 8. Require an explicit `[ultra: <reason>]` opt-in when delegating to an ultra-tier model
    (blended token rate >= 3x the provider's standard tier in live local rate metadata).
+9. Enforce review-round caps (default 5 per loop/lane) and delegated builder follow-up turn caps
+   (default 6 completed runs via `t3_thread_send`) unless explicitly opted in with
+   `[extend-review: <reason>]` / `[extend-builder: <reason>]`.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sqlite3
 import sys
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -35,18 +41,32 @@ FORK_CONTEXT_LIMIT = 150_000
 ULTRA_COST_RATIO = 3.0
 DEFAULT_COMPILED_MAX_BUILDERS = 4
 DEFAULT_MAX_BUILDERS = 6
+DEFAULT_MAX_REVIEW_ROUNDS = 5
+DEFAULT_MAX_BUILDER_FOLLOWUP_RUNS = 6
 MIN_BUILDER_MEM_GIB = 8.0
 MIN_ANY_MEM_GIB = 3.0
 MIN_ROOT_DISK_GIB = 6.0
 MIN_SHM_GIB = 4.0
 MIN_SHM_TOTAL_GIB = 8.0
 ACTIVE_RUN_MAX_IDLE_SECONDS = 12 * 3600
+REVIEW_LOOKBACK_SECONDS = 72 * 3600
 COMPILED_MARKERS = ("Cargo.toml", "CMakeLists.txt", "meson.build", "go.mod", "build.zig")
 TRANSCRIPT_TAIL_BYTES = 131_072
 TRANSCRIPT_HEAD_MAX_BYTES = 1024 * 1024
 TRANSCRIPT_MAX_TAIL_BYTES = 4 * 1024 * 1024
+NATIVE_HISTORY_RETENTION_SECONDS = 7 * 86400
+DELEGATE_ROLE_RETENTION_SECONDS = 14 * 86400
+DELEGATE_ROLE_MAX_ENTRIES = 500
 ULTRA_OPT_IN = re.compile(r"\[ultra:\s*\S[^\]]*\]", re.IGNORECASE)
 MAX_EFFORT_OPT_IN = re.compile(r"\[max-effort:\s*\S[^\]]*\]", re.IGNORECASE)
+LEADING_DIRECTIVE_RE = re.compile(r"\[([a-z][a-z0-9-]*):\s*([^\]]+)\]", re.IGNORECASE)
+PLACEHOLDER_REASON_RE = re.compile(
+    r"^(?:"
+    r"<[^>]*>|\{[^}]*\}|\.{2,}|"
+    r"(?:short\s+)?reason|placeholder|tbd|todo|none|n/?a|xxx+|foo|bar|test|example"
+    r")$",
+    re.IGNORECASE,
+)
 CLAUDE_MODEL_RE = re.compile(r"\b(?:claude|opus|sonnet|haiku|fable)\b", re.IGNORECASE)
 CLAUDE_PROVIDER_RE = re.compile(r"claude|anthropic", re.IGNORECASE)
 CLAUDE_FORBIDDEN_EFFORTS = {"max", "ultrathink"}
@@ -75,13 +95,133 @@ REVIEW_DELEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 REVIEW_TITLE_RE = re.compile(
-    r"^\s*(?:(?:re-?)?review\b|independent\s+(?:delta\s+)?review\b|adversar\w*\b|audit\b|council\b)",
+    r"^\s*(?:(?:code\s*(?:&|and)\s*ui\s+)?(?:re-?)?review\b|independent\s+(?:delta\s+)?review\b|"
+    r"adversar\w*\b|audit\b|council\b)",
     re.IGNORECASE,
 )
-REVIEW_SLUG_RE = re.compile(
-    r"(?:^|[:/_-])(?:re-?)?review(?=$|[:/_-]|r?\d)",
+COLON_REVIEW_DECL_RE = re.compile(
+    r"^\s*(?:(?:code\s*(?:&|and)\s*ui\s+)?(?:independent\s+)?(?:delta\s+|final\s+)?"
+    r"(?:(?:re-?)?review|adversar\w*|audit|council)\b|"
+    r"(?:delta\s+|final\s+)?round\s*#?\s*\d+\s+(?:(?:re-?)?review|adversar\w*|audit|council)\b)",
     re.IGNORECASE,
 )
+TRAILING_REVIEW_TITLE_RE = re.compile(
+    r"(?::\s*(?:(?:code\s*(?:&|and)\s*ui\s+)?(?:independent\s+)?(?:delta\s+|final\s+)?"
+    r"(?:(?:re-?)?review|adversar\w*|audit|council))\b|"
+    r"(?:^|[\s:/_-])(?:re-?)?review(?:er)?\s*$|"
+    r"(?:^|[\s:/_-])adversar\w*\s*$)",
+    re.IGNORECASE,
+)
+RESEARCH_TITLE_RE = re.compile(
+    r"(?:^\s*(?:research|explore|investigat\w*)\b|:\s*(?:research|explore)\b)",
+    re.IGNORECASE,
+)
+FIX_BUILDER_TITLE_RE = re.compile(
+    r"(?:^\s*(?:fix|implement|build|reconcile|address|apply|port|refactor)\b|"
+    r":\s*(?:finish\s+)?fix\b|\bfix(?:ing)?\s+(?:review|adversar\w*)\b)",
+    re.IGNORECASE,
+)
+REVIEW_OR_ADVERSARY_SLUG_RE = re.compile(
+    r"(?:^|[:/_-])(?:(?:re-?)?review(?:er)?|adversar\w*|audit|council)(?=$|[:/_-]|r?\d)",
+    re.IGNORECASE,
+)
+LEADING_REVIEW_SLUG_RE = re.compile(
+    r"^(?:(?:re-?)?review(?:er)?|adversar\w*|audit|council)(?=$|[:/_-]|r?\d)",
+    re.IGNORECASE,
+)
+TRAILING_REVIEW_SLUG_RE = re.compile(
+    r"(?:^|[:/_-])(?:(?:re-?)?review(?:er)?|adversar\w*|audit|council)"
+    r"(?:[:/_-](?:r|round[_-]?)?\d+[a-z]?(?:[:/_-][a-z0-9]+){0,2})?$",
+    re.IGNORECASE,
+)
+REVIEW_FINDINGS_SLUG_RE = re.compile(
+    r"(?:^|[:/_-])(?:(?:re-?)?review(?:er)?|adversar\w*|audit|council)[_/-]+"
+    r"(?:findings?|fixes?|comments?|feedback|issues?|items?|repros?)\b",
+    re.IGNORECASE,
+)
+RESEARCH_SLUG_RE = re.compile(
+    r"(?:^|[:/_-])(?:research|explore)(?=$|[:/_-]|r?\d)",
+    re.IGNORECASE,
+)
+LEADING_BUILDER_SLUG_RE = re.compile(
+    r"^(?:fix|implement|build|builder|worker|reconcile)(?=$|[:/_-]|r?\d)",
+    re.IGNORECASE,
+)
+FIX_BUILDER_SLUG_RE = re.compile(
+    r"(?:^|[:/_-])(?:fix|implement|build|builder|worker|reconcile)(?=$|[:/_-]|r?\d)",
+    re.IGNORECASE,
+)
+REVIEW_SUBAGENT_TYPES = frozenset({
+    "reviewer",
+    "adversary",
+    "ml-reviewer",
+    "impeccable-finish-reviewer",
+    "impeccable-motion-reviewer",
+})
+NON_REVIEW_SUBAGENT_TYPES = frozenset({
+    "explore",
+    "explorer",
+    "verifier",
+    "data-profiler",
+    "research",
+    "image-generator",
+})
+ADVERSARY_LANE_RE = re.compile(r"(?:^|[\s:/_(-])adversar\w*(?=$|[\s:/_)-])", re.IGNORECASE)
+ADVERSARY_PAREN_RE = re.compile(r"\(\s*adversar\w*\s*\)", re.IGNORECASE)
+ADVERSARY_BODY_LANE_RE = re.compile(
+    r"\b(?:(?:you\s+are|act\s+as)\s+(?:the\s+|an?\s+)?(?:independent\s+)?adversar\w*|roles/adversary\.md)\b",
+    re.IGNORECASE,
+)
+SLUG_ROUND_RE = re.compile(r"(?:^|[_:/-])(?:r|round[_-]?)(\d+)[a-z]?(?=$|[_:/-])", re.IGNORECASE)
+SLUG_HISTORICAL_TOKEN_RE = re.compile(
+    r"(?:^|[_:/-])(?:from|after|since|prior|prev|previous|vs|fix|fixes|verify)$",
+    re.IGNORECASE,
+)
+HISTORICAL_ROUND_PREFIX_RE = re.compile(
+    r"(?:^|[\s(,;/-])(?:"
+    r"from|after|since|previous|prior(?:\s+to)?|earlier|past|last|"
+    r"follow[- ]?up(?:\s+(?:from|to|on))?|"
+    r"whether|if|that|did|does|was|were|had|has|"
+    r"verify(?:ing)?|re-?verify(?:ing)?|re-?check(?:ing)?|check(?:ing)?|"
+    r"fix(?:es|ing)?|address(?:ing|ed)?|resolv(?:e|ing|ed)|"
+    r"of|for|vs\.?|against|in|per|regarding|about|pr|issue|#"
+    r")\s*$",
+    re.IGNORECASE,
+)
+ROUND_NOUN_FOLLOW_RE = re.compile(
+    r"^\s*(?:findings?|fixes?|items?|repros?|breaks?|issues?|clusters?|gaps?|code|"
+    r"regressions?|ledger|review\s+found|brief|comments?|feedback|notes?)\b",
+    re.IGNORECASE,
+)
+DECLARED_ROUND_RE = re.compile(r"\b(?:round\s*#?\s*(\d+)|r(\d+)[a-z]?)\b", re.IGNORECASE)
+BODY_ROUND_DECLARATION_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:delta|final)\s+)?round\s*#?\s*(\d+)\s*(?:[:—–-]|$|\(|(?:delta\s+|final\s+)?(?:re-?)?(?:review|adversar\w*|audit|council)\b)|"
+    r"(?:(?:independent|code|delta|final|re-?)\s+)*(?:(?:re-?)?review|adversar\w*|audit|council)\b[^.\n]{0,80}?(?:[,(—–:-]\s*|\s+)round\s*#?\s*(\d+)\b|"
+    r"(?:this\s+is|you\s+are|act\s+as)\b[^.\n]{0,120}?(?:[,(—–:-]\s*|\s+(?:for|of)\s+|\s+)round\s*#?\s*(\d+)\b"
+    r")",
+    re.IGNORECASE,
+)
+REPO_OR_ISSUE_RE = re.compile(
+    r"(?:^|[\s(/_-])(?:([a-z0-9][a-z0-9._-]{1,40})#(\d+)|(?:pr|pull\s+request|issue)\s*#?\s*(\d+)|#(\d+))\b",
+    re.IGNORECASE,
+)
+EXPLICIT_WAVE_RE = re.compile(
+    r"\b(wave|phase|part|slice|stage|milestone)"
+    r"(?:(?:\s*[:#/_-]\s*|\s+)|(?=\d))"
+    r"((?:\d+[a-z]?(?:[.-][a-z0-9]+)?|alpha|beta|gamma|delta|viii|vii|iii|vi|iv|ii|ix|i|v|x|[a-z]))\b",
+    re.IGNORECASE,
+)
+BODY_TARGET_ISSUE_RE = re.compile(
+    r"\b(?:for|of|on)\s+(?:(?:github\s+)?(?:issue|pr|pull\s+request)\s+)?(#\d+)\b",
+    re.IGNORECASE,
+)
+GENERIC_LOOP_KEYS = frozenset({
+    "pr", "issue", "code", "ui", "diff", "branch", "commit", "changes", "patch",
+    "fix", "fixes", "review", "adversary", "audit", "council", "recheck", "final",
+})
+UUID_RE = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.IGNORECASE)
+OPAQUE_SUBAGENT_RE = re.compile(r"^thread:subagent:", re.IGNORECASE)
 NON_BUILDER_SLUG_RE = re.compile(
     r"(?:^|[:/_-])(?:(?:re-?)?review(?:er)?|research|explore|audit|council|adversar\w*)(?=$|[:/_-]|r?\d)",
     re.IGNORECASE,
@@ -142,9 +282,10 @@ SPECIALTY_SUFFIX = re.compile(
     re.IGNORECASE,
 )
 
-# Claude Agent/Task, Codex spawn_agent, Antigravity invoke_subagent, and T3 delegation/thread tools.
+# Claude Agent/Task/SendMessage, Codex spawn_agent/followup_task/send_input,
+# Antigravity invoke_subagent/send_message, and T3 delegation/thread tools.
 MATCHER = (
-    r"^(Agent|Task|spawn_agent|invoke_subagent|"
+    r"^(Agent|Task|SendMessage|spawn_agent|followup_task|send_input|invoke_subagent|send_message|"
     r"mcp__t3[-_]code__(?:delegate_task|t3_thread_launch|create_threads|t3_thread_send|t3_thread_configure))$"
 )
 DELEGATION_TOOLS = {
@@ -158,6 +299,12 @@ DELEGATION_TOOLS = {
     "mcp__t3_code__t3_thread_launch",
     "mcp__t3-code__create_threads",
     "mcp__t3_code__create_threads",
+}
+NATIVE_CONTINUATION_TOOLS = {
+    "SendMessage",
+    "followup_task",
+    "send_input",
+    "send_message",
 }
 THREAD_SEND_TOOLS = {
     "mcp__t3-code__t3_thread_send",
@@ -175,7 +322,7 @@ T3_LAUNCH_TOOLS = {
     "mcp__t3-code__create_threads",
     "mcp__t3_code__create_threads",
 }
-TOOLS = DELEGATION_TOOLS | THREAD_SEND_TOOLS | THREAD_CONFIGURE_TOOLS
+TOOLS = DELEGATION_TOOLS | NATIVE_CONTINUATION_TOOLS | THREAD_SEND_TOOLS | THREAD_CONFIGURE_TOOLS
 
 
 def _deny(reason: str) -> dict:
@@ -348,6 +495,8 @@ def _check_claude_fork(payload: dict) -> dict | None:
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         return None
+    if isinstance(tool_input.get("resume"), str) and tool_input["resume"].strip():
+        return None
     subagent_type = tool_input.get("subagent_type")
     is_fork = not isinstance(subagent_type, str) or not subagent_type.strip() or subagent_type.strip().lower() == "fork"
     if not is_fork:
@@ -420,7 +569,11 @@ def _extract_prompt_texts(value: object) -> list[str]:
     if isinstance(value, dict):
         for key, item in value.items():
             kl = key.lower()
-            if kl in ("task", "prompt", "brief", "message", "title", "role", "subagent_type", "typename") and isinstance(item, str) and item.strip():
+            if kl in (
+                "task", "prompt", "brief", "message", "content", "input",
+                "title", "description", "summary", "task_name", "role",
+                "subagent_type", "agent_type", "typename",
+            ) and isinstance(item, str) and item.strip():
                 texts.append(item)
             elif isinstance(item, (dict, list)):
                 texts.extend(_extract_prompt_texts(item))
@@ -634,12 +787,14 @@ def _sqlite_ro_uri(db_path: Path) -> str:
     return f"{db_path.resolve().as_uri()}?mode=ro"
 
 
-def _statev2_thread_info(thread_id: str, home: Path) -> tuple[str | None, bool, tuple[str, ...], str]:
-    """Return `(title, is_delegated_child, providers, model)` from T3's read-only statev2 projection."""
+def _statev2_thread_record(
+    thread_id: str, home: Path
+) -> tuple[str | None, bool, tuple[str, ...], str, str | None, str | None, str | None, bool]:
+    """Return `(title, is_delegated_child, providers, model, parent_id, payload_role, worktree_path, found)` from statev2."""
     is_child = thread_id.startswith("thread:delegated-task:")
     db_path = home / ".t3/userdata/statev2.sqlite"
     if not db_path.is_file():
-        return None, is_child, (), ""
+        return None, is_child, (), "", None, None, None, False
     try:
         conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.5)
         try:
@@ -649,22 +804,36 @@ def _statev2_thread_info(thread_id: str, home: Path) -> tuple[str | None, bool, 
                 "json_extract(payload_json, '$.lineage.parentThreadId'), "
                 "json_extract(payload_json, '$.providerInstanceId'), "
                 "json_extract(payload_json, '$.modelSelection.provider'), "
-                "json_extract(payload_json, '$.modelSelection.model') "
+                "json_extract(payload_json, '$.modelSelection.model'), "
+                "COALESCE("
+                "  json_extract(payload_json, '$.role'),"
+                "  json_extract(payload_json, '$.delegation.role'),"
+                "  json_extract(payload_json, '$.lineage.role')"
+                "), "
+                "json_extract(payload_json, '$.worktreePath') "
                 "FROM orchestration_v2_projection_threads WHERE thread_id = ? LIMIT 1",
                 (thread_id,),
             ).fetchone()
         finally:
             conn.close()
     except sqlite3.Error:
-        return None, is_child, (), ""
+        return None, is_child, (), "", None, None, None, False
     if not row:
-        return None, is_child, (), ""
+        return None, is_child, (), "", None, None, None, False
     title = row[0] if isinstance(row[0], str) else None
     rel = row[1] if isinstance(row[1], str) else ""
-    parent_id = row[2] if isinstance(row[2], str) and row[2].strip() else ""
+    parent_id = row[2].strip() if isinstance(row[2], str) and row[2].strip() else None
     providers = tuple(v.strip() for v in (row[3], row[4]) if isinstance(v, str) and v.strip())
     model = row[5].strip() if isinstance(row[5], str) and row[5].strip() else ""
-    return title, is_child or rel == "subagent" or bool(parent_id), providers, model
+    payload_role = row[6].strip().lower() if isinstance(row[6], str) and row[6].strip() else None
+    wt_path = row[7].strip() if isinstance(row[7], str) and row[7].strip() else None
+    return title, is_child or rel == "subagent" or bool(parent_id), providers, model, parent_id, payload_role, wt_path, True
+
+
+def _statev2_thread_info(thread_id: str, home: Path) -> tuple[str | None, bool, tuple[str, ...], str]:
+    """Return `(title, is_delegated_child, providers, model)` from T3's read-only statev2 projection."""
+    title, is_child, providers, model, *_ = _statev2_thread_record(thread_id, home)
+    return title, is_child, providers, model
 
 
 def _check_claude_max_effort_unit(
@@ -750,6 +919,814 @@ def _check_claude_max_effort(payload: dict, home: Path | None = None) -> dict | 
     )
 
 
+def _configured_positive_int(env_var: str, default: int) -> int:
+    raw = os.environ.get(env_var, "").strip()
+    return int(raw) if raw.isascii() and raw.isdigit() and int(raw) > 0 else default
+
+
+def _leading_directives(text: str) -> list[tuple[str, str]]:
+    """Parse consecutive `[tag: value]` directives only at the leading start of a prompt/message."""
+    directives: list[tuple[str, str]] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        while pos < length and text[pos].isspace():
+            pos += 1
+        if pos >= length or text[pos] != "[":
+            break
+        match = LEADING_DIRECTIVE_RE.match(text, pos)
+        if not match:
+            break
+        directives.append((match.group(1).lower(), match.group(2).strip()))
+        pos = match.end()
+    return directives
+
+
+def _strip_leading_directives(text: str) -> str:
+    pos = 0
+    length = len(text)
+    while pos < length:
+        while pos < length and text[pos].isspace():
+            pos += 1
+        if pos >= length or text[pos] != "[":
+            break
+        match = LEADING_DIRECTIVE_RE.match(text, pos)
+        if not match:
+            break
+        pos = match.end()
+    return text[pos:].lstrip()
+
+
+def _valid_extension_reason(reason: str) -> bool:
+    if any(ch in reason for ch in "<>{}"):
+        return False
+    cleaned = re.sub(r"\s+", " ", reason).strip(" '\"`.,;:-")
+    if len(cleaned) < 2 or PLACEHOLDER_REASON_RE.fullmatch(cleaned):
+        return False
+    return bool(re.search(r"[a-z0-9]{2,}", cleaned, re.IGNORECASE))
+
+
+def _has_leading_extension_opt_in(
+    unit: dict,
+    tag: str,
+    text_keys: tuple[str, ...] = ("task", "prompt", "brief", "message", "content", "input"),
+) -> bool:
+    """Require the exact extension directive at the start of a primary text field with a non-placeholder reason."""
+    target_tag = tag.lower()
+    allowed_keys = {k.lower() for k in text_keys}
+    for key, val in unit.items():
+        if key.lower() not in allowed_keys or not isinstance(val, str) or not val.strip():
+            continue
+        for name, reason in _leading_directives(val):
+            if name == target_tag and _valid_extension_reason(reason):
+                return True
+    return False
+
+
+def _statev2_completed_run_count(thread_id: str, home: Path) -> int:
+    """Count completed runs for one thread in T3's read-only statev2 projection."""
+    db_path = home / ".t3/userdata/statev2.sqlite"
+    if not db_path.is_file():
+        return 0
+    try:
+        conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.5)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM orchestration_v2_projection_runs "
+                "WHERE thread_id = ? AND status = 'completed'",
+                (thread_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return 0
+    return int(row[0]) if row and isinstance(row[0], int) else 0
+
+
+def _extract_slug(identifier: str) -> str:
+    raw = identifier.strip()
+    if "delegate-task%3A" in raw:
+        raw = raw.split("delegate-task%3A", 1)[1].strip()
+    elif "delegate-task:" in raw:
+        raw = raw.split("delegate-task:", 1)[1].strip()
+    if raw.startswith("/root/"):
+        raw = raw[len("/root/"):].strip()
+    return raw
+
+
+def _review_lane(slug: str, title: str, body: str = "") -> str:
+    clean_slug = REVIEW_FINDINGS_SLUG_RE.sub("", _extract_slug(slug))
+    head = title.split(":", 1)[0]
+    tail = title.split(":", 1)[1] if ":" in title else ""
+    if ADVERSARY_LANE_RE.search(clean_slug) or ADVERSARY_LANE_RE.search(head):
+        return "adversary"
+    if ADVERSARY_PAREN_RE.search(title):
+        return "adversary"
+    if tail and re.match(r"^\s*(?:(?:independent|delta|final)\s+)*adversar\w*\b", tail, re.IGNORECASE):
+        return "adversary"
+    if body and ADVERSARY_BODY_LANE_RE.search(body[:500]):
+        return "adversary"
+    return "review"
+
+
+def classify_thread_role(slug: str, title: str, *, body: str = "") -> str:
+    """Classify a delegate thread into `'review'`, `'adversary'`, `'research'`, or `'builder'`.
+
+    Shared by both `model_guard.py` and `resource_watch.py` so send guards, concurrency caps,
+    and loop/builder watchdog alerts always agree. Explicit title and builder/research role
+    declarations take precedence over incidental keywords (e.g. `Fix #42 adversary findings`).
+    """
+    title_s = title.strip()
+    clean_slug = _extract_slug(slug)
+
+    if title_s:
+        if REVIEW_TITLE_RE.search(title_s):
+            return _review_lane(clean_slug, title_s, body)
+        if RESEARCH_TITLE_RE.search(title_s):
+            return "research"
+        if FIX_BUILDER_TITLE_RE.search(title_s):
+            return "builder"
+        if TRAILING_REVIEW_TITLE_RE.search(title_s):
+            return _review_lane(clean_slug, title_s, body)
+
+    if clean_slug and not UUID_RE.fullmatch(clean_slug) and not OPAQUE_SUBAGENT_RE.match(clean_slug):
+        slug_no_findings = REVIEW_FINDINGS_SLUG_RE.sub("", clean_slug)
+        if LEADING_REVIEW_SLUG_RE.search(slug_no_findings):
+            return _review_lane(clean_slug, title_s, body)
+        if RESEARCH_SLUG_RE.search(clean_slug) and not TRAILING_REVIEW_SLUG_RE.search(slug_no_findings):
+            return "research"
+        # Leading builder/fix slug wins over incidental keywords unless it ends with an explicit review round suffix.
+        if LEADING_BUILDER_SLUG_RE.search(clean_slug):
+            if re.search(
+                r"[:/_-](?:(?:re-?)?review(?:er)?|adversar\w*|audit|council)[:/_-](?:r|round[_-]?)\d+[a-z]?(?:[:/_-][a-z0-9]+)?$",
+                slug_no_findings,
+                re.IGNORECASE,
+            ):
+                return _review_lane(clean_slug, title_s, body)
+            return "builder"
+        if TRAILING_REVIEW_SLUG_RE.search(slug_no_findings):
+            return _review_lane(clean_slug, title_s, body)
+        if FIX_BUILDER_SLUG_RE.search(clean_slug):
+            return "builder"
+        if REVIEW_OR_ADVERSARY_SLUG_RE.search(slug_no_findings):
+            return _review_lane(clean_slug, title_s, body)
+
+    if title_s.startswith("/root/"):
+        root_name = title_s[len("/root/"):].strip()
+        if RESEARCH_SLUG_RE.search(root_name):
+            return "research"
+        if REVIEW_OR_ADVERSARY_SLUG_RE.search(REVIEW_FINDINGS_SLUG_RE.sub("", root_name)):
+            return _review_lane(root_name, title_s, body)
+
+    return "builder"
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    temporary: str | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=True, separators=(",", ":"))
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+        temporary = None
+    except OSError:
+        pass
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+
+
+def _digest_str(value: str) -> str:
+    """Hash a raw string unconditionally at the persistence boundary so no plaintext text is cached."""
+    return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+def _encode_loop_key(raw_key: str | None) -> dict[str, str] | None:
+    """Represent a persisted loop key as a typed digest object (never an overloaded string)."""
+    if not raw_key:
+        return None
+    return {"d": _digest_str(raw_key)}
+
+
+def _is_encoded_key(val: object) -> bool:
+    return isinstance(val, dict) and isinstance(val.get("d"), str) and bool(val["d"])
+
+
+def _coerce_encoded_key(val: object) -> dict[str, str] | None:
+    if val is None:
+        return None
+    if _is_encoded_key(val):
+        return val  # type: ignore[return-value]
+    if isinstance(val, str) and val:
+        return _encode_loop_key(val)
+    return None
+
+
+def _role_scope_key(parent_thread: str | None, value: str) -> str:
+    parent_s = parent_thread.strip() if isinstance(parent_thread, str) and parent_thread.strip() else ""
+    raw = f"{parent_s}\x00{value.strip().lower()}"
+    return _digest_str(raw)
+
+
+def _delegate_roles_path(home: Path) -> Path:
+    return home / ".agents" / "hooks" / "state" / "delegate-roles.json"
+
+
+def _load_delegate_roles(home: Path, *, now_ts: float | None = None) -> dict[str, dict[str, dict[str, object]]]:
+    empty: dict[str, dict[str, dict[str, object]]] = {"by_thread": {}, "by_slug": {}, "by_title": {}}
+    path = _delegate_roles_path(home)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(raw, dict) or raw.get("v") != 3:
+        return empty
+    now = time.time() if now_ts is None else now_ts
+    cutoff = now - DELEGATE_ROLE_RETENTION_SECONDS
+    result: dict[str, dict[str, dict[str, object]]] = {"by_thread": {}, "by_slug": {}, "by_title": {}}
+    for bucket_name in ("by_thread", "by_slug", "by_title"):
+        bucket = raw.get(bucket_name)
+        if not isinstance(bucket, dict):
+            continue
+        result[bucket_name] = {
+            k: v for k, v in bucket.items()
+            if isinstance(k, str)
+            and isinstance(v, dict)
+            and isinstance(v.get("role"), str)
+            and isinstance(v.get("ts"), (int, float))
+            and not isinstance(v.get("ts"), bool)
+            and float(v["ts"]) >= cutoff
+        }
+    return result
+
+
+def _statev2_matching_thread_ids(
+    home: Path,
+    parent_thread: str,
+    title_low: str,
+) -> list[tuple[str, bool]]:
+    """Return `(thread_id, has_worktree)` for existing delegated threads matching `(parent_thread, title_low)`."""
+    db_path = home / ".t3/userdata/statev2.sqlite"
+    if not db_path.is_file():
+        return []
+    try:
+        conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.5)
+        try:
+            rows = conn.execute(
+                "SELECT thread_id, json_extract(payload_json, '$.worktreePath') "
+                "FROM orchestration_v2_projection_threads "
+                "WHERE archived_at IS NULL AND deleted_at IS NULL "
+                "AND lower(trim(title)) = ? "
+                "AND json_extract(payload_json, '$.lineage.parentThreadId') = ? "
+                "AND (thread_id LIKE 'thread:delegated-task:%' "
+                "     OR json_extract(payload_json, '$.lineage.relationshipToParent') = 'subagent')",
+                (title_low, parent_thread),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+    found: list[tuple[str, bool]] = []
+    for tid, wt in rows:
+        if isinstance(tid, str) and tid.strip():
+            found.append((tid.strip(), isinstance(wt, str) and bool(wt.strip())))
+    return found
+
+
+def _normalize_declared_role(raw_role: object, slug: str, title: str, body: str = "") -> str | None:
+    val = str(raw_role or "").strip().lower()
+    if val == "research":
+        return "research"
+    if val == "adversary":
+        return "adversary"
+    if val == "review":
+        return _review_lane(slug, title, body)
+    if val in ("implementation", "builder"):
+        return "builder"
+    return None
+
+
+def _record_declared_launch_roles(payload: dict, home: Path | None = None) -> None:
+    """Persist T3 launch roles (hashed, identity-bound, expiring) so sends/watchdogs classify accurately."""
+    tool_name = str(payload.get("tool_name") or "")
+    if tool_name not in T3_LAUNCH_TOOLS:
+        return
+    tool_input = _unwrap_input(payload)
+    if not tool_input:
+        return
+    units = (
+        [item for item in tool_input["threads"] if isinstance(item, dict)]
+        if tool_name in ("mcp__t3-code__create_threads", "mcp__t3_code__create_threads")
+        and isinstance(tool_input.get("threads"), list)
+        else [tool_input]
+    )
+    root_home = Path.home() if home is None else home
+    parent_thread = _current_parent_thread(payload)
+    now = time.time()
+    store: dict[str, dict[str, dict[str, object]]] | None = None
+    dirty = False
+
+    for unit in units:
+        slug, title, body = _unit_slug_title_body(unit)
+        raw_role = unit.get("role")
+        explicit_role = (
+            _normalize_declared_role(raw_role, slug, title, body)
+            if isinstance(raw_role, str) and raw_role.strip()
+            else None
+        )
+        ws = unit.get("workspaceStrategy")
+        has_wt = unit.get("isolation") == "worktree" or (isinstance(ws, dict) and ws.get("type") == "worktree")
+        has_stable_slug = bool(slug and not UUID_RE.fullmatch(slug) and not OPAQUE_SUBAGENT_RE.match(slug))
+        title_low = title.strip().lower()
+
+        if explicit_role is None:
+            # Implicit launches only need to update/promote when colliding with an existing cached entry.
+            if not (has_stable_slug or (parent_thread and title_low)):
+                continue
+            if store is None:
+                store = _load_delegate_roles(root_home, now_ts=now)
+            if has_stable_slug:
+                skey = _role_scope_key(parent_thread, slug)
+                if skey not in store["by_slug"]:
+                    continue
+                role_val = classify_launch_role(tool_name, unit, slug, title, body)
+                store["by_slug"][skey] = {"role": role_val, "ts": now, "wt": has_wt}
+                dirty = True
+                continue
+            tkey = _role_scope_key(parent_thread, title_low)
+            if tkey not in store["by_title"]:
+                continue
+            role_val = classify_launch_role(tool_name, unit, slug, title, body)
+        else:
+            role_val = explicit_role
+            if store is None:
+                store = _load_delegate_roles(root_home, now_ts=now)
+
+        if has_stable_slug:
+            store["by_slug"][_role_scope_key(parent_thread, slug)] = {
+                "role": role_val,
+                "ts": now,
+                "wt": has_wt,
+            }
+            dirty = True
+        elif parent_thread and title_low:
+            tkey = _role_scope_key(parent_thread, title_low)
+            existing = _statev2_matching_thread_ids(root_home, parent_thread, title_low)
+            prev = store["by_title"].get(tkey)
+            if isinstance(prev, dict) and isinstance(prev.get("role"), str):
+                prev_ex = {str(h) for h in prev.get("exclude", []) if isinstance(h, str)} if isinstance(prev.get("exclude"), list) else set()
+                prev_wt = prev.get("wt")
+                prev_ts = prev.get("ts")
+                if isinstance(prev_ts, (int, float)) and not isinstance(prev_ts, bool):
+                    for tid, tid_wt in existing:
+                        tid_h = _digest_str(tid)
+                        if tid_h not in prev_ex and (not isinstance(prev_wt, bool) or tid_wt == prev_wt):
+                            store["by_thread"][tid_h] = {"role": str(prev["role"]), "ts": float(prev_ts)}
+            exclude_hashes = sorted({_digest_str(tid) for tid, _ in existing})[-64:]
+            store["by_title"][tkey] = {
+                "role": role_val,
+                "ts": now,
+                "wt": has_wt,
+                "exclude": exclude_hashes,
+            }
+            dirty = True
+
+    if not dirty or store is None:
+        return
+    for bucket_name in ("by_thread", "by_slug", "by_title"):
+        bucket = store[bucket_name]
+        if len(bucket) > DELEGATE_ROLE_MAX_ENTRIES:
+            ordered = sorted(bucket.items(), key=lambda kv: float(kv[1].get("ts", 0.0)), reverse=True)
+            store[bucket_name] = dict(ordered[:DELEGATE_ROLE_MAX_ENTRIES])
+    _atomic_write_json(_delegate_roles_path(root_home), {"v": 3, **store})
+
+
+def resolve_thread_role(
+    identifier: str,
+    title: str,
+    *,
+    home: Path | None = None,
+    parent_thread: str | None = None,
+    payload_role: object = None,
+    worktree_path: str | None = None,
+    role_store: dict[str, dict[str, dict[str, object]]] | None = None,
+    body: str = "",
+    now_ts: float | None = None,
+) -> str:
+    """Resolve a thread's role from explicit statev2/launch metadata first, then slug/title classification."""
+    slug = _extract_slug(identifier)
+    explicit = _normalize_declared_role(payload_role, slug, title, body)
+    if explicit is not None:
+        return explicit
+    now = time.time() if now_ts is None else now_ts
+    cutoff = now - DELEGATE_ROLE_RETENTION_SECONDS
+    store = role_store
+    if store is None and home is not None:
+        store = _load_delegate_roles(home, now_ts=now)
+    if store is not None:
+        by_thread = store.get("by_thread", {})
+        by_slug = store.get("by_slug", {})
+        by_title = store.get("by_title", {})
+        entry: dict[str, object] | None = None
+        bound_by_identity = False
+        tid_clean = identifier.strip()
+        tid_hash = _digest_str(tid_clean) if tid_clean else ""
+        if tid_hash:
+            cand = by_thread.get(tid_hash)
+            if isinstance(cand, dict) and isinstance(cand.get("ts"), (int, float)) and float(cand["ts"]) >= cutoff:
+                entry = cand
+                bound_by_identity = True
+        has_stable_slug = bool(slug and not UUID_RE.fullmatch(slug) and not OPAQUE_SUBAGENT_RE.match(slug))
+        if entry is None and has_stable_slug:
+            cand = by_slug.get(_role_scope_key(parent_thread, slug))
+            if isinstance(cand, dict) and isinstance(cand.get("ts"), (int, float)) and float(cand["ts"]) >= cutoff:
+                entry = cand
+                bound_by_identity = True
+        elif entry is None and parent_thread:
+            title_low = title.strip().lower()
+            if title_low:
+                cand = by_title.get(_role_scope_key(parent_thread, title_low))
+                if isinstance(cand, dict) and isinstance(cand.get("ts"), (int, float)) and float(cand["ts"]) >= cutoff:
+                    ex = cand.get("exclude")
+                    excluded = isinstance(ex, list) and tid_hash in ex
+                    cand_wt = cand.get("wt")
+                    wt_matches = (not isinstance(cand_wt, bool)) or (bool(worktree_path) == cand_wt)
+                    if not excluded and wt_matches:
+                        entry = cand
+        if entry is not None:
+            resolved = _normalize_declared_role(entry.get("role"), slug, title, body)
+            if resolved is not None and (bound_by_identity or resolved != "builder" or not worktree_path):
+                return resolved
+    return classify_thread_role(slug, title, body=body)
+
+
+def _is_review_or_adversary_thread(slug: str, title: str) -> bool:
+    return classify_thread_role(slug, title) in ("review", "adversary")
+
+
+def _extract_declared_round_from_segment(segment: str) -> int | None:
+    for match in DECLARED_ROUND_RE.finditer(segment):
+        prefix = segment[: match.start()]
+        suffix = segment[match.end() :]
+        if HISTORICAL_ROUND_PREFIX_RE.search(prefix):
+            continue
+        if ROUND_NOUN_FOLLOW_RE.search(suffix):
+            continue
+        raw = match.group(1) or match.group(2)
+        val = int(raw)
+        if 1 <= val <= 999:
+            return val
+    return None
+
+
+def _extract_declared_round_from_body_line(line: str) -> int | None:
+    match = BODY_ROUND_DECLARATION_RE.match(line)
+    if not match:
+        return None
+    grp_idx = next((idx for idx in (1, 2, 3) if match.group(idx) is not None), None)
+    if grp_idx is None:
+        return None
+    start = match.start(grp_idx)
+    end = match.end(grp_idx)
+    # Inspect text immediately before the `round` keyword, not just digits.
+    round_pos = line.lower().rfind("round", 0, start)
+    prefix = line[: round_pos] if round_pos >= 0 else line[:start]
+    suffix = line[end:]
+    if HISTORICAL_ROUND_PREFIX_RE.search(prefix):
+        return None
+    if ROUND_NOUN_FOLLOW_RE.search(suffix):
+        return None
+    val = int(match.group(grp_idx))
+    return val if 1 <= val <= 999 else None
+
+
+def effective_review_rounds(numbered: set[int], unnumbered: int) -> int:
+    """Compute effective review rounds consistently across `model_guard.py` and `resource_watch.py`."""
+    distinct_rounds = len(numbered) + unnumbered
+    return max(distinct_rounds, max(numbered) if numbered else 0)
+
+
+def _slug_names_issue(clean_slug: str, issue_digits: str) -> bool:
+    """True only when `clean_slug` carries an actual issue token matching `issue_digits` (not a round suffix)."""
+    without_rounds = SLUG_ROUND_RE.sub("", clean_slug)
+    return bool(
+        re.search(
+            rf"(?:^|[_:/-])(?:(?:pr|issue)[_-]?|#)?{re.escape(issue_digits)}(?=$|[_:/-])",
+            without_rounds,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _split_top_level_colon(text: str) -> tuple[str, str] | None:
+    """Split on the first `:` outside parentheses that is not part of a recognized wave qualifier."""
+    wave_spans = [(m.start(), m.end()) for m in EXPLICIT_WAVE_RE.finditer(text)]
+    depth = 0
+    length = len(text)
+    for idx, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == ":" and depth == 0:
+            if idx + 1 == length or text[idx + 1].isspace():
+                if any(start < idx < end for start, end in wave_spans):
+                    continue
+                return text[:idx], text[idx + 1 :].lstrip()
+    return None
+
+
+def _extract_review_round(slug: str, title: str, body: str = "") -> int | None:
+    """Extract a round number only from the launch's own round declaration (ignoring historical references)."""
+    clean_slug = _extract_slug(slug)
+    slug_round: int | None = None
+    slug_no_findings = REVIEW_FINDINGS_SLUG_RE.sub("", clean_slug)
+    if clean_slug and REVIEW_OR_ADVERSARY_SLUG_RE.search(slug_no_findings):
+        role_matches = list(REVIEW_OR_ADVERSARY_SLUG_RE.finditer(slug_no_findings))
+        first_role_pos = role_matches[0].start() if role_matches else 0
+        for match in reversed(list(SLUG_ROUND_RE.finditer(clean_slug))):
+            if SLUG_HISTORICAL_TOKEN_RE.search(clean_slug[: match.start()]):
+                continue
+            token = match.group(0).lstrip("_:/-").lower()
+            # Bare `r<N>` before the review/adversary token (e.g. `foo-r18-review`) is often a finding ID, not a round.
+            if not token.startswith("round") and match.start() < first_role_pos:
+                continue
+            val = int(match.group(1))
+            if 1 <= val <= 999:
+                slug_round = val
+                break
+
+    title_s = title.strip()
+    title_round: int | None = None
+    if title_s:
+        colon_parts = _split_top_level_colon(title_s)
+        if colon_parts is not None:
+            head, tail = colon_parts
+            title_round = _extract_declared_round_from_segment(head)
+            if title_round is None and COLON_REVIEW_DECL_RE.search(tail):
+                decl_tail = re.split(r"[:—–]", tail, maxsplit=1)[0]
+                title_round = _extract_declared_round_from_segment(decl_tail)
+        else:
+            title_round = _extract_declared_round_from_segment(title_s)
+
+    if slug_round is not None:
+        if title_round is not None and title_round != slug_round:
+            title_issue, _ = _extract_issue_and_wave(title_s)
+            if title_issue:
+                issue_digits = title_issue.rsplit("#", 1)[-1]
+                if not _slug_names_issue(clean_slug, issue_digits):
+                    return title_round
+            return max(slug_round, title_round)
+        return slug_round
+    if title_round is not None:
+        return title_round
+
+    if body:
+        stripped = _strip_leading_directives(body)
+        non_empty = [line.strip() for line in stripped.splitlines() if line.strip()][:2]
+        for idx, line in enumerate(non_empty):
+            if idx == 1 and not re.search(r"roles/[a-z_-]+\.md\b", non_empty[0], re.IGNORECASE):
+                break
+            found = _extract_declared_round_from_body_line(line[:300])
+            if found is not None:
+                return found
+    return None
+
+
+def _extract_issue_and_wave(text: str) -> tuple[str | None, str | None]:
+    """Extract canonical `(issue_ref, explicit_wave)` when present, ignoring descriptive suffixes."""
+    issue_ref: str | None = None
+    m_issue = REPO_OR_ISSUE_RE.search(text)
+    if m_issue:
+        if m_issue.group(1) and m_issue.group(2):
+            issue_ref = f"{m_issue.group(1).lower()}#{m_issue.group(2)}"
+        else:
+            num = m_issue.group(3) or m_issue.group(4)
+            if num:
+                issue_ref = f"#{num}"
+    wave_ref: str | None = None
+    m_wave = EXPLICIT_WAVE_RE.search(text)
+    if m_wave:
+        wave_ref = f"{m_wave.group(1).lower()} {m_wave.group(2).lower()}"
+    return issue_ref, wave_ref
+
+
+def _normalize_loop_target(raw: str) -> str | None:
+    # Extract explicit wave/phase/part qualifiers BEFORE stripping parentheticals so
+    # `Review #42 (Wave A)` and `Review #42 Wave A` normalize identically.
+    _, raw_wave = _extract_issue_and_wave(raw)
+    cleaned = re.sub(r"\([^)]*\)", "", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -:_/").lower()
+    cleaned = re.sub(r"^(?:(?:of|for|on|the|this)\s+)+", "", cleaned)
+    cleaned = re.sub(r"\b(?:r|round\s*#?)\s*\d+[a-z]?\b.*$", "", cleaned)
+    cleaned = re.sub(
+        r"(?:\b(?:final|recheck|delta|check|verify|refresh|retry|pass|(?:re-?)?review(?:er)?|adversar\w*|audit|council)\b\s*)+$",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -:_/").lower()
+    if not cleaned:
+        return None
+    # When an explicit repo/issue/PR target exists, collapse free-form descriptive suffixes
+    # (e.g. "Review #42 resource guard") to `#42` while preserving explicit wave/phase/part disambiguators.
+    issue_ref, wave_ref = _extract_issue_and_wave(cleaned)
+    wave = wave_ref or raw_wave
+    if issue_ref is not None:
+        return f"{issue_ref} {wave}" if wave else issue_ref
+    if len(cleaned) < 2 or cleaned in GENERIC_LOOP_KEYS:
+        return None
+    if wave and wave not in cleaned:
+        return f"{cleaned} {wave}"
+    return cleaned
+
+
+def _extract_title_loop_key(title: str) -> str | None:
+    title_s = title.strip()
+    if not title_s:
+        return None
+    if title_s.startswith("/root/"):
+        root_name = title_s[len("/root/"):].strip()
+        return _extract_slug_loop_key(root_name)
+    colon_parts = _split_top_level_colon(title_s)
+    if colon_parts is not None:
+        left, right = colon_parts
+        if COLON_REVIEW_DECL_RE.search(right):
+            return _normalize_loop_target(left)
+        if REVIEW_TITLE_RE.search(left):
+            stripped = re.sub(
+                r"^\s*(?:(?:code\s*(?:&|and)\s*ui\s+)?(?:independent\s+)?(?:delta\s+|final\s+)?"
+                r"(?:(?:re-?)?review(?:er)?|adversar\w*|audit|council)\b[:\s-]*)+",
+                "",
+                left,
+                flags=re.IGNORECASE,
+            )
+            norm = _normalize_loop_target(stripped)
+            if norm is not None:
+                return norm
+            if not stripped.strip():
+                return _normalize_loop_target(right)
+            return None
+        return None
+    if REVIEW_TITLE_RE.search(title_s):
+        stripped = re.sub(
+            r"^\s*(?:(?:code\s*(?:&|and)\s*ui\s+)?(?:independent\s+)?(?:delta\s+|final\s+)?"
+            r"(?:(?:re-?)?review(?:er)?|adversar\w*|audit|council)\b[:\s-]*)+",
+            "",
+            title_s,
+            flags=re.IGNORECASE,
+        )
+        return _normalize_loop_target(stripped)
+    if TRAILING_REVIEW_TITLE_RE.search(title_s):
+        stripped = re.sub(
+            r"(?:^|[\s:/_-])(?:(?:re-?)?review(?:er)?|adversar\w*|audit|council)\s*$",
+            "",
+            title_s,
+            flags=re.IGNORECASE,
+        )
+        return _normalize_loop_target(stripped)
+    return None
+
+
+def _extract_slug_loop_key(slug: str) -> str | None:
+    clean_slug = _extract_slug(slug)
+    if not clean_slug or UUID_RE.fullmatch(clean_slug) or OPAQUE_SUBAGENT_RE.match(clean_slug):
+        return None
+    slug_no_findings = REVIEW_FINDINGS_SLUG_RE.sub("", clean_slug)
+    if not REVIEW_OR_ADVERSARY_SLUG_RE.search(slug_no_findings):
+        return None
+    stem = re.sub(
+        r"[_:/-]+(?:(?:re-?)?review(?:er)?|adversar\w*|audit|council)(?:[_:/-].*)?$",
+        "",
+        clean_slug,
+        flags=re.IGNORECASE,
+    )
+    if not stem or stem == clean_slug:
+        stem = re.sub(
+            r"^(?:(?:re-?)?review(?:er)?|adversar\w*|audit|council)[_:/-]+",
+            "",
+            clean_slug,
+            flags=re.IGNORECASE,
+        )
+        stem = re.sub(r"[_:/-]+(?:r|round[_-]?)\d+[a-z]?(?:[_:/-].*)?$", "", stem, flags=re.IGNORECASE)
+    else:
+        stem = re.sub(r"[_:/-]+(?:r|round[_-]?)\d+[a-z]?$", "", stem, flags=re.IGNORECASE)
+    stem = re.sub(
+        r"(?:[_:/-]+(?:refresh|recheck|final|delta|retry|again|pass|check|verify))+$",
+        "",
+        stem,
+        flags=re.IGNORECASE,
+    )
+    stem = stem.strip("_-:/ ").lower()
+    if not stem or UUID_RE.fullmatch(stem):
+        return None
+    pr_match = re.fullmatch(r"(?:pr|issue)[_-]?(\d+)", stem)
+    if pr_match:
+        return f"#{pr_match.group(1)}"
+    if len(stem) < 3 or stem in GENERIC_LOOP_KEYS:
+        return None
+    return stem
+
+
+def review_loop_keys(slug: str, title: str, body: str = "") -> tuple[str | None, str | None]:
+    """Return `(title_key, slug_key)` for a review loop; structured `#N`/wave targets take precedence."""
+    title_key = _extract_title_loop_key(title)
+    if title_key is None and body:
+        stripped = _strip_leading_directives(body)
+        for line in [ln.strip() for ln in stripped[:600].splitlines() if ln.strip()][:5]:
+            title_key = _extract_title_loop_key(line)
+            if title_key is not None:
+                break
+            m = BODY_TARGET_ISSUE_RE.search(line[:240])
+            if m:
+                _, wave = _extract_issue_and_wave(line[:240])
+                title_key = f"{m.group(1).lower()} {wave}" if wave else m.group(1).lower()
+                break
+    slug_key = _extract_slug_loop_key(slug)
+    # If the slug names an explicit `#N` PR/issue while the title is descriptive without `#N`,
+    # anchor the canonical key on `#N` (preserving any explicit wave from the title).
+    if slug_key and slug_key.startswith("#") and title_key and "#" not in title_key:
+        _, wave = _extract_issue_and_wave(title_key)
+        title_key = f"{slug_key} {wave}" if wave else slug_key
+    return title_key, slug_key
+
+
+def canonical_loop_key(slug: str, title: str, body: str = "") -> str | None:
+    """Shared stable loop identity across `model_guard.py` and `resource_watch.py`."""
+    title_key, slug_key = review_loop_keys(slug, title, body)
+    return title_key or slug_key
+
+
+def _keys_conflict(a: object, b: object) -> bool:
+    ea = _coerce_encoded_key(a)
+    eb = _coerce_encoded_key(b)
+    if not ea or not eb:
+        return False
+    return ea["d"] != eb["d"]
+
+
+def _match_key_pair(a: object, b: object) -> bool:
+    ea = _coerce_encoded_key(a)
+    eb = _coerce_encoded_key(b)
+    if not ea or not eb:
+        return False
+    return ea["d"] == eb["d"]
+
+
+def _loops_match(
+    title_key: object,
+    slug_key: object,
+    other_title_key: object,
+    other_slug_key: object,
+) -> bool:
+    if _keys_conflict(title_key, other_title_key):
+        return False
+    canon = title_key or slug_key
+    other_canon = other_title_key or other_slug_key
+    if _match_key_pair(canon, other_canon):
+        return True
+    if _match_key_pair(slug_key, other_slug_key):
+        return True
+    return False
+
+
+def group_review_candidates(candidates: list[dict[str, object]]) -> list[list[dict[str, object]]]:
+    """Group `(title_key, slug_key)` review candidates within one `(parent, lane)` scope without transitive chaining."""
+    titled_by_digest: dict[str, list[dict[str, object]]] = {}
+    titleless: list[dict[str, object]] = []
+    for cand in candidates:
+        t_enc = _coerce_encoded_key(cand.get("title_key"))
+        if t_enc is not None:
+            titled_by_digest.setdefault(t_enc["d"], []).append(cand)
+        else:
+            titleless.append(cand)
+
+    titled_groups = list(titled_by_digest.values())
+    orig_titled = [list(group) for group in titled_groups]
+    unmatched_by_slug: dict[str, list[dict[str, object]]] = {}
+    for cand in titleless:
+        s_enc = _coerce_encoded_key(cand.get("slug_key"))
+        matched_indices = [
+            idx for idx, orig_group in enumerate(orig_titled)
+            if any(
+                _loops_match(
+                    None,
+                    s_enc,
+                    item.get("title_key"),
+                    item.get("slug_key"),
+                )
+                for item in orig_group
+            )
+        ]
+        if matched_indices:
+            for idx in matched_indices:
+                titled_groups[idx].append(cand)
+        elif s_enc is not None:
+            unmatched_by_slug.setdefault(s_enc["d"], []).append(cand)
+    return titled_groups + list(unmatched_by_slug.values())
+
+
 def _check_thread_send(payload: dict, home: Path | None = None) -> dict | None:
     if payload.get("tool_name") not in THREAD_SEND_TOOLS:
         return None
@@ -758,14 +1735,24 @@ def _check_thread_send(payload: dict, home: Path | None = None) -> dict | None:
     message = tool_input.get("message")
     if not isinstance(thread_id, str) or not thread_id.strip():
         return None
+    tid = thread_id.strip()
     msg = message if isinstance(message, str) else ""
     root_home = Path.home() if home is None else home
-    title, is_child, _, _ = _statev2_thread_info(thread_id.strip(), root_home)
+    title, is_child, _, _, parent_id, payload_role, wt_path, row_found = _statev2_thread_record(tid, root_home)
 
-    is_review_thread = is_child and (
-        bool(REVIEW_SLUG_RE.search(thread_id))
-        or (title is not None and bool(REVIEW_TITLE_RE.search(title)))
+    role = (
+        resolve_thread_role(
+            tid,
+            title or "",
+            home=root_home,
+            parent_thread=parent_id if row_found else _current_parent_thread(payload),
+            payload_role=payload_role,
+            worktree_path=wt_path,
+        )
+        if is_child
+        else "builder"
     )
+    is_review_thread = is_child and role in ("review", "adversary")
     if is_review_thread or (is_child and msg and REVIEW_SEND_MSG_RE.search(msg)):
         return _deny(
             "Every new delegate review or re-check must be a fresh delegate_task (with brief, ledger, and diff), "
@@ -788,6 +1775,17 @@ def _check_thread_send(payload: dict, home: Path | None = None) -> dict | None:
                         f"Do not repurpose delegated child thread ({title[:60]!r}) for a different issue "
                         f"(#{new_issue}) via t3_thread_send. Launch a fresh delegate_task instead."
                     )
+        if role == "builder" and not _has_leading_extension_opt_in(tool_input, "extend-builder"):
+            run_cap = _configured_positive_int("AGENTS_MAX_BUILDER_RUNS", DEFAULT_MAX_BUILDER_FOLLOWUP_RUNS)
+            completed_runs = _statev2_completed_run_count(tid, root_home)
+            if completed_runs >= run_cap:
+                return _deny(
+                    f"Delegated builder thread already has {completed_runs} completed runs (cap {run_cap}). "
+                    "Continuing to pump a bloated builder transcript degrades quality and wastes context. "
+                    "Apply small edits directly, quarantine and escalate the PR to the user, or start a fresh "
+                    "worktree fix delegate with a concise handoff (or start the message with "
+                    "[extend-builder: <reason>] only if the user explicitly authorized extending)."
+                )
     return None
 
 
@@ -896,6 +1894,12 @@ def _active_builder_count(home: Path, now_ts: float | None = None) -> int:
         try:
             rows = conn.execute(
                 "SELECT t.thread_id, t.title, json_extract(t.payload_json, '$.worktreePath'), "
+                "json_extract(t.payload_json, '$.lineage.parentThreadId'), "
+                "COALESCE("
+                "  json_extract(t.payload_json, '$.role'),"
+                "  json_extract(t.payload_json, '$.delegation.role'),"
+                "  json_extract(t.payload_json, '$.lineage.role')"
+                "), "
                 "t.updated_at, r.requested_at "
                 "FROM orchestration_v2_projection_runs r "
                 "JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id "
@@ -917,8 +1921,8 @@ def _active_builder_count(home: Path, now_ts: float | None = None) -> int:
     except sqlite3.Error:
         return 0
     now = datetime.now(timezone.utc).timestamp() if now_ts is None else now_ts
-    by_thread: dict[str, tuple[str, str | None, float | None]] = {}
-    for tid, title, wt, updated_at, requested_at in rows:
+    by_thread: dict[str, tuple[str, str | None, str | None, str | None, float | None]] = {}
+    for tid, title, wt, parent_id, payload_role, updated_at, requested_at in rows:
         tid_s = tid if isinstance(tid, str) else ""
         if not tid_s:
             continue
@@ -926,20 +1930,28 @@ def _active_builder_count(home: Path, now_ts: float | None = None) -> int:
         latest_ts = max(ts_vals) if ts_vals else None
         prev = by_thread.get(tid_s)
         if prev is not None:
-            prev_title, prev_wt, prev_ts = prev
+            prev_title, prev_wt, prev_parent, prev_role, prev_ts = prev
             merged_ts = latest_ts if (latest_ts is not None and (prev_ts is None or latest_ts > prev_ts)) else prev_ts
-            by_thread[tid_s] = (prev_title, prev_wt, merged_ts)
+            by_thread[tid_s] = (prev_title, prev_wt, prev_parent, prev_role, merged_ts)
         else:
             wt_s = wt.strip() if isinstance(wt, str) and wt.strip() else None
-            by_thread[tid_s] = (title if isinstance(title, str) else "", wt_s, latest_ts)
+            parent_s = parent_id.strip() if isinstance(parent_id, str) and parent_id.strip() else None
+            role_s = payload_role.strip().lower() if isinstance(payload_role, str) and payload_role.strip() else None
+            by_thread[tid_s] = (title if isinstance(title, str) else "", wt_s, parent_s, role_s, latest_ts)
+    role_store = _load_delegate_roles(home, now_ts=now)
     count = 0
-    for tid_s, (title_s, wt_s, latest_ts) in by_thread.items():
+    for tid_s, (title_s, wt_s, parent_s, role_s, latest_ts) in by_thread.items():
         if latest_ts is not None and (now - latest_ts) > ACTIVE_RUN_MAX_IDLE_SECONDS:
             continue
-        if wt_s is not None:
-            count += 1
-            continue
-        if NON_BUILDER_SLUG_RE.search(tid_s) or NON_BUILDER_TITLE_RE.search(title_s):
+        if resolve_thread_role(
+            tid_s,
+            title_s,
+            parent_thread=parent_s,
+            payload_role=role_s,
+            worktree_path=wt_s,
+            role_store=role_store,
+            now_ts=now,
+        ) != "builder":
             continue
         count += 1
     return count
@@ -1098,16 +2110,922 @@ def _check_review_target_leak(payload: dict) -> dict | None:
     return None
 
 
+def _current_parent_thread(payload: dict) -> str | None:
+    explicit = payload.get("parent_thread_id")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    env_tid = os.environ.get("T3CODE_THREAD_ID", "").strip()
+    return env_tid or None
+
+
+def _unit_slug_title_body(unit: dict) -> tuple[str, str, str]:
+    slug = _extract_slug(str(unit.get("clientRequestId") or unit.get("task_name") or unit.get("name") or ""))
+    title = str(
+        unit.get("title")
+        or unit.get("description")
+        or unit.get("summary")
+        or unit.get("Role")
+        or unit.get("task_name")
+        or ""
+    )
+    body = next(
+        (
+            str(unit.get(k))
+            for k in ("task", "prompt", "Prompt", "brief", "message", "Message", "content", "input")
+            if isinstance(unit.get(k), str) and unit.get(k).strip()
+        ),
+        "",
+    )
+    return slug, title, body
+
+
+def classify_launch_role(
+    tool_name: str,
+    unit: dict,
+    slug: str,
+    title: str,
+    body: str,
+) -> str:
+    """Classify a launch into `'review'`, `'adversary'`, `'research'`, or `'builder'`."""
+    role = str(unit.get("role") or "").strip().lower()
+    if role == "review":
+        return _review_lane(slug, title, body)
+    if role == "research":
+        return "research"
+    if role == "implementation":
+        return "builder"
+    # Honor explicit reviewer/research subagent types before inferring builder from worktree isolation.
+    sub_type = str(
+        unit.get("subagent_type") or unit.get("agent_type") or unit.get("TypeName") or ""
+    ).strip().lower()
+    if sub_type in REVIEW_SUBAGENT_TYPES:
+        return "adversary" if sub_type == "adversary" else _review_lane(slug, title, body)
+    if sub_type in NON_REVIEW_SUBAGENT_TYPES:
+        return "research"
+    if unit.get("isolation") == "worktree":
+        return "builder"
+    ws = unit.get("workspaceStrategy")
+    if isinstance(ws, dict) and ws.get("type") == "worktree":
+        return "builder"
+
+    thread_role = classify_thread_role(slug, title, body=body)
+    if thread_role in ("review", "adversary", "research"):
+        return thread_role
+    if FIX_BUILDER_TITLE_RE.search(title) or (slug and FIX_BUILDER_SLUG_RE.search(slug)):
+        return "builder"
+
+    if tool_name in (
+        "Agent", "Task", "spawn_agent", "invoke_subagent",
+        "mcp__t3-code__delegate_task", "mcp__t3_code__delegate_task",
+    ) and body:
+        body_head = _strip_leading_directives(body)
+        if FIX_BUILDER_TITLE_RE.search(body_head[:200]):
+            return "builder"
+        if RESEARCH_TITLE_RE.search(body_head[:200]):
+            return "research"
+        if REVIEW_DELEGATION_RE.search(body_head[:400]) or REVIEW_TITLE_RE.search(body_head[:200]):
+            return _review_lane(slug, title, body_head)
+    return "builder"
+
+
+def _review_rounds_in_statev2(
+    home: Path,
+    *,
+    parent_thread: str | None,
+    title_key: object,
+    slug_key: object,
+    lane: str,
+    now_ts: float | None = None,
+) -> tuple[set[int], int]:
+    """Return `(numbered_rounds, unnumbered_count)` of completed or active/pending review threads."""
+    if not slug_key and not title_key:
+        return set(), 0
+    db_path = home / ".t3/userdata/statev2.sqlite"
+    if not db_path.is_file():
+        return set(), 0
+    try:
+        conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.5)
+        try:
+            rows = conn.execute(
+                "SELECT t.thread_id, t.title, t.updated_at, "
+                "json_extract(t.payload_json, '$.worktreePath'), "
+                "json_extract(t.payload_json, '$.lineage.parentThreadId'), "
+                "COALESCE("
+                "  json_extract(t.payload_json, '$.role'),"
+                "  json_extract(t.payload_json, '$.delegation.role'),"
+                "  json_extract(t.payload_json, '$.lineage.role')"
+                "), "
+                "EXISTS (SELECT 1 FROM orchestration_v2_projection_runs rc "
+                "        WHERE rc.thread_id = t.thread_id AND rc.status = 'completed'), "
+                "(SELECT r.status FROM orchestration_v2_projection_runs r "
+                " WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1), "
+                "(SELECT r.completed_at FROM orchestration_v2_projection_runs r "
+                " WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1), "
+                "(SELECT r.requested_at FROM orchestration_v2_projection_runs r "
+                " WHERE r.thread_id = t.thread_id ORDER BY r.ordinal DESC, r.run_id DESC LIMIT 1) "
+                "FROM orchestration_v2_projection_threads t "
+                "WHERE t.archived_at IS NULL AND t.deleted_at IS NULL "
+                "AND (t.thread_id LIKE 'thread:delegated-task:%' "
+                "     OR json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent')"
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return set(), 0
+
+    now = datetime.now(timezone.utc).timestamp() if now_ts is None else now_ts
+    role_store = _load_delegate_roles(home, now_ts=now)
+    candidates: list[dict[str, object]] = []
+    for tid, row_title, updated_at, wt, row_parent, payload_role, has_completed, latest_status, latest_comp, latest_req in rows:
+        if not isinstance(tid, str):
+            continue
+        is_completed = bool(has_completed)
+        is_pending = latest_status in ("running", "starting", "preparing", "queued") and latest_comp is None
+        if not is_completed and not is_pending:
+            continue
+        ts_vals = [ts for ts in (_parse_iso_ts(updated_at), _parse_iso_ts(latest_req)) if ts is not None]
+        latest_ts = max(ts_vals) if ts_vals else None
+        if not is_completed and is_pending and latest_ts is not None and (now - latest_ts) > ACTIVE_RUN_MAX_IDLE_SECONDS:
+            continue
+        if parent_thread is not None:
+            if row_parent != parent_thread:
+                continue
+        elif latest_ts is not None and (now - latest_ts) > REVIEW_LOOKBACK_SECONDS:
+            continue
+        row_title_s = row_title if isinstance(row_title, str) else ""
+        row_slug = _extract_slug(tid)
+        row_wt = wt.strip() if isinstance(wt, str) and wt.strip() else None
+        row_role = resolve_thread_role(
+            tid,
+            row_title_s,
+            parent_thread=row_parent if isinstance(row_parent, str) else None,
+            payload_role=payload_role,
+            worktree_path=row_wt,
+            role_store=role_store,
+            now_ts=now,
+        )
+        if row_role not in ("review", "adversary") or row_role != lane:
+            continue
+        row_title_key, row_slug_key = review_loop_keys(row_slug, row_title_s)
+        if not row_title_key and not row_slug_key:
+            continue
+        candidates.append({
+            "title_key": row_title_key,
+            "slug_key": row_slug_key,
+            "round": _extract_review_round(row_slug, row_title_s),
+        })
+
+    probe: dict[str, object] = {"title_key": title_key, "slug_key": slug_key, "_probe": True}
+    best_num: set[int] = set()
+    best_un = 0
+    best_eff = -1
+    for group in group_review_candidates([*candidates, probe]):
+        if not any(item is probe for item in group):
+            continue
+        g_num: set[int] = set()
+        g_un = 0
+        for item in group:
+            if item is probe:
+                continue
+            rd = item.get("round")
+            if isinstance(rd, int):
+                g_num.add(rd)
+            else:
+                g_un += 1
+        eff = effective_review_rounds(g_num, g_un)
+        if eff > best_eff:
+            best_num, best_un, best_eff = g_num, g_un, eff
+    return best_num, best_un
+
+
+_HISTORY_SCAN_RE = re.compile(
+    rb'spawn_agent|followup_task|send_input|"Agent"|"Task"|"SendMessage"|'
+    rb'invoke_subagent|send_message|tool_result|toolUseResult|function_call_output|'
+    rb'TOOL_RESPONSE|TOOL_RESULT|FUNCTION_RESPONSE|tool_call_id|'
+    rb'conversationId|conversation_id'
+)
+_AGENT_ID_TEXT_RE = re.compile(r"\bagentId\s*[:=]\s*[\"']?([A-Za-z0-9_-]{4,})", re.IGNORECASE)
+_CONV_ID_TEXT_RE = re.compile(r"\bconversationId[\"'\s:=]+([A-Za-z0-9_-]{6,})", re.IGNORECASE)
+_DENIED_OUTPUT_RE = re.compile(
+    r"(?:permissionDecision[\"'\s:]+deny|hook\s+(?:denied|blocked)|denied\s+by|review\s+round\s+(?:cap|\d+\s+exceeds))",
+    re.IGNORECASE,
+)
+
+
+def _normalize_native_target(target: object) -> str:
+    if not isinstance(target, str):
+        return ""
+    cleaned = target.strip()
+    if cleaned.startswith("/root/"):
+        cleaned = cleaned[len("/root/"):].strip()
+    return cleaned.lower()
+
+
+def _continuation_target(tool_name: str, unit: dict) -> str:
+    if tool_name in ("Agent", "Task"):
+        return _normalize_native_target(unit.get("resume"))
+    if tool_name == "SendMessage":
+        return _normalize_native_target(unit.get("to") or unit.get("recipient"))
+    if tool_name in ("followup_task", "send_input"):
+        return _normalize_native_target(unit.get("target") or unit.get("id") or unit.get("agent_id"))
+    if tool_name == "send_message":
+        return _normalize_native_target(unit.get("Recipient") or unit.get("recipient"))
+    return ""
+
+
+def _canonical_input_hash(inp: object) -> str:
+    try:
+        encoded = json.dumps(inp, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError):
+        encoded = repr(inp).encode("utf-8", errors="replace")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def _make_compact_event(call_id: str, tool: str, inp: dict) -> dict:
+    """Distill a transcript tool call into prompt-free hashed metadata safe to cache across turns."""
+    target = _continuation_target(tool, inp)
+    is_continuation = tool in NATIVE_CONTINUATION_TOOLS or bool(target)
+    slug, title, body = _unit_slug_title_body(inp)
+    aliases: set[str] = set()
+    if not is_continuation:
+        role = classify_launch_role(tool, inp, slug, title, body)
+        lane = "adversary" if role == "adversary" else "review"
+        tkey, skey = review_loop_keys(slug, title, body) if role in ("review", "adversary") else (None, None)
+        rd = _extract_review_round(slug, title, body) if role in ("review", "adversary") else None
+        for k in ("task_name", "name"):
+            a = _normalize_native_target(inp.get(k))
+            if a:
+                aliases.add(_digest_str(a))
+        if call_id:
+            aliases.add(_digest_str(call_id.lower()))
+    else:
+        role = classify_thread_role(target, title, body=body) if (target or title) else "builder"
+        lane = "adversary" if role == "adversary" else "review"
+        tkey, skey = review_loop_keys(target, title, body)
+        rd = _extract_review_round("", title, body)
+    return {
+        "call_id_hash": _digest_str(call_id) if call_id else "",
+        "tool": tool,
+        "is_continuation": is_continuation,
+        "target_hash": _digest_str(target) if target else "",
+        "role": role,
+        "lane": lane,
+        "title_key": _encode_loop_key(tkey),
+        "slug_key": _encode_loop_key(skey),
+        "declared_round": rd,
+        "aliases": sorted(aliases),
+        "has_result": False,
+        "failed": False,
+        "input_hash": _canonical_input_hash(inp),
+    }
+
+
+def _native_history_cache_path(path: Path, home: Path) -> Path:
+    try:
+        key_src = str(path.resolve())
+    except OSError:
+        key_src = str(path)
+    digest = hashlib.sha256(key_src.encode("utf-8", errors="replace")).hexdigest()[:24]
+    return home / ".agents" / "hooks" / "state" / "native-history" / f"{digest}.json"
+
+
+def _prune_old_cache_files(directory: Path, retention_s: float, keep: Path) -> None:
+    cutoff = time.time() - retention_s
+    try:
+        for entry in directory.iterdir():
+            if entry == keep or entry.suffix != ".json":
+                continue
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def _native_transcript_history(
+    transcript_path: object,
+    *,
+    home: Path | None = None,
+    current_tool_use_id: str | None = None,
+    current_tool_name: str | None = None,
+    current_tool_input: dict | None = None,
+) -> tuple[dict[str, dict], list[dict]]:
+    """Scan full transcript history incrementally (with prompt-free offset cache) across Claude/Codex/Antigravity."""
+    if not isinstance(transcript_path, str) or not transcript_path.strip():
+        return {}, []
+    path = Path(transcript_path)
+    if path.name == "transcript.jsonl":
+        full = path.with_name("transcript_full.jsonl")
+        if full.is_file():
+            path = full
+    try:
+        st = path.stat()
+    except OSError:
+        return {}, []
+    size = st.st_size
+    if size <= 0:
+        return {}, []
+
+    root_home = Path.home() if home is None else home
+    cache_path = _native_history_cache_path(path, root_home)
+
+    try:
+        with path.open("rb") as head_stream:
+            head_hash = hashlib.sha256(head_stream.read(4096)).hexdigest()[:16]
+    except OSError:
+        return {}, []
+
+    events: list[dict] = []
+    start_offset = 0
+    last_open_agy_call_id_hash: str | None = None
+    try:
+        if cache_path.is_file():
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(cached, dict)
+                and cached.get("v") == 3
+                and cached.get("ino") == st.st_ino
+                and cached.get("head_hash") == head_hash
+                and isinstance(cached.get("offset"), int)
+                and 0 <= cached["offset"] <= size
+                and isinstance(cached.get("events"), list)
+            ):
+                events = [ev for ev in cached["events"] if isinstance(ev, dict)]
+                start_offset = cached["offset"]
+                raw_last = cached.get("last_open_agy_call_id_hash")
+                last_open_agy_call_id_hash = raw_last if isinstance(raw_last, str) and raw_last else None
+    except (OSError, ValueError):
+        events = []
+        start_offset = 0
+        last_open_agy_call_id_hash = None
+
+    calls_by_id: dict[str, dict] = {
+        str(ev.get("call_id_hash")): ev
+        for ev in events
+        if isinstance(ev.get("call_id_hash"), str) and ev.get("call_id_hash")
+    }
+    last_open_agy_spawn = calls_by_id.get(last_open_agy_call_id_hash) if last_open_agy_call_id_hash else None
+
+    def add_alias(rec: dict, alias: str) -> None:
+        if not alias:
+            return
+        hashed = _digest_str(alias)
+        aliases = rec.setdefault("aliases", [])
+        if hashed not in aliases:
+            aliases.append(hashed)
+
+    def record_call(call_id: str, tool: str, inp: dict) -> dict:
+        rec = _make_compact_event(call_id, tool, inp)
+        events.append(rec)
+        cid_hash = rec.get("call_id_hash")
+        if isinstance(cid_hash, str) and cid_hash:
+            calls_by_id[cid_hash] = rec
+        return rec
+
+    def process_line(raw_line: bytes) -> None:
+        nonlocal last_open_agy_spawn
+        if not _HISTORY_SCAN_RE.search(raw_line):
+            return
+        try:
+            entry = json.loads(raw_line.decode("utf-8", errors="replace"))
+        except ValueError:
+            return
+        if not isinstance(entry, dict):
+            return
+        etype = entry.get("type")
+
+        # Claude assistant tool_use blocks
+        if etype == "assistant":
+            msg = entry.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict) or part.get("type") != "tool_use":
+                        continue
+                    name = part.get("name")
+                    inp = part.get("input")
+                    if name in ("Agent", "Task", "SendMessage") and isinstance(inp, dict):
+                        record_call(str(part.get("id") or ""), name, inp)
+
+        # Claude user tool_result / toolUseResult
+        elif etype == "user":
+            msg = entry.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            tur = entry.get("toolUseResult") if isinstance(entry.get("toolUseResult"), dict) else None
+            if isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict) or part.get("type") != "tool_result":
+                        continue
+                    raw_cid = str(part.get("tool_use_id") or "")
+                    rec = calls_by_id.get(_digest_str(raw_cid)) if raw_cid else None
+                    if rec is None:
+                        continue
+                    rec["has_result"] = True
+                    if part.get("is_error") is True:
+                        rec["failed"] = True
+                    if tur is not None:
+                        for key in ("agentId", "resumedAgentId", "revivedAgentId"):
+                            add_alias(rec, _normalize_native_target(tur.get(key)))
+                        if str(tur.get("status") or "").lower() in ("failed", "error", "cancelled", "denied"):
+                            rec["failed"] = True
+                    body_val = part.get("content")
+                    text = body_val if isinstance(body_val, str) else json.dumps(body_val) if body_val else ""
+                    if text:
+                        for m in _AGENT_ID_TEXT_RE.finditer(text):
+                            add_alias(rec, m.group(1).lower())
+                        if _DENIED_OUTPUT_RE.search(text[:400]):
+                            rec["failed"] = True
+
+        # Codex response_item function_call / function_call_output
+        elif etype == "response_item":
+            pl = entry.get("payload")
+            if not isinstance(pl, dict):
+                return
+            ptype = pl.get("type")
+            if ptype == "function_call":
+                name = pl.get("name")
+                if name in ("spawn_agent", "followup_task", "send_input"):
+                    raw_args = pl.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            inp = json.loads(raw_args)
+                        except ValueError:
+                            inp = {}
+                    elif isinstance(raw_args, dict):
+                        inp = raw_args
+                    else:
+                        inp = {}
+                    if isinstance(inp, dict):
+                        record_call(str(pl.get("call_id") or ""), name, inp)
+            elif ptype == "function_call_output":
+                raw_cid = str(pl.get("call_id") or "")
+                rec = calls_by_id.get(_digest_str(raw_cid)) if raw_cid else None
+                if rec is not None:
+                    rec["has_result"] = True
+                    out = pl.get("output")
+                    out_text = out if isinstance(out, str) else ""
+                    if out_text:
+                        if _DENIED_OUTPUT_RE.search(out_text[:400]):
+                            rec["failed"] = True
+                        try:
+                            parsed = json.loads(out_text)
+                        except ValueError:
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            for key in ("task_name", "agent_id", "id", "nickname"):
+                                add_alias(rec, _normalize_native_target(parsed.get(key)))
+                            if parsed.get("error") or str(parsed.get("status") or "").lower() in ("failed", "error", "denied"):
+                                rec["failed"] = True
+
+        # Antigravity PLANNER_RESPONSE & tool response steps
+        elif etype == "PLANNER_RESPONSE":
+            tcs = entry.get("tool_calls")
+            if isinstance(tcs, list):
+                for idx, tc in enumerate(tcs):
+                    if not isinstance(tc, dict):
+                        continue
+                    name = tc.get("name")
+                    if name not in ("invoke_subagent", "send_message"):
+                        continue
+                    raw_args = tc.get("arguments") or tc.get("args")
+                    if isinstance(raw_args, str):
+                        try:
+                            inp = json.loads(raw_args)
+                        except ValueError:
+                            inp = {}
+                    elif isinstance(raw_args, dict):
+                        inp = raw_args
+                    else:
+                        inp = {}
+                    if isinstance(inp, dict):
+                        cid = str(tc.get("id") or tc.get("call_id") or f"agy-{entry.get('step_index', len(events))}-{idx}")
+                        rec = record_call(cid, name, inp)
+                        if name == "invoke_subagent":
+                            last_open_agy_spawn = rec
+        else:
+            raw_cid = str(entry.get("tool_call_id") or entry.get("call_id") or "")
+            rec = calls_by_id.get(_digest_str(raw_cid)) if raw_cid else None
+            content_str = entry.get("content") if isinstance(entry.get("content"), str) else ""
+            if rec is None and last_open_agy_spawn is not None and content_str and _CONV_ID_TEXT_RE.search(content_str):
+                rec = last_open_agy_spawn
+            if rec is not None:
+                rec["has_result"] = True
+                if str(entry.get("status") or "").upper() == "ERROR" or (
+                    content_str and _DENIED_OUTPUT_RE.search(content_str[:400])
+                ):
+                    rec["failed"] = True
+                if content_str:
+                    for m in _CONV_ID_TEXT_RE.finditer(content_str):
+                        add_alias(rec, m.group(1).lower())
+                if rec is last_open_agy_spawn:
+                    last_open_agy_spawn = None
+
+    committed_offset = start_offset
+    trailing_partial: bytes | None = None
+    try:
+        with path.open("rb") as stream:
+            if start_offset > 0:
+                stream.seek(start_offset)
+            while True:
+                raw_line = stream.readline()
+                if not raw_line:
+                    break
+                if raw_line.endswith(b"\n"):
+                    process_line(raw_line)
+                    committed_offset = stream.tell()
+                else:
+                    trailing_partial = raw_line
+                    break
+    except OSError:
+        return {}, []
+
+    if committed_offset > start_offset:
+        _atomic_write_json(cache_path, {
+            "v": 3,
+            "ino": st.st_ino,
+            "head_hash": head_hash,
+            "offset": committed_offset,
+            "last_open_agy_call_id_hash": last_open_agy_spawn["call_id_hash"] if last_open_agy_spawn else None,
+            "events": events,
+            "at": time.time(),
+        })
+        if start_offset == 0:
+            _prune_old_cache_files(cache_path.parent, NATIVE_HISTORY_RETENTION_SECONDS, cache_path)
+
+    if trailing_partial is not None:
+        process_line(trailing_partial)
+
+    # Exclude the current in-flight PreToolUse call itself if the harness flushed it to transcript first.
+    excluded_idx: int | None = None
+    if current_tool_use_id:
+        cur_cid_hash = _digest_str(current_tool_use_id)
+        for idx in range(len(events) - 1, -1, -1):
+            if events[idx].get("call_id_hash") == cur_cid_hash:
+                excluded_idx = idx
+                break
+    elif events and current_tool_name:
+        last = events[-1]
+        cur_hash = _canonical_input_hash(current_tool_input)
+        if not last.get("has_result") and last.get("tool") == current_tool_name and last.get("input_hash") == cur_hash:
+            excluded_idx = len(events) - 1
+
+    agents: dict[str, dict] = {}
+    spawns: list[dict] = []
+    for idx, ev in enumerate(events):
+        if idx == excluded_idx or ev.get("failed"):
+            continue
+        is_continuation = bool(ev.get("is_continuation"))
+        aliases = [str(a) for a in ev.get("aliases", []) if isinstance(a, str) and a]
+
+        if not is_continuation:
+            role = str(ev.get("role") or "builder")
+            lane = str(ev.get("lane") or ("adversary" if role == "adversary" else "review"))
+            tkey = ev.get("title_key") if _is_encoded_key(ev.get("title_key")) else None
+            skey = ev.get("slug_key") if _is_encoded_key(ev.get("slug_key")) else None
+            rd = ev.get("declared_round") if isinstance(ev.get("declared_round"), int) else None
+            agent_rec = {
+                "role": role,
+                "lane": lane,
+                "title_key": tkey,
+                "slug_key": skey,
+                "turns": 1,
+                "numbered": {rd} if rd is not None else set(),
+                "unnumbered": 0 if rd is not None else 1,
+            }
+            spawns.append(agent_rec)
+            for alias in aliases:
+                agents[alias] = agent_rec
+        else:
+            target_hash = str(ev.get("target_hash") or "")
+            if not target_hash:
+                continue
+            agent_rec = agents.get(target_hash)
+            if agent_rec is None:
+                inferred = str(ev.get("role") or "builder")
+                if inferred in ("review", "adversary"):
+                    tkey = ev.get("title_key") if _is_encoded_key(ev.get("title_key")) else None
+                    skey = ev.get("slug_key") if _is_encoded_key(ev.get("slug_key")) else None
+                    agent_rec = {
+                        "role": inferred,
+                        "lane": inferred,
+                        "title_key": tkey,
+                        "slug_key": skey,
+                        "turns": 0,
+                        "numbered": set(),
+                        "unnumbered": 0,
+                    }
+                    agents[target_hash] = agent_rec
+                    spawns.append(agent_rec)
+                else:
+                    continue
+            agent_rec["turns"] += 1
+            if agent_rec["role"] in ("review", "adversary"):
+                rd = ev.get("declared_round") if isinstance(ev.get("declared_round"), int) else None
+                if rd is not None:
+                    agent_rec["numbered"].add(rd)
+                else:
+                    agent_rec["unnumbered"] += 1
+                ev_tkey = ev.get("title_key") if _is_encoded_key(ev.get("title_key")) else None
+                if agent_rec["title_key"] is None and ev_tkey:
+                    agent_rec["title_key"] = ev_tkey
+            for alias in aliases:
+                agents[alias] = agent_rec
+    return agents, spawns
+
+
+def _native_loop_rounds(
+    spawns: list[dict],
+    *,
+    title_key: object,
+    slug_key: object,
+    lane: str,
+) -> tuple[set[int], int]:
+    if not title_key and not slug_key:
+        return set(), 0
+    lane_spawns: list[dict[str, object]] = [
+        rec for rec in spawns
+        if rec["role"] in ("review", "adversary") and rec["lane"] == lane
+    ]
+    probe: dict[str, object] = {"title_key": title_key, "slug_key": slug_key, "_probe": True}
+    best_num: set[int] = set()
+    best_un = 0
+    best_eff = -1
+    for group in group_review_candidates([*lane_spawns, probe]):
+        if not any(item is probe for item in group):
+            continue
+        g_num: set[int] = set()
+        g_un = 0
+        for rec in group:
+            if rec is probe:
+                continue
+            rec_num = rec["numbered"]
+            if isinstance(rec_num, set):
+                g_num.update(rec_num)
+            extra = max(int(rec["unnumbered"]), int(rec["turns"]) - len(rec_num if isinstance(rec_num, set) else ()))
+            g_un += max(0, extra)
+        eff = effective_review_rounds(g_num, g_un)
+        if eff > best_eff:
+            best_num, best_un, best_eff = g_num, g_un, eff
+    return best_num, best_un
+
+
+def _deny_review_cap(reason: str) -> dict:
+    return _deny(
+        f"{reason} Stop looping, quarantine this PR, summarize open/disputed findings for the user, "
+        "and wait for explicit approval (or start the prompt with [extend-review: <reason>] only if "
+        "the user explicitly authorized more rounds)."
+    )
+
+
+def _check_native_continuation(
+    unit: dict,
+    *,
+    tool_name: str,
+    payload: dict,
+    parent_thread: str | None,
+    home: Path,
+    review_cap: int,
+    builder_cap: int,
+) -> dict | None:
+    target = _continuation_target(tool_name, unit)
+    _, summary, body = _unit_slug_title_body(unit)
+    cur_id = str(payload.get("tool_use_id") or payload.get("call_id") or "") or None
+    agents, spawns = _native_transcript_history(
+        payload.get("transcript_path"),
+        home=home,
+        current_tool_use_id=cur_id,
+        current_tool_name=tool_name,
+        current_tool_input=unit,
+    )
+    agent_rec = agents.get(_digest_str(target)) if target else None
+
+    if agent_rec is None:
+        inferred = classify_thread_role(target, summary, body=body) if (target or summary) else "builder"
+        if inferred not in ("review", "adversary"):
+            if body and REVIEW_SEND_MSG_RE.search(_strip_leading_directives(body)):
+                inferred = _review_lane(target, summary, body)
+            else:
+                return None
+        if _has_leading_extension_opt_in(unit, "extend-review"):
+            return None
+        declared_round = _extract_review_round(target, summary, body)
+        if declared_round is not None and declared_round > review_cap:
+            return _deny_review_cap(
+                f"Review round {declared_round} exceeds the {review_cap}-round cap "
+                f"(agent-roles budget: 3 default, {review_cap} max)."
+            )
+        tkey, skey = review_loop_keys(target, summary, body)
+        if tkey or skey:
+            s_num, s_un = _review_rounds_in_statev2(
+                home, parent_thread=parent_thread, title_key=tkey, slug_key=skey, lane=inferred,
+            )
+            counted = effective_review_rounds(s_num, s_un)
+            if counted >= review_cap:
+                return _deny_review_cap(
+                    f"Review round cap reached for {(tkey or skey)!r} ({inferred} lane already has "
+                    f"{counted} completed/active rounds, cap {review_cap})."
+                )
+        return None
+
+    role = agent_rec["role"]
+    if role == "research":
+        return None
+    if role == "builder":
+        if _has_leading_extension_opt_in(unit, "extend-builder"):
+            return None
+        turns = int(agent_rec["turns"])
+        if turns >= builder_cap:
+            return _deny(
+                f"Native builder subagent {target!r} already has {turns} turns (cap {builder_cap}). "
+                "Apply small edits directly, quarantine and escalate to the user, or start a fresh "
+                "builder with a concise handoff (or start the message with [extend-builder: <reason>] "
+                "only if the user explicitly authorized extending)."
+            )
+        return None
+
+    # Reviewer or adversary continuation.
+    if _has_leading_extension_opt_in(unit, "extend-review"):
+        return None
+    lane = agent_rec["lane"]
+    declared_round = _extract_review_round("", summary, body)
+    if declared_round is not None and declared_round > review_cap:
+        return _deny_review_cap(
+            f"Review round {declared_round} exceeds the {review_cap}-round cap "
+            f"(agent-roles budget: 3 default, {review_cap} max)."
+        )
+    cur_tkey, cur_skey = review_loop_keys("", summary, body)
+    tkey = agent_rec["title_key"] or cur_tkey
+    skey = agent_rec["slug_key"] or cur_skey
+    s_num, s_un = _review_rounds_in_statev2(
+        home, parent_thread=parent_thread, title_key=tkey, slug_key=skey, lane=lane,
+    )
+    n_num, n_un = _native_loop_rounds(spawns, title_key=tkey, slug_key=skey, lane=lane)
+    combined_rounds = effective_review_rounds(s_num | n_num, s_un + n_un)
+    effective_prior = max(int(agent_rec["turns"]), combined_rounds)
+    if effective_prior >= review_cap:
+        label = cur_tkey or cur_skey or target or "this loop"
+        return _deny_review_cap(
+            f"Review round cap reached for {label!r} ({lane} lane already has {effective_prior} "
+            f"completed/active rounds, cap {review_cap})."
+        )
+    return None
+
+
+def _check_review_round_cap_unit(
+    unit: dict,
+    *,
+    tool_name: str,
+    payload: dict,
+    parent_thread: str | None,
+    home: Path,
+    cap: int,
+    builder_cap: int,
+    batch_entries: list[tuple[str, str | None, str | None, int | None]] | None = None,
+) -> dict | None:
+    if tool_name in ("Agent", "Task") and _continuation_target(tool_name, unit):
+        return _check_native_continuation(
+            unit,
+            tool_name=tool_name,
+            payload=payload,
+            parent_thread=parent_thread,
+            home=home,
+            review_cap=cap,
+            builder_cap=builder_cap,
+        )
+
+    slug, title, body = _unit_slug_title_body(unit)
+    role = classify_launch_role(tool_name, unit, slug, title, body)
+    if role not in ("review", "adversary"):
+        return None
+    title_key, slug_key = review_loop_keys(slug, title, body)
+    declared_round = _extract_review_round(slug, title, body)
+    lane = role
+
+    if _has_leading_extension_opt_in(unit, "extend-review"):
+        if batch_entries is not None:
+            batch_entries.append((lane, title_key, slug_key, declared_round))
+        return None
+
+    if declared_round is not None and declared_round > cap:
+        return _deny_review_cap(
+            f"Review round {declared_round} exceeds the {cap}-round cap "
+            f"(agent-roles budget: 3 default, {cap} max)."
+        )
+
+    s_num, s_un = _review_rounds_in_statev2(
+        home,
+        parent_thread=parent_thread,
+        title_key=title_key,
+        slug_key=slug_key,
+        lane=lane,
+    )
+    cur_id = str(payload.get("tool_use_id") or payload.get("call_id") or "") or None
+    _, spawns = _native_transcript_history(
+        payload.get("transcript_path"),
+        home=home,
+        current_tool_use_id=cur_id,
+        current_tool_name=tool_name,
+        current_tool_input=unit,
+    )
+    n_num, n_un = _native_loop_rounds(spawns, title_key=title_key, slug_key=slug_key, lane=lane)
+    b_num: set[int] = set()
+    b_un = 0
+    if batch_entries:
+        for b_lane, b_tkey, b_skey, b_rd in batch_entries:
+            if b_lane != lane:
+                continue
+            if not _loops_match(title_key, slug_key, b_tkey, b_skey):
+                continue
+            if b_rd is not None:
+                b_num.add(b_rd)
+            else:
+                b_un += 1
+    numbered = s_num | n_num | b_num
+    counted_rounds = effective_review_rounds(numbered, s_un + n_un + b_un)
+    would_exceed = (
+        (declared_round is None and counted_rounds >= cap)
+        or (declared_round is not None and declared_round not in numbered and counted_rounds >= cap)
+    )
+    if would_exceed:
+        loop_label = title_key or slug_key or "this loop"
+        return _deny_review_cap(
+            f"Review round cap reached for {loop_label!r} ({lane} lane already has {counted_rounds} "
+            f"completed/active rounds, cap {cap})."
+        )
+    if batch_entries is not None:
+        batch_entries.append((lane, title_key, slug_key, declared_round))
+    return None
+
+
+def _check_review_round_cap(payload: dict, home: Path | None = None) -> dict | None:
+    tool_name = str(payload.get("tool_name") or "")
+    if tool_name not in (DELEGATION_TOOLS | NATIVE_CONTINUATION_TOOLS):
+        return None
+    tool_input = _unwrap_input(payload)
+    if not tool_input:
+        return None
+    root_home = Path.home() if home is None else home
+    parent_thread = _current_parent_thread(payload)
+    cap = _configured_positive_int("AGENTS_MAX_REVIEW_ROUNDS", DEFAULT_MAX_REVIEW_ROUNDS)
+    builder_cap = _configured_positive_int("AGENTS_MAX_BUILDER_RUNS", DEFAULT_MAX_BUILDER_FOLLOWUP_RUNS)
+
+    if tool_name in NATIVE_CONTINUATION_TOOLS:
+        return _check_native_continuation(
+            tool_input,
+            tool_name=tool_name,
+            payload=payload,
+            parent_thread=parent_thread,
+            home=root_home,
+            review_cap=cap,
+            builder_cap=builder_cap,
+        )
+
+    if tool_name in ("mcp__t3-code__create_threads", "mcp__t3_code__create_threads") and isinstance(tool_input.get("threads"), list):
+        batch_entries: list[tuple[str, str | None, str | None, int | None]] = []
+        for item in tool_input["threads"]:
+            if not isinstance(item, dict):
+                continue
+            denied = _check_review_round_cap_unit(
+                item,
+                tool_name=tool_name,
+                payload=payload,
+                parent_thread=parent_thread,
+                home=root_home,
+                cap=cap,
+                builder_cap=builder_cap,
+                batch_entries=batch_entries,
+            )
+            if denied:
+                return denied
+        return None
+
+    return _check_review_round_cap_unit(
+        tool_input,
+        tool_name=tool_name,
+        payload=payload,
+        parent_thread=parent_thread,
+        home=root_home,
+        cap=cap,
+        builder_cap=builder_cap,
+    )
+
+
 def guard(payload: dict, home: Path | None = None) -> dict | None:
     if payload.get("tool_name") not in TOOLS:
         return None
-    return (
+    denied = (
         _check_child_no_delegation(payload, home=home)
         or _check_thread_send(payload, home=home)
         or _check_review_target_leak(payload)
+        or _check_review_round_cap(payload, home=home)
         or _check_claude_max_effort(payload, home=home)
         or _check_claude_fork(payload)
         or _check_antigravity_3p_inherit(payload)
         or _check_ultra_tier(payload, home=home)
         or _check_concurrency_and_resources(payload, home=home)
     )
+    if denied is None:
+        _record_declared_launch_roles(payload, home=home)
+    return denied

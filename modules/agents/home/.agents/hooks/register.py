@@ -79,7 +79,7 @@ def handlers(home: Path, provider: str) -> dict:
         # Exact tool names, one group each; PreInvocation refreshes mid-session budget when stale.
         handler = {"type": "command", "command": command, "timeout": 10}
         return {"PreToolUse": [{"matcher": tool, "hooks": [dict(handler)]}
-                               for tool in ("run_command", "invoke_subagent",
+                               for tool in ("run_command", "invoke_subagent", "send_message",
                                             "mcp_t3-code_delegate_task",
                                             "mcp_t3-code_t3_thread_launch",
                                             "mcp_t3-code_create_threads",

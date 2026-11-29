@@ -67,6 +67,7 @@ class ModelGuardTests(unittest.TestCase):
         """Create a T3 statev2.sqlite projection matching live thread/run columns."""
         db = self.home / ".t3/userdata/statev2.sqlite"
         db.parent.mkdir(parents=True, exist_ok=True)
+        db.unlink(missing_ok=True)
         conn = sqlite3.connect(db)
         try:
             conn.execute(
@@ -83,7 +84,11 @@ class ModelGuardTests(unittest.TestCase):
                 model = row[6] if len(row) > 6 else None
                 updated_at = row[7] if len(row) > 7 else None
                 archived_at = row[8] if len(row) > 8 else None
-                payload = {"worktreePath": wt, "lineage": {"relationshipToParent": rel}}
+                parent_id = row[9] if len(row) > 9 else None
+                lineage: dict[str, object] = {"relationshipToParent": rel}
+                if parent_id is not None:
+                    lineage["parentThreadId"] = parent_id
+                payload = {"worktreePath": wt, "lineage": lineage}
                 if provider:
                     payload["providerInstanceId"] = provider
                 if model or provider:
@@ -551,6 +556,806 @@ class ModelGuardTests(unittest.TestCase):
                 out = native.dispatch("claude", payload).get("hookSpecificOutput", {})
             self.assertEqual(out.get("permissionDecision"), "deny", (tool, snippet))
             self.assertIn(snippet, out.get("permissionDecisionReason", ""))
+
+    def test_review_round_cap_blocks_excess_rounds_while_allowing_lanes_retries_waves_and_opt_in(self):
+        ts = "2026-11-28T12:00:00Z"
+        rows = [
+            # Loop #42: 5 completed reviews + 4 completed adversaries + 1 failed adversary R5 under coord-1.
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Aorch-w1-42-review-r{i}",
+               f"Review #42 R{i}: verify fixes", None, "subagent", "completed", None, None, ts, None, "coord-1")
+              for i in range(1, 6)],
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Aorch-w1-42-adversary-r{i}",
+               f"Adversary #42 R{i}: live probes", None, "subagent", "completed", None, None, ts, None, "coord-1")
+              for i in range(1, 5)],
+            ("thread:delegated-task:cmd%3Adelegate-task%3Aorch-w1-42-adversary-r5",
+             "Adversary #42 R5: live probes", None, "subagent", "failed", None, None, ts, None, "coord-1"),
+            # Distinct waves of epic #77 under coord-1: Wave A has 4 completed rounds, Wave B has 2.
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Aorch-w2-77-alpha-review-r{i}",
+               f"Review #77 Wave A R{i}: verify fixes", None, "subagent", "completed", None, None, ts, None, "coord-1")
+              for i in range(1, 5)],
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Aorch-w2-77-beta-review-r{i}",
+               f"Review #77 Wave B R{i}: verify fixes", None, "subagent", "completed", None, None, ts, None, "coord-1")
+              for i in range(1, 3)],
+            # Multi-seat Council: 3 parallel seats in R1 + 3 parallel seats in R2 (6 threads, 2 distinct rounds).
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Acouncil-99-review-r{rd}-{seat}",
+               f"Council #99 R{rd} ({seat})", None, "subagent", "completed", None, None, ts, None, "coord-1")
+              for rd in (1, 2) for seat in ("a", "b", "c")],
+        ]
+        self._seed_statev2(rows)
+
+        with patch.dict(os.environ, {"T3CODE_THREAD_ID": "coord-1"}):
+            # Denied: explicit R6, explicit Round 18 in body, unnumbered 6th review for #42, native Agent R6, batch item 1.
+            for tool, inp in (
+                ("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "orch-w1-42-review-r6",
+                    "title": "Review #42 R6: verify R12 fixes",
+                    "role": "review",
+                    "task": "Review only. Verify fixes.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "role": "review",
+                    "task": "You are the independent code reviewer for issue #42, Round 18.\nVerify Round 17 items.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "title": "Review #42 final check",
+                    "role": "review",
+                    "task": "Check the latest commit.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("Agent", {
+                    "subagent_type": "reviewer",
+                    "prompt": "Round 6 review of the parser changes.",
+                }),
+                ("mcp__t3-code__create_threads", {
+                    "threads": [
+                        {"title": "Review #42 R6", "role": "review", "prompt": "[extend-review: ok] review"},
+                        {"title": "Review #42 R6", "role": "review", "prompt": "review without opt-in"},
+                    ],
+                }),
+            ):
+                out = self.decide(tool, inp)
+                self.assertEqual(out.get("permissionDecision"), "deny", (tool, inp))
+                self.assertIn("[extend-review:", out.get("permissionDecisionReason", ""))
+
+            # Allowed: finding IDs after ':' in R5, adversary R5 retry after failure, second model on R5,
+            # distinct wave of epic #77, Council R3 after 6 parallel R1+R2 seats, fix builder, explicit opt-in,
+            # and historical round references in a fresh review title/body (R5).
+            for tool, inp in (
+                ("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "orch-w3-50-review-r5",
+                    "title": "Review #50 R5 (final): verify R71-R78 fixes",
+                    "role": "review",
+                    "task": "Review only. Verify Round 4 findings R71-R78.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "orch-w1-42-adversary-r5b",
+                    "title": "Adversary #42 R5: live probes",
+                    "role": "review",
+                    "task": "Act as the independent adversary, Round 5.",
+                    "target": {"model": "gemini-4-neon"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "orch-w1-42-review-r5-opus",
+                    "title": "Review #42 R5 (claude-opus-5-5)",
+                    "role": "review",
+                    "task": "Second review on Round 5.",
+                    "target": {"model": "claude-opus-5-5"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "orch-w2-77-beta-review-r3",
+                    "title": "Review #77 Wave B R3: verify R1-R7 fixes",
+                    "role": "review",
+                    "task": "Review only.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "council-99-review-r3-a",
+                    "title": "Council #99 R3 (a)",
+                    "role": "review",
+                    "task": "Council round 3 seat a.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "orch-w1-42-fix-r6",
+                    "title": "Fix #42 review round 6 findings",
+                    "isolation": "worktree",
+                    "task": "Fix review round 6 findings in worktree.",
+                    "target": {"model": "claude-sonnet-5-5"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "orch-w1-42-review-r6",
+                    "title": "Review #42 R6",
+                    "role": "review",
+                    "task": "[extend-review: user approved R6] verify security fix.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "orch-w1-42-review-r6-stacked",
+                    "title": "Review #42 R6",
+                    "role": "review",
+                    "task": "[ultra: security] [extend-review: user approved R6]\nVerify security fix.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "orch-w9-10-review-r1",
+                    "title": "Review #10: follow up from Round 6",
+                    "role": "review",
+                    "task": "Review #10.\nContext: follow up from Round 6 of earlier work.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "title": "Review #10 follow up from Round 6",
+                    "role": "review",
+                    "task": "Review only. Check #10.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "parser-r18-review",
+                    "title": "Recheck parser error state",
+                    "role": "review",
+                    "task": "Verify fix for finding R18.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "review-105",
+                    "title": "Review #105",
+                    "role": "review",
+                    "task": "Initial review of #105.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("mcp__t3-code__delegate_task", {
+                    "title": "Review #106",
+                    "role": "review",
+                    "task": "Check whether Round 8 covered retries.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }),
+                ("Agent", {
+                    "subagent_type": "reviewer",
+                    "description": "Review #107",
+                    "prompt": "Read ~/.agents/roles/reviewer.md.\nCheck whether Round 8 covered retries.",
+                }),
+            ):
+                self.assertEqual(self.decide(tool, inp), {}, (tool, inp))
+
+            # R2: Changing clientRequestId (e.g. pr42-refresh-review) cannot evade the cap for the same loop.
+            for renamed_inp in (
+                {"clientRequestId": "pr42-refresh-review", "title": "Review #42", "role": "review",
+                 "task": "Review only.", "target": {"model": "gpt-6.2-sol"}},
+                {"clientRequestId": "brand-new-id-review", "title": "Review PR #42", "role": "review",
+                 "task": "Review only.", "target": {"model": "gpt-6.2-sol"}},
+            ):
+                out_rename = self.decide("mcp__t3-code__delegate_task", renamed_inp)
+                self.assertEqual(out_rename.get("permissionDecision"), "deny", renamed_inp)
+
+            # R1: Claude Agent with description="Review #42 R6" or unnumbered "Review #42" + standard brief is denied.
+            for agent_inp in (
+                {"description": "Review #42 R6", "subagent_type": "reviewer",
+                 "prompt": "Read ~/.agents/roles/reviewer.md and follow its instructions."},
+                {"description": "Review #42", "subagent_type": "reviewer",
+                 "prompt": "Read ~/.agents/roles/reviewer.md and follow its instructions."},
+                {"title": "#10: Round 6 review", "subagent_type": "reviewer", "prompt": "Review #10."},
+            ):
+                out_agent = self.decide("Agent", agent_inp)
+                self.assertEqual(out_agent.get("permissionDecision"), "deny", agent_inp)
+
+            # R3: Placeholder reasons and quoted mid-body extension markers must NOT bypass the review cap.
+            for bad_opt in (
+                "[extend-review: <reason>] Review #42 R6.",
+                "[extend-review: <short reason>] Review #42 R6.",
+                "[extend-review: reason] Review #42 R6.",
+                "[extend-review: ...] Review #42 R6.",
+                "Read agent-roles/SKILL.md: do not pass [extend-review: user approved] without asking.",
+                "Quoted `[extend-review: <reason>]` in review brief.",
+            ):
+                out_bad = self.decide("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "orch-w1-42-review-r6",
+                    "title": "Review #42 R6",
+                    "role": "review",
+                    "task": bad_opt,
+                    "target": {"model": "gpt-6.2-sol"},
+                })
+                self.assertEqual(out_bad.get("permissionDecision"), "deny", bad_opt)
+
+    def test_pending_review_round_counts_toward_cap_while_allowing_parallel_seat_and_failed_retry(self):
+        ts = "2026-11-28T12:00:00Z"
+        rows = [
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Apr88-review-r{i}",
+               f"Review #88 R{i}", None, "subagent", "completed", None, None, ts, None, "coord-p")
+              for i in range(1, 5)],
+            ("thread:delegated-task:cmd%3Adelegate-task%3Apr88-review-r5",
+             "Review #88 R5", None, "subagent", "running", None, None, ts, None, "coord-p"),
+            # R4: Completed R5 on #89 whose later retry run (ordinal 2) failed must still retain completed R5!
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Apr89-review-r{i}",
+               f"Review #89 R{i}", None, "subagent", "completed", None, None, ts, None, "coord-p")
+              for i in range(1, 6)],
+            # R2: Descriptive suffix added mid-loop ("resource guard") must stay in the same #42 loop.
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Apr42-review-r{i}",
+               f"Review #42 R{i}", None, "subagent", "completed", None, None, ts, None, "coord-p")
+              for i in range(1, 4)],
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Apr42-review-r{i}",
+               f"Review #42 resource guard R{i}", None, "subagent", "completed", None, None, ts, None, "coord-p")
+              for i in range(4, 6)],
+            # R2: Parenthetical wave qualifiers (`Review #42 (Wave A)`) normalize identically to `Review #42 Wave A`
+            # and stay distinct from `Review #42 (Wave B)`.
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Apr42-pwa-review-r{i}",
+               f"Review #42 (Wave A) R{i}", None, "subagent", "completed", None, None, ts, None, "coord-p")
+              for i in range(1, 6)],
+            # R10: 4 completed rounds on #90 -> single create_threads batch with 2 unnumbered reviews must deny 2nd.
+            *[(f"thread:delegated-task:cmd%3Adelegate-task%3Apr90-review-r{i}",
+               f"Review #90 R{i}", None, "subagent", "completed", None, None, ts, None, "coord-p")
+              for i in range(1, 5)],
+        ]
+        extra_runs = [
+            ("thread:delegated-task:cmd%3Adelegate-task%3Apr89-review-r5", 2, "failed", ts, ts),
+        ]
+        self._seed_statev2(rows, extra_runs=extra_runs)
+        now_ts = model_guard._parse_iso_ts("2026-11-28T12:05:00Z")
+        real_dt = model_guard.datetime
+        with patch.dict(os.environ, {"T3CODE_THREAD_ID": "coord-p"}), \
+             patch.object(model_guard, "datetime") as mock_dt:
+            mock_dt.now.return_value = real_dt.fromtimestamp(now_ts, tz=model_guard.timezone.utc)
+            mock_dt.fromisoformat.side_effect = real_dt.fromisoformat
+            # 4 completed + 1 running 5th blocks an unnumbered 6th review on #88.
+            out_unnum = self.decide("mcp__t3-code__delegate_task", {
+                "title": "Review #88", "role": "review", "task": "Check latest commit.",
+                "target": {"model": "gpt-6.2-sol"},
+            })
+            self.assertEqual(out_unnum.get("permissionDecision"), "deny")
+            # Additional seat in existing running R5 is still allowed.
+            self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
+                "clientRequestId": "pr88-review-r5-opus",
+                "title": "Review #88 R5 (claude-opus-5-5)",
+                "role": "review",
+                "task": "Second seat on R5.",
+                "target": {"model": "claude-opus-5-5"},
+            }), {})
+            # R4: Completed R5 followed by a failed retry on #89 still blocks an unnumbered 6th review.
+            out_r4 = self.decide("mcp__t3-code__delegate_task", {
+                "title": "Review #89", "role": "review", "task": "Check latest commit.",
+                "target": {"model": "gpt-6.2-sol"},
+            })
+            self.assertEqual(out_r4.get("permissionDecision"), "deny")
+            # R2: Descriptive suffix ("resource guard") and prose parenthetical ("partial rollout", "part of rollout")
+            # must stay in the same `#42` loop without fabricating a fake qualifier.
+            for r2_title in (
+                "Review #42 resource guard",
+                "Review #42 (partial rollout)",
+                "Review #42 (part of rollout)",
+                "Review #42 (stage cleanup)",
+            ):
+                out_r2 = self.decide("mcp__t3-code__delegate_task", {
+                    "title": r2_title, "role": "review", "task": "Verify fixes.",
+                    "target": {"model": "gpt-6.2-sol"},
+                })
+                self.assertEqual(out_r2.get("permissionDecision"), "deny", r2_title)
+            # R11: Generic round suffix in slug (`shared-review-r1`) must NOT masquerade as issue `#1`
+            # and override `Review #1 (Round 6)`.
+            for r11_slug, r11_title in (
+                ("shared-review-r1", "Review #1 (Round 6)"),
+                ("pr1-review-r1", "Review #1 (Round 6)"),
+                ("pr42-review-r6", "Review #42 R1"),
+            ):
+                out_r11 = self.decide("mcp__t3-code__delegate_task", {
+                    "clientRequestId": r11_slug,
+                    "title": r11_title,
+                    "role": "review",
+                    "task": "Review only.",
+                    "target": {"model": "gpt-6.2-sol"},
+                })
+                self.assertEqual(out_r11.get("permissionDecision"), "deny", (r11_slug, r11_title))
+            # R2: Parenthetical `(Wave A)` matches `Wave A`, `(Wave: A)`, and `Wave: A` (all denied),
+            # while `(Wave B)` stays distinct (allowed).
+            for wave_a_title in (
+                "Review #42 Wave A",
+                "Review #42 (Wave: A)",
+                "Review #42 Wave: A",
+                "Review #42 (Wave: A): verify fixes",
+            ):
+                out_r2_wa = self.decide("mcp__t3-code__delegate_task", {
+                    "title": wave_a_title, "role": "review", "task": "Verify fixes.",
+                    "target": {"model": "gpt-6.2-sol"},
+                })
+                self.assertEqual(out_r2_wa.get("permissionDecision"), "deny", wave_a_title)
+            self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
+                "title": "Review #42 (Wave B)", "role": "review", "task": "Start Wave B review.",
+                "target": {"model": "gpt-6.2-sol"},
+            }), {})
+            # R10: Single create_threads batch with two unnumbered reviews after 4 completed rounds denies the 2nd.
+            out_r10 = self.decide("mcp__t3-code__create_threads", {
+                "threads": [
+                    {"title": "Review #90", "role": "review", "prompt": "Check latest commit."},
+                    {"title": "Review #90", "role": "review", "prompt": "Another unnumbered check."},
+                ],
+            })
+            self.assertEqual(out_r10.get("permissionDecision"), "deny")
+            # Two parallel seats for the same Round 5 in one create_threads batch remain allowed.
+            self.assertEqual(self.decide("mcp__t3-code__create_threads", {
+                "threads": [
+                    {"title": "Review #90 R5 (a)", "role": "review", "prompt": "Seat A."},
+                    {"title": "Review #90 R5 (b)", "role": "review", "prompt": "Seat B."},
+                ],
+            }), {})
+
+    def test_native_reviewer_continuations_enforced_across_codex_claude_and_antigravity(self):
+        # 1) Codex spawn_agent + 4 followup_task turns (= 5 rounds) blocks the 5th followup_task (Round 6).
+        codex_tr = self.home / "codex-review.jsonl"
+        codex_lines = [
+            json.dumps({"type": "response_item", "payload": {
+                "type": "function_call", "call_id": "c0", "name": "spawn_agent",
+                "arguments": json.dumps({"task_name": "review", "agent_type": "reviewer", "message": "Review #42."}),
+            }}),
+            json.dumps({"type": "response_item", "payload": {
+                "type": "function_call_output", "call_id": "c0", "output": json.dumps({"task_name": "/root/review"}),
+            }}),
+            json.dumps({"type": "response_item", "payload": {
+                "type": "function_call", "call_id": "c_res", "name": "spawn_agent",
+                "arguments": json.dumps({"task_name": "research_api", "agent_type": "explorer", "message": "Explore API."}),
+            }}),
+            json.dumps({"type": "response_item", "payload": {
+                "type": "function_call_output", "call_id": "c_res", "output": json.dumps({"task_name": "/root/research_api"}),
+            }}),
+        ]
+        for idx in range(1, 5):
+            codex_lines.append(json.dumps({"type": "response_item", "payload": {
+                "type": "function_call", "call_id": f"f{idx}", "name": "followup_task",
+                "arguments": json.dumps({"target": "review", "message": f"Re-review after R{idx} fixes."}),
+            }}))
+            codex_lines.append(json.dumps({"type": "response_item", "payload": {
+                "type": "function_call_output", "call_id": f"f{idx}", "output": "ok",
+            }}))
+        # Also 6 research followups -> research must never be turn-capped.
+        for idx in range(1, 7):
+            codex_lines.append(json.dumps({"type": "response_item", "payload": {
+                "type": "function_call", "call_id": f"rf{idx}", "name": "followup_task",
+                "arguments": json.dumps({"target": "research_api", "message": f"Check detail {idx}"}),
+            }}))
+            codex_lines.append(json.dumps({"type": "response_item", "payload": {
+                "type": "function_call_output", "call_id": f"rf{idx}", "output": "ok",
+            }}))
+        codex_tr.write_text("\n".join(codex_lines) + "\n", encoding="utf-8")
+
+        out_codex_r6 = self.decide(
+            "followup_task",
+            {"target": "/root/review", "message": "Verify R5 fixes."},
+            provider="codex",
+            transcript_path=str(codex_tr),
+        )
+        self.assertEqual(out_codex_r6.get("permissionDecision"), "deny")
+        self.assertIn("[extend-review:", out_codex_r6.get("permissionDecisionReason", ""))
+        # Leading valid opt-in allows extending Codex followup_task.
+        self.assertEqual(
+            self.decide(
+                "followup_task",
+                {"target": "review", "message": "[extend-review: user approved R6] Verify R5 fixes."},
+                provider="codex",
+                transcript_path=str(codex_tr),
+            ),
+            {},
+        )
+        # Research followup_task is allowed even after 6 turns.
+        self.assertEqual(
+            self.decide(
+                "followup_task",
+                {"target": "research_api", "message": "One more question."},
+                provider="codex",
+                transcript_path=str(codex_tr),
+            ),
+            {},
+        )
+
+        # 2) Claude Agent(resume=...) and SendMessage after 5 turns (including worktree-isolated reviewer, R1),
+        # while an in-flight 5th turn (same tool_use_id flushed before PreToolUse) is NOT self-blocked.
+        claude_tr = self.home / "claude-review.jsonl"
+        claude_entries = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu_1", "name": "Agent", "input": {
+                "subagent_type": "reviewer", "isolation": "worktree",
+                "description": "Review #55 R1", "prompt": "SECRET_REVIEW_PROMPT #55.",
+            }}]}},
+            {"type": "user", "toolUseResult": {"agentId": "ag_rev_55", "status": "completed"},
+             "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "agentId: ag_rev_55"}]}},
+        ]
+        for idx in range(2, 5):  # turns 2, 3, 4 (total 4 turns so far)
+            claude_entries.append({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": f"tu_{idx}", "name": "SendMessage", "input": {
+                    "to": "ag_rev_55", "summary": f"Round {idx}", "message": f"Re-review R{idx}",
+                }}
+            ]}})
+            claude_entries.append({"type": "user", "toolUseResult": {"resumedAgentId": "ag_rev_55"},
+                                   "message": {"content": [{"type": "tool_result", "tool_use_id": f"tu_{idx}", "content": "ok"}]}})
+        # Failed attempt must not count.
+        claude_entries.append({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "tu_err", "name": "SendMessage", "input": {
+                "to": "ag_rev_55", "summary": "Failed send", "message": "retry",
+            }}
+        ]}})
+        claude_entries.append({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tu_err", "is_error": True, "content": "transient error"}
+        ]}})
+        # In-flight 5th turn already flushed to transcript before PreToolUse runs.
+        claude_entries.append({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "tu_5", "name": "SendMessage", "input": {
+                "to": "ag_rev_55", "summary": "Round 5", "message": "Final check",
+            }}
+        ]}})
+        claude_tr.write_text("\n".join(json.dumps(e) for e in claude_entries) + "\n", encoding="utf-8")
+
+        # 5th turn (matching tool_use_id="tu_5") is allowed!
+        self.assertEqual(
+            self.decide(
+                "SendMessage",
+                {"to": "ag_rev_55", "summary": "Round 5", "message": "Final check"},
+                transcript_path=str(claude_tr),
+                tool_use_id="tu_5",
+            ),
+            {},
+        )
+        # Once tu_5 completes (5 turns done), 6th turn via SendMessage OR Agent(resume=...) is denied!
+        claude_entries.append({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tu_5", "content": "ok"}
+        ]}})
+        claude_tr.write_text("\n".join(json.dumps(e) for e in claude_entries) + "\n", encoding="utf-8")
+
+        out_sm_r6 = self.decide(
+            "SendMessage",
+            {"to": "ag_rev_55", "message": "One more check."},
+            transcript_path=str(claude_tr),
+        )
+        self.assertEqual(out_sm_r6.get("permissionDecision"), "deny")
+        out_resume_r6 = self.decide(
+            "Agent",
+            {"resume": "ag_rev_55", "prompt": "One more check."},
+            transcript_path=str(claude_tr),
+        )
+        self.assertEqual(out_resume_r6.get("permissionDecision"), "deny")
+        # Messaging an unknown/parent recipient is never blocked.
+        self.assertEqual(
+            self.decide(
+                "SendMessage",
+                {"to": "parent-coordinator", "message": "Finished reviewing #55."},
+                transcript_path=str(claude_tr),
+            ),
+            {},
+        )
+
+        # R9: >17 MiB of unrelated tool output after a native reviewer's spawn/turns must NOT lose its history,
+        # and the persisted offset cache must never store raw prompt text, free-text canary phrases, synthetic `h:`
+        # loop keys, `a:` aliases, or private repo names (`synthetic-private-project#42`).
+        canary_tr = self.home / "claude-canary.jsonl"
+        canary_tr.write_text(
+            "\n".join([
+                json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "tc1", "name": "Agent", "input": {
+                        "subagent_type": "reviewer",
+                        "prompt": "Review Synthetic Canary Credential Do Not Retain",
+                    }},
+                    {"type": "tool_use", "id": "tc2", "name": "Agent", "input": {
+                        "subagent_type": "reviewer",
+                        "name": "a:secret-alias-canary",
+                        "description": "Review h:secret-loop-canary",
+                        "prompt": "Review h:secret-loop-canary",
+                    }},
+                    {"type": "tool_use", "id": "tc3", "name": "Agent", "input": {
+                        "subagent_type": "reviewer",
+                        "description": "Review synthetic-private-project#42",
+                        "prompt": "Review synthetic-private-project#42",
+                    }},
+                ]}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.decide("Agent", {
+            "subagent_type": "reviewer", "prompt": "Review #999.",
+        }, transcript_path=str(canary_tr)), {})
+
+        # R13: 5 native `Review backend (Wave A)` launches must block the 6th on BOTH cold and warm cache,
+        # while `Review backend (Wave B)` remains allowed.
+        wave_tr = self.home / "claude-wave.jsonl"
+        wave_lines: list[str] = []
+        for i in range(1, 6):
+            wave_lines.append(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"w{i}", "name": "Agent", "input": {
+                "subagent_type": "reviewer",
+                "description": "Review backend (Wave A)",
+                "prompt": f"Review backend (Wave A) check {i}.",
+            }}]}}))
+            wave_lines.append(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"w{i}", "content": "VERDICT: CHANGES"}]}}))
+        wave_tr.write_text("\n".join(wave_lines) + "\n", encoding="utf-8")
+        # First call = cold cache; second call = warm cache.
+        for attempt in ("cold", "warm"):
+            out_wa = self.decide("Agent", {
+                "subagent_type": "reviewer",
+                "description": "Review backend (Wave A)",
+                "prompt": "Review backend (Wave A) check 6.",
+            }, transcript_path=str(wave_tr))
+            self.assertEqual(out_wa.get("permissionDecision"), "deny", attempt)
+        self.assertEqual(self.decide("Agent", {
+            "subagent_type": "reviewer",
+            "description": "Review backend Wave A",
+            "prompt": "Review backend Wave A.",
+        }, transcript_path=str(wave_tr)).get("permissionDecision"), "deny")
+        self.assertEqual(self.decide("Agent", {
+            "subagent_type": "reviewer",
+            "description": "Review backend (Wave B)",
+            "prompt": "Review backend (Wave B).",
+        }, transcript_path=str(wave_tr)), {})
+
+        big_tr = self.home / "codex-big.jsonl"
+        pad_line = '{"type":"tool_output","text":"' + ("p" * 4000) + '"}\n'
+        with big_tr.open("w", encoding="utf-8") as stream:
+            for line in codex_lines:
+                stream.write(line + "\n")
+            for _ in range(4500):  # ~18 MiB of unrelated tool output
+                stream.write(pad_line)
+        out_big_r6 = self.decide(
+            "followup_task",
+            {"target": "review", "message": "Verify R5 fixes after large tool output."},
+            provider="codex",
+            transcript_path=str(big_tr),
+        )
+        self.assertEqual(out_big_r6.get("permissionDecision"), "deny")
+        cache_files = list((self.home / ".agents/hooks/state/native-history").glob("*.json"))
+        self.assertTrue(cache_files)
+        for cf in cache_files:
+            raw_cache = cf.read_text(encoding="utf-8").lower()
+            for forbidden in (
+                "secret_review_prompt",
+                "synthetic canary",
+                "credential",
+                "secret-loop-canary",
+                "secret-alias-canary",
+                "synthetic-private-project",
+                "backend wave a",
+            ):
+                self.assertNotIn(forbidden, raw_cache, (cf.name, forbidden))
+
+    def test_declared_research_role_persists_across_launch_send_guard_and_thread_roles(self):
+        # R6: A delegate launched with role="research" and a non-keyword title ("Survey codec options")
+        # must remain classified as research under its own parent, must NOT leak across parents to an
+        # unrelated builder with the same title, and must expire after 14 days on lookup.
+        with patch.dict(os.environ, {"T3CODE_THREAD_ID": "coord-r6"}):
+            self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
+                "clientRequestId": "survey-codec",
+                "title": "Survey codec options",
+                "role": "research",
+                "task": "Compare candidate decoders.",
+                "target": {"model": "gemini-4-neon"},
+            }), {})
+            self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
+                "title": "Survey uuid codecs",
+                "role": "research",
+                "task": "Compare candidate decoders.",
+                "target": {"model": "gemini-4-neon"},
+            }), {})
+            self._seed_statev2(
+                [
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Asurvey-codec", "Survey codec options", None, "subagent", "completed", None, None, "2026-11-28T00:00:00Z", None, "coord-r6"),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Survey uuid codecs", None, "subagent", "completed", None, None, "2026-11-28T00:00:00Z", None, "coord-r6"),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Asame-parent-builder", "Survey uuid codecs", None, "subagent", "completed", None, None, "2026-11-28T00:00:00Z", None, "coord-r6"),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3A11111111-2222-3333-4444-555555555555", "Survey uuid codecs", "/tmp/wt-same", "subagent", "completed", None, None, "2026-11-28T00:00:00Z", None, "coord-r6"),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Ab-builder", "Survey codec options", "/tmp/wb", "subagent", "completed", None, None, "2026-11-28T00:00:00Z", None, "coord-other"),
+                ],
+                extra_runs=[
+                    *[("thread:delegated-task:cmd%3Adelegate-task%3Asurvey-codec", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z")
+                      for i in range(2, 7)],
+                    *[("thread:delegated-task:cmd%3Adelegate-task%3Aaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z")
+                      for i in range(2, 7)],
+                    *[("thread:delegated-task:cmd%3Adelegate-task%3Asame-parent-builder", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z")
+                      for i in range(2, 7)],
+                    *[("thread:delegated-task:cmd%3Adelegate-task%3A11111111-2222-3333-4444-555555555555", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z")
+                      for i in range(2, 7)],
+                    *[("thread:delegated-task:cmd%3Adelegate-task%3Ab-builder", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z")
+                      for i in range(2, 7)],
+                ],
+            )
+            for tid in (
+                "thread:delegated-task:cmd%3Adelegate-task%3Asurvey-codec",
+                "thread:delegated-task:cmd%3Adelegate-task%3Aaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            ):
+                self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {
+                    "threadId": tid,
+                    "message": "Compare memory footprint across candidates.",
+                }), {}, tid)
+            # Distinct slugged builder, worktree builder under the SAME parent, and builder under another parent stay capped!
+            for blocked_tid in (
+                "thread:delegated-task:cmd%3Adelegate-task%3Asame-parent-builder",
+                "thread:delegated-task:cmd%3Adelegate-task%3A11111111-2222-3333-4444-555555555555",
+                "thread:delegated-task:cmd%3Adelegate-task%3Ab-builder",
+            ):
+                out_other = self.decide("mcp__t3-code__t3_thread_send", {
+                    "threadId": blocked_tid,
+                    "message": "Apply one more patch.",
+                })
+                self.assertEqual(out_other.get("permissionDecision"), "deny", blocked_tid)
+            # R6 (worktree research collision): A worktree research launch with the SAME parent and title as
+            # an existing 6-run UUID builder must NOT change that builder's follow-up from denied to allowed,
+            # while a newly created UUID thread for that research launch is allowed and survives a later builder launch.
+            existing_wt_builder = "thread:delegated-task:cmd%3Adelegate-task%3A11111111-2222-3333-4444-555555555555"
+            self.assertEqual(
+                self.decide("mcp__t3-code__t3_thread_send", {
+                    "threadId": existing_wt_builder,
+                    "message": "Apply one more patch.",
+                }).get("permissionDecision"),
+                "deny",
+            )
+            self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
+                "title": "Survey uuid codecs",
+                "role": "research",
+                "isolation": "worktree",
+                "task": "Benchmark decoders in isolated checkout.",
+                "target": {"model": "gemini-4-neon"},
+            }), {})
+            # Pre-existing 6-run UUID worktree builder MUST remain denied!
+            self.assertEqual(
+                self.decide("mcp__t3-code__t3_thread_send", {
+                    "threadId": existing_wt_builder,
+                    "message": "Apply one more patch.",
+                }).get("permissionDecision"),
+                "deny",
+            )
+            # Newly created UUID thread for the worktree research launch resolves as research, and stays
+            # bound by thread identity even after a subsequent worktree builder launch with the same title.
+            new_wt_research = "thread:delegated-task:cmd%3Adelegate-task%3A22222222-3333-4444-5555-666666666666"
+            later_wt_builder = "thread:delegated-task:cmd%3Adelegate-task%3A33333333-4444-5555-6666-777777777777"
+            self._seed_statev2(
+                [
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Asurvey-codec", "Survey codec options", None, "subagent", "completed", None, None, "2026-11-28T00:00:00Z", None, "coord-r6"),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Survey uuid codecs", None, "subagent", "completed", None, None, "2026-11-28T00:00:00Z", None, "coord-r6"),
+                    (existing_wt_builder, "Survey uuid codecs", "/tmp/wt-same", "subagent", "completed", None, None, "2026-11-28T00:00:00Z", None, "coord-r6"),
+                    (new_wt_research, "Survey uuid codecs", "/tmp/wt-res", "subagent", "completed", None, None, "2026-11-28T00:00:00Z", None, "coord-r6"),
+                ],
+                extra_runs=[
+                    *[(existing_wt_builder, i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z") for i in range(2, 7)],
+                    *[(new_wt_research, i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z") for i in range(2, 7)],
+                ],
+            )
+            self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {
+                "threadId": new_wt_research,
+                "message": "Continue benchmarking decoders.",
+            }), {})
+            # Subsequent implicit builder launch with same title promotes new_wt_research to by_thread and caps later_wt_builder.
+            self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
+                "title": "Survey uuid codecs",
+                "isolation": "worktree",
+                "task": "Implement winning decoder.",
+                "target": {"model": "claude-sonnet-5-5"},
+            }), {})
+            self._seed_statev2(
+                [
+                    (existing_wt_builder, "Survey uuid codecs", "/tmp/wt-same", "subagent", "completed", None, None, "2026-11-28T00:00:00Z", None, "coord-r6"),
+                    (new_wt_research, "Survey uuid codecs", "/tmp/wt-res", "subagent", "completed", None, None, "2026-11-28T00:00:00Z", None, "coord-r6"),
+                    (later_wt_builder, "Survey uuid codecs", "/tmp/wt-later", "subagent", "completed", None, None, "2026-11-28T00:00:00Z", None, "coord-r6"),
+                ],
+                extra_runs=[
+                    *[(existing_wt_builder, i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z") for i in range(2, 7)],
+                    *[(new_wt_research, i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z") for i in range(2, 7)],
+                    *[(later_wt_builder, i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z") for i in range(2, 7)],
+                ],
+            )
+            self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {
+                "threadId": new_wt_research,
+                "message": "Finish decoder table.",
+            }), {})
+            self.assertEqual(
+                self.decide("mcp__t3-code__t3_thread_send", {
+                    "threadId": later_wt_builder,
+                    "message": "Apply one more patch.",
+                }).get("permissionDecision"),
+                "deny",
+            )
+            # R6 (cap query passes worktreePath): 4 completed reviews on #42 plus 1 worktree research delegate
+            # titled "Review #42" must still allow the 5th genuine review on #42.
+            with patch.dict(os.environ, {"T3CODE_THREAD_ID": "coord-r6-wt"}):
+                self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
+                    "title": "Review #42",
+                    "role": "research",
+                    "isolation": "worktree",
+                    "task": "Research existing #42 behavior in worktree.",
+                    "target": {"model": "gemini-4-neon"},
+                }), {})
+                self._seed_statev2([
+                    *[(f"thread:delegated-task:cmd%3Adelegate-task%3Apr42-review-r{i}",
+                       f"Review #42 R{i}", None, "subagent", "completed", None, None, "2026-11-28T12:00:00Z", None, "coord-r6-wt")
+                      for i in range(1, 5)],
+                    ("thread:delegated-task:cmd%3Adelegate-task%3A44444444-5555-6666-7777-888888888888",
+                     "Review #42", "/tmp/wt-res-42", "subagent", "completed", None, None, "2026-11-28T12:00:00Z", None, "coord-r6-wt"),
+                ])
+                self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
+                    "clientRequestId": "pr42-review-r5",
+                    "title": "Review #42 R5",
+                    "role": "review",
+                    "task": "Fifth genuine review of #42.",
+                    "target": {"model": "gpt-6.2-sol"},
+                }), {})
+            # Persisted role file must not store raw title strings in plaintext.
+            role_cache = (self.home / ".agents/hooks/state/delegate-roles.json").read_text(encoding="utf-8").lower()
+            self.assertNotIn("survey codec options", role_cache)
+            self.assertNotIn("survey uuid codecs", role_cache)
+            # Expired cached role (>14 days old) must not resolve on lookup.
+            future_ts = model_guard.time.time() + (15 * 86400)
+            self.assertEqual(
+                model_guard.resolve_thread_role(
+                    "thread:delegated-task:cmd%3Adelegate-task%3Asurvey-codec",
+                    "Survey codec options",
+                    home=self.home,
+                    parent_thread="coord-r6",
+                    now_ts=future_ts,
+                ),
+                "builder",
+            )
+
+    def test_thread_send_blocks_bloated_builder_and_adversary_threads_but_allows_opt_in_and_top_level(self):
+        self._seed_statev2(
+            [
+                ("thread:delegated-task:cmd%3Adelegate-task%3Aworker-ok", "Implement #40", "/tmp/w40", "subagent", "completed"),
+                ("thread:delegated-task:cmd%3Adelegate-task%3Aworker-bloated", "Implement #42", "/tmp/w42", "subagent", "completed"),
+                ("thread:delegated-task:cmd%3Adelegate-task%3Afix-42-adversary-findings", "Fix #42 adversary findings", "/tmp/w42f", "subagent", "completed"),
+                ("thread:delegated-task:cmd%3Adelegate-task%3Aresearch-codec", "Research codec options", None, "subagent", "completed"),
+                ("thread:delegated-task:cmd%3Adelegate-task%3Aorch-w1-42-adversary-r2", "Adversary #42 R2", None, "subagent", "completed"),
+                ("top-level-10", "Main Coordinator", None, None, "completed"),
+            ],
+            extra_runs=[
+                *[("thread:delegated-task:cmd%3Adelegate-task%3Aworker-ok", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z")
+                  for i in range(2, 6)],   # 5 completed runs total (< cap 6)
+                *[("thread:delegated-task:cmd%3Adelegate-task%3Aworker-bloated", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z")
+                  for i in range(2, 7)],   # 6 completed runs total (>= cap 6)
+                *[("thread:delegated-task:cmd%3Adelegate-task%3Aresearch-codec", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z")
+                  for i in range(2, 7)],   # 6 completed runs on a research delegate (not a builder!)
+                *[("top-level-10", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z")
+                  for i in range(2, 11)],  # 10 completed runs on top-level thread
+            ],
+        )
+        # 5 completed runs -> allowed.
+        self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {
+            "threadId": "thread:delegated-task:cmd%3Adelegate-task%3Aworker-ok",
+            "message": "Fix R4 findings on #40.",
+        }), {})
+        # R6: First-run builder fixing adversary findings & 6-run research delegate -> ALLOWED!
+        self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {
+            "threadId": "thread:delegated-task:cmd%3Adelegate-task%3Afix-42-adversary-findings",
+            "message": "Apply the remaining parser fix on #42.",
+        }), {})
+        self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {
+            "threadId": "thread:delegated-task:cmd%3Adelegate-task%3Aresearch-codec",
+            "message": "Compare decoding memory usage on AVIF vs WebP.",
+        }), {})
+        # 6 completed runs -> denied unless opted in with leading [extend-builder: <real reason>].
+        out_bloat = self.decide("mcp__t3-code__t3_thread_send", {
+            "threadId": "thread:delegated-task:cmd%3Adelegate-task%3Aworker-bloated",
+            "message": "Fix R6 findings on #42.",
+        })
+        self.assertEqual(out_bloat.get("permissionDecision"), "deny")
+        self.assertIn("6 completed runs", out_bloat.get("permissionDecisionReason", ""))
+        self.assertIn("[extend-builder:", out_bloat.get("permissionDecisionReason", ""))
+        # R3: [extend-review: ...] and placeholder/non-leading [extend-builder: ...] must NOT bypass builder cap.
+        for bad_msg in (
+            "[extend-review: review approved] Apply final fix on #42.",
+            "[extend-builder: <reason>] Apply final fix on #42.",
+            "Apply final fix on #42. (Do not pass [extend-builder: user approved].)",
+        ):
+            out_wrong = self.decide("mcp__t3-code__t3_thread_send", {
+                "threadId": "thread:delegated-task:cmd%3Adelegate-task%3Aworker-bloated",
+                "message": bad_msg,
+            })
+            self.assertEqual(out_wrong.get("permissionDecision"), "deny", bad_msg)
+        # Leading valid [extend-builder: ...] allows extending a bloated builder.
+        self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {
+            "threadId": "thread:delegated-task:cmd%3Adelegate-task%3Aworker-bloated",
+            "message": "[extend-builder: user approved] Apply final fix on #42.",
+        }), {})
+        # Top-level thread is never turn-capped.
+        self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {
+            "threadId": "top-level-10",
+            "message": "Continue with next wave.",
+        }), {})
+        # Adversary child thread -> blocked as review/re-check via t3_thread_send.
+        out_adv = self.decide("mcp__t3-code__t3_thread_send", {
+            "threadId": "thread:delegated-task:cmd%3Adelegate-task%3Aorch-w1-42-adversary-r2",
+            "message": "Run one more probe.",
+        })
+        self.assertEqual(out_adv.get("permissionDecision"), "deny")
+        self.assertIn("fresh delegate_task", out_adv.get("permissionDecisionReason", ""))
 
 
 class NativeHookTests(unittest.TestCase):
