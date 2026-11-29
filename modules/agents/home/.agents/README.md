@@ -221,7 +221,9 @@ config. `hooks/model_guard.py` guards subagent, delegate, and thread calls (`Age
 `spawn_agent`, `invoke_subagent`, `delegate_task`, `t3_thread_launch`, `create_threads`,
 `t3_thread_send`, `t3_thread_configure`): it default-denies delegated/subagent children from
 spawning nested subagents unless explicitly authorized, denies `t3_thread_send` for reviews,
-re-reviews, or recycling delegated threads onto new tasks, blocks Claude `effort="max"` /
+re-reviews, or recycling delegated threads onto new tasks, enforces review-round caps (5 per
+loop/lane) and delegated builder follow-up turn caps (6 completed runs via `t3_thread_send`)
+without `[extend-review: <reason>]` / `[extend-builder: <reason>]`, blocks Claude `effort="max"` /
 `"ultrathink"` without `[max-effort: <reason>]`, enforces active builder concurrency caps (4 for
 compiled workspaces, 6 otherwise) and host RAM/disk/`/dev/shm` headroom before launching builders,
 denies Claude parent-transcript forks (`Agent`/`Task` with omitted or `"fork"` `subagent_type`)

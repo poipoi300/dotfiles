@@ -59,6 +59,12 @@ calls across Claude, Codex, Grok, and Antigravity:
 - **No `t3_thread_send` recycling:** blocks sending reviews/re-reviews,
   `freshContext: true` recycling, or assigning a different `#issue` to an
   existing delegated child thread.
+- **Review-round & builder-turn caps:** blocks review/adversary delegates and
+  native reviewer continuations past **5 rounds** per loop/lane
+  (`AGENTS_MAX_REVIEW_ROUNDS` overrides) and blocks builder follow-ups past
+  **6 completed runs/turns** (`AGENTS_MAX_BUILDER_RUNS` overrides), unless the
+  prompt/message begins with `[extend-review: <reason>]` /
+  `[extend-builder: <reason>]` after user approval.
 
 Before launching the first wave:
 
@@ -130,6 +136,10 @@ double-review by letting builders run same-family review subagents first.
 5. Stop at `APPROVE` (or nits-only) within the 3-round budget (5 only for
    security/auth/data-loss/concurrency with live evidence), then file/update and
    merge according to [vcs](../vcs/SKILL.md) and user merge authorization.
+   **Quarantine stuck PRs:** if any PR hits the 5-round cap without `APPROVE`
+   (or enters a workaround spiral where fixes keep spawning new guard bugs),
+   park that PR and escalate both sides to the user while continuing the rest of
+   the independent waves — never keep churning one stuck PR in the background.
 
 ## 5. Monitoring long batches (zero-token watchdog + 30-min audit)
 
@@ -171,9 +181,12 @@ prompt self-contained:
 2. Check open PR backlog (`gh pr list --state open`) and overlapping changed
    files across active worktrees (`git worktree list`).
 3. Report **only concrete anomalies**: builders stalled >20 min with no recent
-   update/commit, approved PRs sitting unmerged, overlapping hot-file edits,
-   orphaned worktrees, or tightening RAM/disk headroom. Reply in one line if
-   everything is healthy.
+   update/commit, runaway review loops (`>= 4` rounds), high-turn builders
+   (`>= 5` completed runs), oversized worktree diffs (`> 5k` changed lines),
+   approved PRs sitting unmerged, overlapping hot-file edits, orphaned
+   worktrees, or tightening RAM/disk headroom (all surfaced in
+   `resource_watch.py snapshot` under `anomalies` / `breaches`). Reply in one
+   line if everything is healthy.
 
 ## 6. Batch teardown
 

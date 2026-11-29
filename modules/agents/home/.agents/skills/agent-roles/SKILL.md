@@ -34,8 +34,13 @@ reply format are defined in `~/.agents/roles/reviewer.md`.
 
 - Budget 3 rounds. Extend to 5 only for security, permissions, auth, data loss,
   or state and concurrency while a blocker or should stays open with evidence,
-  or when the user asks. Stop early when a round returns only nits; declined
-  nits and comment, doc, or format-only fixes need no new round.
+  or when the user asks. `~/.agents/hooks/model_guard.py` mechanically caps
+  review loops at 5 rounds per loop/lane (across delegated tasks and native
+  reviewer continuations) and builder follow-ups at 6 runs/turns unless the
+  prompt/message begins with `[extend-review: <reason>]` /
+  `[extend-builder: <reason>]` after user approval. Stop early when a round
+  returns only nits; declined nits and
+  comment, doc, or format-only fixes need no new round.
 - Check every finding and its severity yourself against
   `~/.agents/roles/reviewer.md`. Do not relabel a security, data-loss, or
   intended-behavior defect as a nit because it is rare. Another path or a
@@ -48,6 +53,11 @@ reply format are defined in `~/.agents/roles/reviewer.md`.
   (`git diff --shortstat <base>`), keep the growth the fix itself needs: the
   smallest correct fix and a focused regression test. Cut the rest before the
   next round.
+- **Non-convergence / workaround-spiral stop:** If two consecutive rounds mostly
+  find new holes inside the previous round's guard or workaround code, or keep
+  growing the diff without shrinking open findings, stop patching and escalate
+  the architectural boundary to the user (for example, moving an untrusted
+  parser into an isolated worker process instead of statically emulating it).
 - Each round gets the round-1 task brief, the ledger, the same base diff, and
   the change since the last round. A re-review is a new delegated task when
   the launch used `delegate_task`. Otherwise follow up the same native
