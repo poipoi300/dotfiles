@@ -18,8 +18,10 @@ Headless T3 Code compute worker module for Ubuntu/Debian VMs hosted on TrueNAS S
 ```sh
 arcus on -y server-worker
 t3-worker-bootstrap
+fleet-secrets-sync --init   # or: fleet-secrets-sync --from-export export.json --shred
 t3 up --lan --connect
 t3 service protect
 t3 pair
-fleet-secrets-sync --init   # or: fleet-secrets-sync --from-export export.json --shred
 ```
+
+When rotating static environment secrets on an already-running worker, pass `--restart-t3` (or run `t3 service restart` when idle) so `t3code.service` reloads `~/.config/homelab-secrets/secrets.env`.

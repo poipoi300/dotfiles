@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Zero-token OAuth keep-warm for T3 worker coding-agent CLIs.
 
-Runs lightweight, read-only control/status handshakes for Claude, Codex, Grok, and
-Antigravity so independent per-host OAuth refresh tokens stay inside their rolling
-refresh windows without spending LLM tokens or printing any secrets.
+Runs lightweight, authenticated, zero-token status/refresh probes for Claude, Codex,
+Grok, and Antigravity so independent per-host OAuth refresh tokens stay inside their
+rolling refresh windows without spending LLM tokens or printing any secrets.
 """
 
 from __future__ import annotations
@@ -14,11 +14,13 @@ import pathlib
 import queue
 import shutil
 import subprocess
-import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 
 TIMEOUT_S = 30
+GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 EXTRA_PATH = [
     str(pathlib.Path.home() / ".agents" / "bin"),
     str(pathlib.Path.home() / ".local" / "bin"),
@@ -40,6 +42,24 @@ def _probe_claude(env: dict[str, str]) -> str:
     exe = shutil.which("claude", path=env["PATH"])
     if not exe:
         return "missing"
+    try:
+        status_proc = subprocess.run(
+            [exe, "auth", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_S,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    try:
+        status_doc = json.loads(status_proc.stdout)
+    except ValueError:
+        return "unauthenticated"
+    if not isinstance(status_doc, dict) or status_doc.get("loggedIn") is not True:
+        return "unauthenticated"
+
     cmd = [
         exe,
         "--print",
@@ -174,8 +194,13 @@ def _probe_grok(env: dict[str, str]) -> str:
     exe = shutil.which("grok", path=env["PATH"])
     if not exe:
         return "missing"
+    grok_home = pathlib.Path(env.get("GROK_HOME") or (pathlib.Path.home() / ".grok"))
+    auth_file = grok_home / "auth.json"
+    if not auth_file.is_file():
+        return "unauthenticated"
     try:
-        proc = subprocess.run(
+        # Exercise native Grok CLI auth/refresh path first.
+        subprocess.run(
             [exe, "models"],
             capture_output=True,
             text=True,
@@ -183,25 +208,35 @@ def _probe_grok(env: dict[str, str]) -> str:
             env=env,
             check=False,
         )
-    except subprocess.TimeoutExpired:
-        return "timeout"
-    return "ok" if proc.returncode == 0 else "unauthenticated"
+        auth_doc = json.loads(auth_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return "unauthenticated"
+    if not isinstance(auth_doc, dict) or not auth_doc:
+        return "unauthenticated"
+    token = None
+    for entry in auth_doc.values():
+        if isinstance(entry, dict) and isinstance(entry.get("key"), str) and entry["key"].strip():
+            token = entry["key"].strip()
+            break
+    if not token:
+        return "unauthenticated"
+    req = urllib.request.Request(
+        GROK_BILLING_URL,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:  # noqa: S310
+            return "ok" if 200 <= resp.status < 300 else "unauthenticated"
+    except (urllib.error.URLError, OSError):
+        return "unauthenticated"
 
 
-def _probe_agy(env: dict[str, str]) -> str:
-    exe = shutil.which("agy", path=env["PATH"])
-    if not exe:
-        return "missing"
-    req = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {"protocolVersion": 1, "clientInfo": {"name": "t3-provider-keepwarm", "version": "1.0"}},
-    }
+def _agy_models_ok(exe: str, env: dict[str, str]) -> bool:
     try:
         proc = subprocess.run(
-            [exe, "acp"],
-            input=json.dumps(req) + "\n",
+            [exe, "models"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=TIMEOUT_S,
@@ -209,15 +244,34 @@ def _probe_agy(env: dict[str, str]) -> str:
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return "timeout"
-    for line in proc.stdout.splitlines():
-        try:
-            msg = json.loads(line)
-        except ValueError:
+        return False
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    if proc.returncode != 0 or "Please sign in" in combined:
+        return False
+    return any("\t" in line and not line.startswith("Error:") for line in proc.stdout.splitlines())
+
+
+def _probe_agy(env: dict[str, str]) -> str:
+    exe = shutil.which("agy", path=env["PATH"])
+    if not exe:
+        return "missing"
+    home = pathlib.Path.home()
+    t3_profiles = sorted((home / ".t3" / "userdata" / "providers" / "antigravity").glob("*/antigravity-acp"))
+    any_ok = False
+    for profile_dir in t3_profiles:
+        if not (profile_dir / "antigravity-oauth-token").is_file():
             continue
-        if isinstance(msg, dict) and msg.get("id") == 1 and "result" in msg:
-            return "ok"
-    return "unauthenticated"
+        profile_env = {
+            **env,
+            "ANTIGRAVITY_APP_DATA_DIR": str(profile_dir),
+            "AGY_ACP_FORCE_FILE_STORAGE": "1",
+        }
+        if _agy_models_ok(exe, profile_env):
+            any_ok = True
+    if (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").is_file():
+        if _agy_models_ok(exe, env):
+            any_ok = True
+    return "ok" if any_ok else "unauthenticated"
 
 
 def main() -> int:
