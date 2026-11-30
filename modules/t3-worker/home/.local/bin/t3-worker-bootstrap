@@ -1,18 +1,234 @@
 #!/usr/bin/env bash
-# Idempotent bootstrap for headless Ubuntu/Debian T3 Code compute worker VMs.
-# Installs the T3 Code CLI (default nightly train) and runs `t3 up --lan --connect`.
+# Idempotent, checksum-verified bootstrap for headless Ubuntu/Debian T3 Code compute workers.
+# Installs T3 Code CLI, all coding agent CLIs (claude, codex, opencode, agy, grok, rtk,
+# impeccable), and dev toolchains (uv + Python 3.12/3.13/3.15 + pyright, Node.js + pnpm,
+# bun, Go, rustup + cargo-nextest/llvm-cov/deny, gitleaks, actionlint) into ~/.local.
 set -euo pipefail
 
+ARCH="$(uname -m)"
+if [[ "$ARCH" != "x86_64" ]]; then
+  echo "t3-worker-bootstrap: unsupported arch $ARCH (expected x86_64)" >&2
+  exit 1
+fi
+
+BIN_DIR="$HOME/.local/bin"
+OPT_DIR="$HOME/.local"
 CHANNEL="${T3CODE_CHANNEL:-nightly}"
+mkdir -p "$BIN_DIR" "$HOME/src"
+export PATH="$BIN_DIR:$OPT_DIR/node/bin:$OPT_DIR/go/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
 
-mkdir -p "$HOME/.local/bin" "$HOME/src"
+TMPDIR_WORK="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_WORK"' EXIT
 
-if ! command -v t3 >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/t3" ]]; then
+fetch_verify_sha256() {
+  local url="$1" sha="$2" out="$3"
+  curl -fsSL "$url" -o "$out"
+  printf '%s  %s\n' "$sha" "$out" | sha256sum -c - >/dev/null
+}
+
+fetch_verify_sha512() {
+  local url="$1" sha="$2" out="$3"
+  curl -fsSL "$url" -o "$out"
+  printf '%s  %s\n' "$sha" "$out" | sha512sum -c - >/dev/null
+}
+
+# 1. T3 Code CLI (SHA-256 verified by official pingdotgg/t3code installer)
+if [[ ! -x "$BIN_DIR/t3" ]]; then
   echo "==> Installing T3 Code CLI (channel=${CHANNEL})..."
-  tmp="$(mktemp)"
-  trap 'rm -f "$tmp"' EXIT
-  curl -fsSL "https://t3.codes/install.sh" -o "$tmp"
-  T3CODE_CHANNEL="$CHANNEL" sh "$tmp"
+  curl -fsSL "https://t3.codes/install.sh" -o "$TMPDIR_WORK/t3-install.sh"
+  T3CODE_CHANNEL="$CHANNEL" sh "$TMPDIR_WORK/t3-install.sh"
+fi
+
+# 2. uv 0.13.10 + managed Python 3.12, 3.13, 3.15 + pyright
+if [[ ! -x "$BIN_DIR/uv" ]]; then
+  echo "==> Installing uv 0.13.10..."
+  fetch_verify_sha256 \
+    "https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-unknown-linux-gnu.tar.gz" \
+    "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c" \
+    "$TMPDIR_WORK/uv.tar.gz"
+  tar -xzf "$TMPDIR_WORK/uv.tar.gz" -C "$TMPDIR_WORK"
+  install -m 0755 "$TMPDIR_WORK/uv-x86_64-unknown-linux-gnu/uv" "$BIN_DIR/uv"
+  install -m 0755 "$TMPDIR_WORK/uv-x86_64-unknown-linux-gnu/uvx" "$BIN_DIR/uvx"
+fi
+echo "==> Ensuring uv-managed Python 3.12, 3.13, 3.15 and pyright..."
+uv python install 3.12 3.13 3.15
+if [[ ! -x "$BIN_DIR/pyright" ]]; then
+  uv tool install pyright
+fi
+
+# 3. Node.js v26.13.1 + pnpm
+if [[ ! -x "$OPT_DIR/node/bin/node" ]] || [[ "$("$OPT_DIR/node/bin/node" --version 2>/dev/null || true)" != "v26.13.1" ]]; then
+  echo "==> Installing Node.js v26.13.1..."
+  fetch_verify_sha256 \
+    "https://nodejs.org/dist/v26.13.1/node-v26.13.1-linux-x64.tar.xz" \
+    "5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864" \
+    "$TMPDIR_WORK/node.tar.xz"
+  rm -rf "$OPT_DIR/node"
+  mkdir -p "$OPT_DIR/node"
+  tar -xJf "$TMPDIR_WORK/node.tar.xz" --strip-components=1 -C "$OPT_DIR/node"
+  ln -sfn "$OPT_DIR/node/bin/node" "$BIN_DIR/node"
+  ln -sfn "$OPT_DIR/node/bin/npm" "$BIN_DIR/npm"
+  ln -sfn "$OPT_DIR/node/bin/npx" "$BIN_DIR/npx"
+fi
+if [[ ! -x "$BIN_DIR/pnpm" ]]; then
+  echo "==> Installing pnpm..."
+  "$OPT_DIR/node/bin/npm" install -g --prefix "$OPT_DIR/node" pnpm
+  ln -sfn "$OPT_DIR/node/bin/pnpm" "$BIN_DIR/pnpm"
+fi
+
+# 4. Bun 1.4.5
+if [[ ! -x "$BIN_DIR/bun" ]]; then
+  echo "==> Installing Bun 1.4.5..."
+  fetch_verify_sha256 \
+    "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip" \
+    "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb" \
+    "$TMPDIR_WORK/bun.zip"
+  unzip -qo "$TMPDIR_WORK/bun.zip" -d "$TMPDIR_WORK/bun"
+  install -m 0755 "$TMPDIR_WORK/bun/bun-linux-x64/bun" "$BIN_DIR/bun"
+  ln -sfn "$BIN_DIR/bun" "$BIN_DIR/bunx"
+fi
+
+# 5. Go 1.27.4
+if [[ ! -x "$OPT_DIR/go/bin/go" ]] || ! "$OPT_DIR/go/bin/go" version 2>/dev/null | grep -q "go1.27.4"; then
+  echo "==> Installing Go 1.27.4..."
+  fetch_verify_sha256 \
+    "https://go.dev/dl/go1.27.4.linux-amd64.tar.gz" \
+    "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840" \
+    "$TMPDIR_WORK/go.tar.gz"
+  rm -rf "$OPT_DIR/go"
+  tar -xzf "$TMPDIR_WORK/go.tar.gz" -C "$OPT_DIR"
+  ln -sfn "$OPT_DIR/go/bin/go" "$BIN_DIR/go"
+  ln -sfn "$OPT_DIR/go/bin/gofmt" "$BIN_DIR/gofmt"
+fi
+
+# 6. Rustup (stable + llvm-tools-preview + rust-analyzer) + cargo-nextest / llvm-cov / deny
+if [[ ! -x "$HOME/.cargo/bin/rustup" ]]; then
+  echo "==> Installing rustup (stable)..."
+  curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$TMPDIR_WORK/rustup-init.sh"
+  sh "$TMPDIR_WORK/rustup-init.sh" -y --default-toolchain stable --component llvm-tools-preview,rust-analyzer --no-modify-path
+fi
+for bin in rustup cargo rustc rustfmt clippy-driver rust-analyzer; do
+  if [[ -x "$HOME/.cargo/bin/$bin" ]]; then
+    ln -sfn "$HOME/.cargo/bin/$bin" "$BIN_DIR/$bin"
+  fi
+done
+
+if [[ ! -x "$BIN_DIR/cargo-nextest" ]]; then
+  echo "==> Installing cargo-nextest 0.9.152..."
+  fetch_verify_sha256 \
+    "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz" \
+    "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a" \
+    "$TMPDIR_WORK/nextest.tar.gz"
+  tar -xzf "$TMPDIR_WORK/nextest.tar.gz" -C "$TMPDIR_WORK" cargo-nextest
+  install -m 0755 "$TMPDIR_WORK/cargo-nextest" "$BIN_DIR/cargo-nextest"
+fi
+
+if [[ ! -x "$BIN_DIR/cargo-llvm-cov" ]]; then
+  echo "==> Installing cargo-llvm-cov 0.9.2..."
+  fetch_verify_sha256 \
+    "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.2/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz" \
+    "1e0ed5c64f11e9217f7b9d7c776b3125eab26f27d49313919c909881a2fc7cff" \
+    "$TMPDIR_WORK/llvm-cov.tar.gz"
+  tar -xzf "$TMPDIR_WORK/llvm-cov.tar.gz" -C "$TMPDIR_WORK" cargo-llvm-cov
+  install -m 0755 "$TMPDIR_WORK/cargo-llvm-cov" "$BIN_DIR/cargo-llvm-cov"
+fi
+
+if [[ ! -x "$BIN_DIR/cargo-deny" ]]; then
+  echo "==> Installing cargo-deny 0.22.2..."
+  fetch_verify_sha256 \
+    "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz" \
+    "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf" \
+    "$TMPDIR_WORK/cargo-deny.tar.gz"
+  tar -xzf "$TMPDIR_WORK/cargo-deny.tar.gz" -C "$TMPDIR_WORK"
+  install -m 0755 "$TMPDIR_WORK/cargo-deny-0.22.2-x86_64-unknown-linux-musl/cargo-deny" "$BIN_DIR/cargo-deny"
+fi
+
+# 7. Forge / CI security & lint tools: gitleaks, actionlint
+if [[ ! -x "$BIN_DIR/gitleaks" ]]; then
+  echo "==> Installing gitleaks 8.30.1..."
+  fetch_verify_sha256 \
+    "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" \
+    "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb" \
+    "$TMPDIR_WORK/gitleaks.tar.gz"
+  tar -xzf "$TMPDIR_WORK/gitleaks.tar.gz" -C "$TMPDIR_WORK" gitleaks
+  install -m 0755 "$TMPDIR_WORK/gitleaks" "$BIN_DIR/gitleaks"
+fi
+
+if [[ ! -x "$BIN_DIR/actionlint" ]]; then
+  echo "==> Installing actionlint 1.7.12..."
+  fetch_verify_sha256 \
+    "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz" \
+    "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8" \
+    "$TMPDIR_WORK/actionlint.tar.gz"
+  tar -xzf "$TMPDIR_WORK/actionlint.tar.gz" -C "$TMPDIR_WORK" actionlint
+  install -m 0755 "$TMPDIR_WORK/actionlint" "$BIN_DIR/actionlint"
+fi
+
+# 8. Agent helpers: rtk 1.2.0 & impeccable-engine 0.1.27
+if [[ ! -x "$BIN_DIR/rtk" ]]; then
+  echo "==> Installing rtk 1.2.0..."
+  fetch_verify_sha256 \
+    "https://github.com/rtk-ai/rtk/releases/download/v1.2.0/rtk-x86_64-unknown-linux-musl.tar.gz" \
+    "70fee7b4a548c43dde94c77e2335550981b0bc2fb013691d8c8109b5bd0eda37" \
+    "$TMPDIR_WORK/rtk.tar.gz"
+  tar -xzf "$TMPDIR_WORK/rtk.tar.gz" -C "$TMPDIR_WORK" rtk
+  install -m 0755 "$TMPDIR_WORK/rtk" "$BIN_DIR/rtk"
+fi
+
+if [[ ! -x "$BIN_DIR/impeccable" ]]; then
+  echo "==> Installing impeccable-engine 0.1.27..."
+  fetch_verify_sha256 \
+    "https://github.com/pbakaus/impeccable/releases/download/engine-v0.1.27/impeccable-linux-x64" \
+    "41d66e945bcdfc560005b61ad0b6b2312b124890039262f2e63322ef2709ccfd" \
+    "$TMPDIR_WORK/impeccable"
+  install -m 0755 "$TMPDIR_WORK/impeccable" "$BIN_DIR/impeccable"
+fi
+
+# 9. Coding agent CLIs: codex, opencode, agy (Antigravity), grok, claude
+if [[ ! -x "$BIN_DIR/codex" ]]; then
+  echo "==> Installing OpenAI Codex CLI 0.172.0..."
+  fetch_verify_sha256 \
+    "https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-x86_64-unknown-linux-musl.tar.gz" \
+    "a2342a8f7f68f088be30620ccfe9cb84162c93a6b56177855961cda3ed6be392" \
+    "$TMPDIR_WORK/codex.tar.gz"
+  tar -xzf "$TMPDIR_WORK/codex.tar.gz" -C "$TMPDIR_WORK"
+  install -m 0755 "$TMPDIR_WORK/codex-x86_64-unknown-linux-musl" "$BIN_DIR/codex"
+fi
+
+if [[ ! -x "$BIN_DIR/opencode" ]]; then
+  echo "==> Installing OpenCode CLI 1.19.6..."
+  fetch_verify_sha256 \
+    "https://github.com/anomalyco/opencode/releases/download/v1.19.6/opencode-linux-x64.tar.gz" \
+    "47734e08968b30cc22a0bffb6d9feeed76ad4aa743213a12122040392d09a057" \
+    "$TMPDIR_WORK/opencode.tar.gz"
+  tar -xzf "$TMPDIR_WORK/opencode.tar.gz" -C "$TMPDIR_WORK" opencode
+  install -m 0755 "$TMPDIR_WORK/opencode" "$BIN_DIR/opencode"
+fi
+
+if [[ ! -x "$BIN_DIR/agy" ]]; then
+  echo "==> Installing Antigravity CLI (agy) 1.5.13..."
+  fetch_verify_sha512 \
+    "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.13-5999302598852608/linux-x64/cli_linux_x64.tar.gz" \
+    "014b37387703acab1f47cd532c8bb60167a6a3537b0f9891de03f1b1ffa9614307bc83c4b2f7551273b0877d722716b0cd9e26782f6b2a50705db4f05e18c68f" \
+    "$TMPDIR_WORK/agy.tar.gz"
+  tar -xzf "$TMPDIR_WORK/agy.tar.gz" -C "$TMPDIR_WORK" antigravity
+  install -m 0755 "$TMPDIR_WORK/antigravity" "$BIN_DIR/agy"
+fi
+
+if [[ ! -x "$BIN_DIR/grok" ]]; then
+  echo "==> Installing Grok Build CLI 1.0.92..."
+  fetch_verify_sha256 \
+    "https://x.ai/cli/grok-1.0.92-linux-x86_64.zst" \
+    "af6423d41f3216536c7ca11cc4bb0c3841aeff16e706e92a9e9cee8486acb9f4" \
+    "$TMPDIR_WORK/grok.zst"
+  zstd -dq -f "$TMPDIR_WORK/grok.zst" -o "$TMPDIR_WORK/grok"
+  install -m 0755 "$TMPDIR_WORK/grok" "$BIN_DIR/grok"
+fi
+
+if [[ ! -x "$BIN_DIR/claude" ]]; then
+  echo "==> Installing Claude Code (native vendor installer)..."
+  curl -fsSL "https://claude.ai/install.sh" -o "$TMPDIR_WORK/claude-install.sh"
+  bash "$TMPDIR_WORK/claude-install.sh"
 fi
 
 if [[ -f "$HOME/.agents/launch.py" ]]; then
@@ -20,8 +236,11 @@ if [[ -f "$HOME/.agents/launch.py" ]]; then
   python3 -I -B "$HOME/.agents/launch.py" sync || true
 fi
 
-echo "==> T3 Code CLI ready: $("$HOME/.local/bin/t3" --version)"
-echo "Next steps:"
-echo "  1. Enable remote access & service: t3 up --lan --connect"
-echo "  2. Protect server from agent OOM:  t3 service protect"
-echo "  3. Mint pairing link/QR for phone: t3 pair"
+echo "==> Worker bootstrap complete!"
+for cmd in t3 claude codex opencode agy grok rtk impeccable uv bun node npm pnpm go rustup cargo cargo-nextest cargo-llvm-cov cargo-deny mold sccache pyright gitleaks actionlint; do
+  if command -v "$cmd" >/dev/null 2>&1; then
+    printf "  OK: %-16s %s\n" "$cmd" "$(command -v "$cmd")"
+  else
+    printf "  MISSING: %s\n" "$cmd"
+  fi
+done

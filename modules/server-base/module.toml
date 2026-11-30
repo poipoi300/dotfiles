@@ -3,9 +3,9 @@ category    = "server"
 
 [packages]
 apt = [
-  "ca-certificates", "curl", "git", "gh", "jq", "unzip",
-  "ripgrep", "fd-find", "htop", "btop", "tmux", "rsync",
+  "ca-certificates", "curl", "git", "git-delta", "gh", "jq", "unzip", "xz-utils", "zstd",
+  "ripgrep", "fd-find", "htop", "btop", "tmux", "rsync", "bubblewrap",
   "openssh-client", "build-essential", "pkg-config", "libssl-dev",
-  "clang", "lld", "cmake", "sccache", "python3", "python3-venv",
+  "clang", "lld", "mold", "cmake", "sccache", "python3", "python3-venv",
   "wireguard-tools",
 ]

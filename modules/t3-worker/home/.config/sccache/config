@@ -1,0 +1,3 @@
+# ~/.cache/sccache lives on the worker root disk; evicts LRU entries past 40 GiB.
+[cache.disk]
+size = 42949672960
