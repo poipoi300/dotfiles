@@ -11,5 +11,6 @@ pacman = ["base", "base-devel", "sudo", "git", "github-cli", "less", "unzip", "7
 aur    = ["yay"]   # until every AUR package is adopted by aurlock (modules/aurlock/README.md)
 
 [units]
-system = ["fstrim.timer", "systemd-timesyncd.service", "paccache.timer"]   # paccache: keep 3 versions, weekly
+system = ["fstrim.timer", "systemd-timesyncd.service", "paccache.timer", "sshd.service"]   # paccache: keep 3 versions, weekly
 user   = ["ssh-agent.socket"]   # socket-activated; the service has no [Install]
+now    = true
