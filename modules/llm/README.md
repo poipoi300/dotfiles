@@ -2,7 +2,7 @@
 
 Local AI apps, built from the user's own clones in `~/src`. The module installs `llm-setup`
 (build and import helper), `start-tavern` (the dock launcher) and three user units that are
-installed but **not enabled**: `comfyui`, `textgen`, `sillytavern`. All listen on 127.0.0.1 only.
+installed but **not enabled**: `comfyui` and `textgen` (bind `0.0.0.0` for LAN inference), and `sillytavern` (loopback fallback).
 Personal paths (the model drive) live in the private `llm-private` module, which supplies
 `~/.config/llm/paths.env` (`LLM_MODELS_SRC`, `SD_MODELS_DIR`) and
 `~/.config/comfyui/extra_model_paths.yaml`.
@@ -18,7 +18,7 @@ Personal paths (the model drive) live in the private `llm-private` module, which
 | ComfyUI input, output, temp, user, custom_nodes, new models | `~/.local/share/comfyui` (`--base-directory`) | ext4 |
 | text-generation-webui code, venv, `user_data` | `~/src/textgen` (the user's fork, branch `main`) | ext4 |
 | textgen writable model dir (symlinks to the read-only store) | `~/.local/share/textgen/models` | ext4 |
-| SillyTavern code | `~/src/SillyTavern-local` (branch `release`, 1.19.0) | ext4 |
+| SillyTavern code | `~/src/SillyTavern` (branch `release`, 1.19.0) | ext4 |
 | SillyTavern `config.yaml` and `data/` | `~/.local/share/SillyTavern` (`--global`) | ext4 |
 | StabilityMatrix data dir | `~/.local/share/StabilityMatrix`, pointer in `~/.config/StabilityMatrix/library.json` | ext4 |
 | Hugging Face cache | `~/.cache/huggingface` (`HF_HOME`) | ext4 |

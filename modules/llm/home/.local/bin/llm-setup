@@ -5,7 +5,7 @@
 #
 #   llm-setup comfyui              clone ComfyUI at COMFYUI_TAG, venv, PyTorch, requirements
 #   llm-setup textgen              venv for ~/src/textgen (upstream Linux/CUDA requirements)
-#   llm-setup sillytavern          npm ci for ~/src/SillyTavern-local
+#   llm-setup sillytavern          npm ci for ~/src/SillyTavern
 #   llm-setup stabilitymatrix      point StabilityMatrix at a data dir on ext4 and the shared model store
 #   llm-setup models-overlay       symlink the read-only LLM store into a writable model dir
 #   llm-setup import-sillytavern OLD_ROOT   copy user data from an old SillyTavern install
@@ -50,7 +50,7 @@ textgen)
     uv pip install --python .venv/bin/python -r requirements/full/requirements.txt
     ;;
 sillytavern)
-    cd "$SRC/SillyTavern-local"
+    cd "$SRC/SillyTavern"
     NODE_ENV=production npm ci --omit=dev --ignore-scripts --no-audit --no-fund
     ;;
 stabilitymatrix)
