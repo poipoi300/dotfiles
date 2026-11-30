@@ -164,6 +164,16 @@ if [[ ! -x "$BIN_DIR/actionlint" ]]; then
   install -m 0755 "$TMPDIR_WORK/actionlint" "$BIN_DIR/actionlint"
 fi
 
+if [[ ! -x "$BIN_DIR/bw" ]]; then
+  echo "==> Installing Bitwarden CLI (bw) 2026.11.1..."
+  fetch_verify_sha256 \
+    "https://github.com/bitwarden/clients/releases/download/cli-v2026.11.1/bw-oss-linux-2026.11.1.zip" \
+    "242d77fa741230cbc2f4972eecfc709c73e431cb46adfbd6dade1f367e5a5262" \
+    "$TMPDIR_WORK/bw.zip"
+  unzip -qo "$TMPDIR_WORK/bw.zip" bw -d "$TMPDIR_WORK/bw"
+  install -m 0755 "$TMPDIR_WORK/bw/bw" "$BIN_DIR/bw"
+fi
+
 # 8. Agent helpers: rtk 1.2.0 & impeccable-engine 0.1.27
 if [[ ! -x "$BIN_DIR/rtk" ]]; then
   echo "==> Installing rtk 1.2.0..."
@@ -296,7 +306,7 @@ if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/d
 fi
 
 echo "==> Worker bootstrap complete!"
-for cmd in t3 claude codex opencode agy grok rtk impeccable uv bun node npm pnpm go rustup cargo cargo-nextest cargo-llvm-cov cargo-deny mold sccache pyright gitleaks actionlint; do
+for cmd in t3 bw claude codex opencode agy grok rtk impeccable uv bun node npm pnpm go rustup cargo cargo-nextest cargo-llvm-cov cargo-deny mold sccache pyright gitleaks actionlint; do
   if command -v "$cmd" >/dev/null 2>&1; then
     printf "  OK: %-16s %s\n" "$cmd" "$(command -v "$cmd")"
   else

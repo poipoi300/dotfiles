@@ -1,0 +1,10 @@
+[Unit]
+Description=Twice-weekly provider OAuth keep-warm timer
+
+[Timer]
+OnCalendar=Mon,Thu 04:00:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

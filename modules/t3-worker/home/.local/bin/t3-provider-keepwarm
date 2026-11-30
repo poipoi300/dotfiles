@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Lightweight, zero-token OAuth keep-warm for T3 worker coding-agent CLIs.
+# Keeps independent per-host OAuth refresh tokens (Claude, Codex, Grok, Antigravity)
+# inside their rolling refresh windows without spending LLM tokens.
+set -euo pipefail
+
+export PATH="$HOME/.agents/bin:$HOME/.local/bin:$HOME/.local/node/bin:$HOME/.local/go/bin:$HOME/.cargo/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin"
+
+echo "==> Running provider OAuth keep-warm..."
+
+if [[ -f "$HOME/.agents/usage/budget.py" ]]; then
+  if python3 -I -B "$HOME/.agents/usage/budget.py" --refresh >/dev/null 2>&1; then
+    echo "  OK: budget.py native refresh (claude/codex/agy/grok)"
+  else
+    echo "  WARN: budget.py refresh returned non-zero (some providers may not be logged in yet)" >&2
+  fi
+fi
+
+if command -v grok >/dev/null 2>&1; then
+  if timeout 30 grok models >/dev/null 2>&1; then
+    echo "  OK: grok models auth probe"
+  else
+    echo "  WARN: grok models probe skipped/unauthenticated" >&2
+  fi
+fi
+
+echo "==> Provider OAuth keep-warm done."

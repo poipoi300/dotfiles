@@ -1,5 +1,6 @@
 description = "Headless Debian/Ubuntu server base CLI and build tools"
 category    = "server"
+dirs        = [".local/bin", ".config/homelab-secrets"]
 
 [packages]
 apt = [
@@ -9,3 +10,7 @@ apt = [
   "clang", "lld", "mold", "cmake", "sccache", "python3", "python3-venv",
   "wireguard-tools",
 ]
+
+[units]
+user = ["fleet-secrets-sync.timer"]
+now  = true

@@ -1,0 +1,8 @@
+[Unit]
+Description=Keep T3 worker provider OAuth refresh tokens warm (zero LLM tokens)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/t3-provider-keepwarm

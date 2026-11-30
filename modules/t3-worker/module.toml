@@ -1,8 +1,8 @@
-description = "Headless T3 Code compute worker: ~/.agents sync timer and worker environment"
+description = "Headless T3 Code compute worker: ~/.agents sync, OAuth keep-warm, and worker environment"
 category    = "server"
 requires    = ["server-base"]
 dirs        = [".local/bin", "src"]
 
 [units]
-user = ["agents-sync.timer"]
+user = ["agents-sync.timer", "provider-auth-keepwarm.timer"]
 now  = true
