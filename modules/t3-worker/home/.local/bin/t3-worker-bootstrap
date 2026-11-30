@@ -236,6 +236,65 @@ if [[ -f "$HOME/.agents/launch.py" ]]; then
   python3 -I -B "$HOME/.agents/launch.py" sync || true
 fi
 
+# 10. Enable matching T3 Code providers (grok, opencode, antigravity) without overwriting existing entries
+T3_SETTINGS="$HOME/.t3/userdata/settings.json"
+if [[ -d "$HOME/.t3/userdata" ]]; then
+  echo "==> Ensuring T3 Code providerInstances (grok, opencode, antigravity)..."
+  python3 -I -B - "$T3_SETTINGS" "$HOME" <<'PY'
+import json
+import os
+import pathlib
+import sys
+
+settings_path = pathlib.Path(sys.argv[1])
+home = sys.argv[2]
+
+data = {}
+if settings_path.exists():
+    data = json.loads(settings_path.read_text(encoding="utf-8"))
+
+instances = data.setdefault("providerInstances", {})
+defaults = {
+    "grok": {
+        "driver": "grok",
+        "displayName": "Grok",
+        "enabled": True,
+        "config": {"binaryPath": f"{home}/.agents/bin/agent-grok"},
+    },
+    "opencode": {
+        "driver": "opencode",
+        "displayName": "OpenCode",
+        "enabled": True,
+    },
+    "antigravity": {
+        "driver": "antigravity",
+        "displayName": "Antigravity",
+        "enabled": True,
+        "config": {"binaryPath": f"{home}/.agents/bin/agy"},
+    },
+}
+
+changed = False
+for key, value in defaults.items():
+    if key not in instances:
+        instances[key] = value
+        changed = True
+
+if changed or not settings_path.exists():
+    tmp = settings_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(settings_path)
+PY
+fi
+
+# 11. Refresh live systemd user PATH (environment.d only loads at user-manager start)
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+  systemctl --user set-environment \
+    "PATH=$HOME/.agents/bin:$HOME/.local/bin:$HOME/.local/node/bin:$HOME/.local/go/bin:$HOME/.cargo/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin" \
+    || true
+fi
+
 echo "==> Worker bootstrap complete!"
 for cmd in t3 claude codex opencode agy grok rtk impeccable uv bun node npm pnpm go rustup cargo cargo-nextest cargo-llvm-cov cargo-deny mold sccache pyright gitleaks actionlint; do
   if command -v "$cmd" >/dev/null 2>&1; then
