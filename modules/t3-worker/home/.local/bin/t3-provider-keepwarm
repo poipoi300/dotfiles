@@ -1,27 +1,240 @@
-#!/usr/bin/env bash
-# Lightweight, zero-token OAuth keep-warm for T3 worker coding-agent CLIs.
-# Keeps independent per-host OAuth refresh tokens (Claude, Codex, Grok, Antigravity)
-# inside their rolling refresh windows without spending LLM tokens.
-set -euo pipefail
+#!/usr/bin/env python3
+"""Zero-token OAuth keep-warm for T3 worker coding-agent CLIs.
 
-export PATH="$HOME/.agents/bin:$HOME/.local/bin:$HOME/.local/node/bin:$HOME/.local/go/bin:$HOME/.cargo/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin"
+Runs lightweight, read-only control/status handshakes for Claude, Codex, Grok, and
+Antigravity so independent per-host OAuth refresh tokens stay inside their rolling
+refresh windows without spending LLM tokens or printing any secrets.
+"""
 
-echo "==> Running provider OAuth keep-warm..."
+from __future__ import annotations
 
-if [[ -f "$HOME/.agents/usage/budget.py" ]]; then
-  if python3 -I -B "$HOME/.agents/usage/budget.py" --refresh >/dev/null 2>&1; then
-    echo "  OK: budget.py native refresh (claude/codex/agy/grok)"
-  else
-    echo "  WARN: budget.py refresh returned non-zero (some providers may not be logged in yet)" >&2
-  fi
-fi
+import json
+import os
+import pathlib
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
 
-if command -v grok >/dev/null 2>&1; then
-  if timeout 30 grok models >/dev/null 2>&1; then
-    echo "  OK: grok models auth probe"
-  else
-    echo "  WARN: grok models probe skipped/unauthenticated" >&2
-  fi
-fi
+TIMEOUT_S = 30
+EXTRA_PATH = [
+    str(pathlib.Path.home() / ".agents" / "bin"),
+    str(pathlib.Path.home() / ".local" / "bin"),
+    str(pathlib.Path.home() / ".local" / "node" / "bin"),
+    str(pathlib.Path.home() / ".local" / "go" / "bin"),
+    str(pathlib.Path.home() / ".cargo" / "bin"),
+    str(pathlib.Path.home() / ".bun" / "bin"),
+]
 
-echo "==> Provider OAuth keep-warm done."
+
+def _base_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["PATH"] = ":".join([*EXTRA_PATH, env.get("PATH", "/usr/local/bin:/usr/bin:/bin")])
+    env.pop("CLAUDECODE", None)
+    return env
+
+
+def _probe_claude(env: dict[str, str]) -> str:
+    exe = shutil.which("claude", path=env["PATH"])
+    if not exe:
+        return "missing"
+    cmd = [
+        exe,
+        "--print",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "--setting-sources",
+        "user",
+        "--settings",
+        '{"disableAllHooks":true}',
+        "--strict-mcp-config",
+        "--mcp-config",
+        '{"mcpServers":{}}',
+        "--tools",
+        "",
+    ]
+    probe_env = {
+        **env,
+        "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
+        "CLAUDE_CODE_AUTO_CONNECT_IDE": "0",
+        "CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL": "1",
+    }
+    requests = [
+        {"type": "control_request", "request_id": "init", "request": {"subtype": "initialize"}},
+        {"type": "control_request", "request_id": "usage", "request": {"subtype": "get_usage", "skip_behaviors": True}},
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input="".join(json.dumps(row) + "\n" for row in requests),
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_S,
+            env=probe_env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if (
+                isinstance(msg, dict)
+                and msg.get("type") == "control_response"
+                and isinstance(msg.get("response"), dict)
+                and msg["response"].get("request_id") == "usage"
+                and msg["response"].get("subtype") == "success"
+            ):
+                return "ok"
+    return "unauthenticated"
+
+
+def _probe_codex(env: dict[str, str]) -> str:
+    exe = shutil.which("codex", path=env["PATH"])
+    if not exe:
+        return "missing"
+    proc = subprocess.Popen(
+        [exe, "app-server", "--listen", "stdio://"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        env=env,
+    )
+    messages: queue.Queue[dict[str, object] | None] = queue.Queue()
+
+    def _consume() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                messages.put(parsed)
+        messages.put(None)
+
+    threading.Thread(target=_consume, daemon=True).start()
+    deadline = time.monotonic() + TIMEOUT_S
+
+    def _send(payload: dict[str, object]) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(payload) + "\n")
+        proc.stdin.flush()
+
+    def _wait_id(req_id: int) -> dict[str, object] | None:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                msg = messages.get(timeout=remaining)
+            except queue.Empty:
+                return None
+            if msg is None:
+                return None
+            if msg.get("id") == req_id:
+                return msg
+
+    try:
+        _send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "t3-provider-keepwarm", "version": "1.0"}}})
+        init_res = _wait_id(1)
+        if not init_res or "error" in init_res:
+            return "unauthenticated"
+        _send({"method": "initialized", "params": {}})
+        _send({"id": 2, "method": "account/rateLimits/read", "params": {}})
+        limits_res = _wait_id(2)
+        if limits_res and isinstance(limits_res.get("result"), dict) and "error" not in limits_res:
+            return "ok"
+        return "unauthenticated"
+    finally:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def _probe_grok(env: dict[str, str]) -> str:
+    exe = shutil.which("grok", path=env["PATH"])
+    if not exe:
+        return "missing"
+    try:
+        proc = subprocess.run(
+            [exe, "models"],
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_S,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    return "ok" if proc.returncode == 0 else "unauthenticated"
+
+
+def _probe_agy(env: dict[str, str]) -> str:
+    exe = shutil.which("agy", path=env["PATH"])
+    if not exe:
+        return "missing"
+    req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": 1, "clientInfo": {"name": "t3-provider-keepwarm", "version": "1.0"}},
+    }
+    try:
+        proc = subprocess.run(
+            [exe, "acp"],
+            input=json.dumps(req) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_S,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    for line in proc.stdout.splitlines():
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(msg, dict) and msg.get("id") == 1 and "result" in msg:
+            return "ok"
+    return "unauthenticated"
+
+
+def main() -> int:
+    env = _base_env()
+    print("==> Running provider OAuth keep-warm...")
+    probes = [
+        ("claude", _probe_claude),
+        ("codex", _probe_codex),
+        ("grok", _probe_grok),
+        ("agy", _probe_agy),
+    ]
+    for name, fn in probes:
+        status = fn(env)
+        print(f"  {name:<8} {status}")
+    print("==> Provider OAuth keep-warm done.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
