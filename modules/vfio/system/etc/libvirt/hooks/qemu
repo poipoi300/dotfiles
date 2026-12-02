@@ -1,0 +1,25 @@
+#!/bin/bash
+# Generic libvirt QEMU hook dispatcher.
+# Runs executable scripts in /etc/libvirt/hooks/qemu.d/<guest>/<op>/<subop>/
+
+set -euo pipefail
+
+GUEST_NAME="${1:-}"
+HOOK_NAME="${2:-}"
+STATE_NAME="${3:-}"
+MISC="${*:4}"
+
+BASEDIR="/etc/libvirt/hooks/qemu.d"
+HOOKPATH="$BASEDIR/$GUEST_NAME/$HOOK_NAME/$STATE_NAME"
+
+if [[ -z "$GUEST_NAME" || -z "$HOOK_NAME" || -z "$STATE_NAME" ]]; then
+    exit 0
+fi
+
+if [[ -f "$HOOKPATH" && -x "$HOOKPATH" ]]; then
+    "$HOOKPATH" "$GUEST_NAME" "$HOOK_NAME" "$STATE_NAME" "$MISC"
+elif [[ -d "$HOOKPATH" ]]; then
+    while IFS= read -r -d '' file; do
+        "$file" "$GUEST_NAME" "$HOOK_NAME" "$STATE_NAME" "$MISC"
+    done < <(find "$HOOKPATH" -maxdepth 1 -type f -executable -print0 | sort -z)
+fi

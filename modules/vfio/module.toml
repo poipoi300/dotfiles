@@ -1,0 +1,18 @@
+description = "QEMU/KVM, libvirt, OVMF, swtpm and virt-manager for VFIO GPU passthrough VMs"
+category    = "system"
+groups      = ["libvirt", "kvm"]
+
+[packages]
+pacman = [
+  "qemu-desktop",
+  "libvirt",
+  "edk2-ovmf",
+  "virt-manager",
+  "swtpm",
+  "dnsmasq",
+  "virtiofsd",
+]
+
+[units]
+system = ["libvirtd.service"]
+now    = true
