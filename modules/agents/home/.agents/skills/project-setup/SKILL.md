@@ -220,6 +220,27 @@ The global instructions' "Preferred stack" lists the defaults. Choose by job:
 
 ## New project
 
+**In T3 Code** (the `t3_*` tools are available), the project gets its own
+thread instead of being set up in the current one:
+
+1. Create the project folder, register it with `t3_project_create`, and
+   start a thread in it with `t3_thread_launch` (`projectId` of the new
+   project, a short `title`). Its `message` quotes the user's request
+   verbatim, with any attachments or context they gave, and says:
+   - Load the project-setup skill. The user asked for the plan to be
+     councilled.
+   - If the request leaves the goal, users, scope, data or constraints
+     unclear enough that the plan would rest on guesses, ask those
+     questions first and stop until they are answered.
+   - Otherwise write the step 1 pitch as a plan, run a council on it
+     (council skill; a plan with no code yet gets the panel council), revise
+     it from the verdict, then present the plan with the verdict and what
+     changed, and wait for a yes before step 2.
+2. Reply here with the thread's `link` and stop. The new thread owns the
+   rest.
+
+Outside T3 Code, follow the steps below in the current session.
+
 1. **Pitch:** the data model, the modules and services with their contracts,
    the stack, and what is out of scope. Wait for a yes.
 2. **Repository:** README with setup and run sections, LICENSE, `.gitignore`
