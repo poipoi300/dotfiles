@@ -2,7 +2,8 @@ description = "Sync and networking: Syncthing, KDE Connect, WireGuard, RustDesk"
 category    = "apps"
 
 [packages]
-pacman = ["syncthing", "kdeconnect", "wireguard-tools"]
+pacman = ["syncthing", "kdeconnect", "wireguard-tools",
+          "wireless-regdb"]   # regulatory.db for cfg80211: correct 5/6 GHz channels and power for the Wi-Fi card
 aur    = ["rustdesk-bin"]
 
 [units]
