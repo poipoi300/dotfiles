@@ -15,7 +15,13 @@ ExecStart=%h/.local/bin/wallpaperengine-start
 # SIGHUP and is restarted, with a gap); wallpaper.env is read on start only.
 ExecReload=/usr/bin/kill -HUP $MAINPID
 Restart=on-failure
+# Back off exponentially while the launcher keeps failing (for example an assigned
+# Workshop item is not installed): first retry after 5 s, then growing over 7
+# steps to one retry every 5 minutes. A start that stays up resets the delay.
+# Apply (`reload-or-restart`) cancels a pending retry, so it is never delayed.
 RestartSec=5
+RestartSteps=7
+RestartMaxDelaySec=5min
 # A SIGHUP that lands before the launcher blocks it ends the process "cleanly".
 RestartForceExitStatus=SIGHUP
 # Stop signals only the launcher, which SIGKILLs its renderers: the renderer
