@@ -5,7 +5,8 @@ description: How to install software and change system or app configuration on t
 
 # System changes
 
-The machine is managed by **arcus** (the user's fork, `~/src/arcus`): every package, config file,
+The machine is managed by **arcus** (upstream `GrunclePug/arcus` releases; `~/src/arcus` is the
+user's fork, kept equal to upstream `master`, for PRs): every package, config file,
 unit and group belongs to a module. A change made outside a module is drift; the next
 `arcus doctor` reports it and `arcus clean` may undo it.
 
@@ -21,7 +22,8 @@ unit and group belongs to a module. A change made outside a module is drift; the
 | Secrets (keys, tokens, OAuth state) | never in git: provider stores, `~/.cli-proxy-api`, untracked 0600 env files, Bitwarden |
 
 Module layout: `module.toml` (`[packages] pacman/aur/local`, `[units] system/user`, `groups`,
-`links`), `home/` mirrored into `$HOME` as symlinks, `system/` copied into `/etc` and
+`links`), `home/` mirrored into `$HOME` as symlinks (direct files in `home/.config/systemd/user/`
+are copied instead, so edits to them need `arcus apply`), `system/` copied into `/etc` and
 `/usr/local`, `pkg/<name>/PKGBUILD` own builds. Profile `profiles/desktop.toml` lists modules;
 the host file `~/.local/state/arcus/host.toml` adds machine-local ones. Read
 `~/src/arcus/README.md` for details.
@@ -32,15 +34,27 @@ the host file `~/.local/state/arcus/host.toml` adds machine-local ones. Read
    the repo copy (the symlink makes it live at once). For a new file, add it under `home/` or
    `system/`; for a package, add it to `module.toml`. Never `pacman -S`/`yay -S` directly except
    to unblock something urgent, and then list the package in a module right away.
-2. `arcus plan` and read it (conflicts, removals, overwritten files go to arcus backups), then
+2. `arcus plan` and read it (conflicts, removals; a file a module replaces is kept beside it in
+   `<dir>/.arcus/<file>/orig`, and `-f` moves edited ones to `.arcus/<file>/foreign`), then
    `arcus apply -y < /dev/null` (flags before the module name: `arcus on -y <module>`).
    Long builds: run detached (`systemd-run --user --unit=... sh -c 'arcus apply -y ...'`) so a
    session restart can't kill them. Don't edit modules while an apply runs: arcus refuses root
    steps that changed since its plan.
 3. `arcus doctor`: nothing undeclared. Then commit in small commits.
+   If an apply is refused partway (a deployed file edited since deployment), every module after
+   that one in the stack stays undeployed until it succeeds: `arcus history` shows `(failed)`;
+   read the plan, then `arcus apply -f` (upstream GrunclePug/arcus#55 tracks a pre-flight check).
 4. Before **every push**: `gitleaks git --redact .` in that repo, and grep the outgoing diff for
    usernames, `/home/` paths, LAN IPs, emails, hostnames, serials, drive labels, Windows paths.
    Commit identity is the GitHub noreply address (pushes with any other email are rejected).
+
+## Upgrading arcus
+
+`arcus update` replaces the binary with the latest upstream release (check its notes and run
+`arcus plan` after). Fleet hosts (Ubuntu/Debian VMs) run the same release: download it
+and `sha256sums.txt` from the GitHub release, verify, install root-owned to `/usr/local/bin/arcus`,
+then `arcus plan`/`apply`; bump `arcus_version` in `homelab-fleet` (`domain/provisioning.py`) so new
+hosts get it too. Never on TrueNAS SCALE blade hosts (immutable appliance roots).
 
 ## Installing software
 
@@ -69,8 +83,10 @@ packages.
 ## Config hygiene
 
 - Read a config before copying or porting it; strip secrets, Windows paths and machine state
-  (window geometry, recent files, caches). Apps that rewrite their own config are fine:
-  Qt/KConfig/Quickshell atomic saves write through arcus symlinks.
+  (window geometry, recent files, caches). Apps that rewrite their own config through the
+  symlink are fine (Qt/KConfig/Quickshell atomic saves). Apps that replace the file instead,
+  such as OBS on every exit, turn it into a foreign modification that blocks the next apply:
+  keep their config as an undeployed seed in the module (`modules/apps/obs-seed/`).
 - Generated files (matugen/DMS output, `niri/dms/*.kdl` marked "do not edit") stay out of modules;
   theme them through the generator (user matugen templates in `niri-desktop`).
 - Match hardware by stable names (monitor make/model/serial in private config), not connector
