@@ -22,6 +22,7 @@ audio/flac=mpv.desktop
 image/png=org.kde.krita.desktop
 x-scheme-handler/grokbot=grok-bot.desktop
 x-scheme-handler/sand=grok-bot.desktop
+x-scheme-handler/openbot=openbot.desktop
 
 [Added Associations]
 inode/directory=io.github.lgse.Strata.desktop;
