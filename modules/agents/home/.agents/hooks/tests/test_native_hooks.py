@@ -1518,7 +1518,7 @@ class NativeHookTests(unittest.TestCase):
         payload = self.payload("PreToolUse", tool_name="Bash", tool_input={"command": "git status"})
         home = self.directory / "home"
         (home / ".agents/hooks").mkdir(parents=True)
-        for name in ("native.py", "behavior.py", "model_guard.py", "vcs_guard.py", "fix_route.py"):
+        for name in ("native.py", "behavior.py", "model_guard.py", "tmp_guard.py", "vcs_guard.py", "fix_route.py"):
             shutil.copy2(ROOT / "hooks" / name, home / ".agents/hooks" / name)
         result = subprocess.run(["sh", "-c", command], check=False, input=json.dumps(payload), capture_output=True,
                                 text=True, timeout=8, env={**os.environ, "HOME": str(home)})

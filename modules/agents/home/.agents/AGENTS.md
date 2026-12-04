@@ -185,6 +185,18 @@ Audio: test apps must not reach real devices. Create a temporary virtual sink
 (`pactl load-module module-null-sink sink_name=agent-test`; unload it afterwards) and point the
 processes at it (`PULSE_SINK=agent-test`, or the app's own output option), or disable audio in the
 app. Audio effects and presets are tested on that virtual sink too, never on the user's devices.
+A private runtime dir has no audio server, so audio libraries fall back to raw ALSA: they can
+reach the real hardware, or fail on every buffer and print an error each time. When the app
+plays audio, start `pipewire`, `wireplumber` and `pipewire-pulse` inside the isolated
+environment with a private `XDG_CONFIG_HOME` holding a
+`wireplumber/wireplumber.conf.d/` fragment that sets `monitor.alsa`, `monitor.alsa-midi`,
+`monitor.bluez`, `monitor.bluez-midi`, `monitor.v4l2` and `monitor.libcamera` to `disabled` in
+`wireplumber.profiles.main`, then load the null sink there and make it the default.
+
+Logs: a test app that loops on an error can write gigabytes a minute, and /tmp is a quota-capped
+tmpfs that every harness needs. Cap each test process's file size and keep its log in that run's
+scratch dir: `(ulimit -f 1048576; exec app >"$scratch/app.log" 2>&1)` (1 GiB; the app gets
+SIGXFSZ past it). Delete the run's files when done.
 
 Touch real session services (e.g. the user's wallpaper unit) only when the test can't run without
 them; record the original state, keep it brief and restore it. Report screenshots by path.
