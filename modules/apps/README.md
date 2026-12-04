@@ -14,3 +14,21 @@ leaves its content alone, so the pin only matters on a fresh machine. Bump it to
 release now and then. `~/.local/bin/t3code` launches it, and `t3code.desktop` puts it in
 fuzzel. The app writes its own hidden `com.t3tools.T3Code.desktop` on every launch as the
 `t3code://` handler; that file is app state, not part of this module.
+
+## OBS Studio
+
+`obs-seed/` is a starting config for `~/.config/obs-studio`, **not deployed by arcus**. OBS
+rewrites `user.ini`, `global.ini`, the profile and the scene collection every time it exits, so
+linked copies always show as foreign modifications, and a later `arcus apply` then stops at this
+module and leaves every module after it undeployed. On a fresh machine, with OBS closed:
+
+```sh
+mkdir -p ~/.config/obs-studio && cp -rn ~/dotfiles/modules/apps/obs-seed/. ~/.config/obs-studio/
+```
+
+It holds the "Desktop" profile (2560x1440 at 60 fps, one 16:9 half of the 5120x1440 monitor;
+NVENC H.264 CBR 12 Mbps for streaming, NVENC HEVC CQP 20 to mkv for recording) and the
+"Linux Desktop" scene collection: one PipeWire portal monitor source shared by "Left half",
+"Right half" and "Full monitor", a portal window source for "Window", and Desktop Audio and
+Mic/Aux on the PipeWire defaults. The portal asks for the monitor and the window once, then OBS
+keeps restore tokens. Set the recording path in Settings > Output (OBS defaults to ~/Videos).

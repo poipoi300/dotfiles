@@ -1,9 +1,40 @@
 {
-    "name": "Untitled",
+    "name": "Linux Desktop",
+    "DesktopAudioDevice1": {
+        "prev_ver": 553648131,
+        "name": "Desktop Audio",
+        "uuid": "4aa9ee09-462e-4edb-98e8-26537e6f5410",
+        "id": "pulse_output_capture",
+        "versioned_id": "pulse_output_capture",
+        "settings": {
+            "device_id": "default"
+        },
+        "mixers": 255,
+        "sync": 0,
+        "flags": 0,
+        "volume": 1.0,
+        "balance": 0.5,
+        "enabled": true,
+        "muted": false,
+        "push-to-mute": false,
+        "push-to-mute-delay": 0,
+        "push-to-talk": false,
+        "push-to-talk-delay": 0,
+        "hotkeys": {
+            "libobs.mute": [],
+            "libobs.unmute": [],
+            "libobs.push-to-mute": [],
+            "libobs.push-to-talk": []
+        },
+        "deinterlace_mode": 0,
+        "deinterlace_field_order": 0,
+        "monitoring_type": 0,
+        "private_settings": {}
+    },
     "AuxAudioDevice1": {
-        "prev_ver": 536936450,
+        "prev_ver": 553648131,
         "name": "Mic/Aux",
-        "uuid": "768ef26a-ac6a-464f-b050-4d253f30c615",
+        "uuid": "6f7bae94-37be-4983-bc5b-ad20dcbb7a7b",
         "id": "pulse_input_capture",
         "versioned_id": "pulse_input_capture",
         "settings": {
@@ -33,67 +64,14 @@
     },
     "sources": [
         {
-            "prev_ver": 536936450,
-            "name": "Display Capture 2",
-            "uuid": "d183d1c9-36eb-441e-ad3d-156b01175810",
+            "prev_ver": 553648131,
+            "name": "Monitor",
+            "uuid": "f5ef7fbf-2c7e-4689-90c9-3441ce4526d1",
             "id": "pipewire-screen-capture-source",
             "versioned_id": "pipewire-screen-capture-source",
             "settings": {
-                "ShowCursor": true
-            },
-            "mixers": 0,
-            "sync": 0,
-            "flags": 0,
-            "volume": 1.0,
-            "balance": 0.5,
-            "enabled": true,
-            "muted": false,
-            "push-to-mute": false,
-            "push-to-mute-delay": 0,
-            "push-to-talk": false,
-            "push-to-talk-delay": 0,
-            "hotkeys": {},
-            "deinterlace_mode": 0,
-            "deinterlace_field_order": 0,
-            "monitoring_type": 0,
-            "private_settings": {},
-            "filters": [
-                {
-                    "prev_ver": 536936450,
-                    "name": "Crop/Pad",
-                    "uuid": "389b09b0-9c9f-41e1-912e-29a2be03f7a8",
-                    "id": "crop_filter",
-                    "versioned_id": "crop_filter",
-                    "settings": {
-                        "left": 2560
-                    },
-                    "mixers": 0,
-                    "sync": 0,
-                    "flags": 0,
-                    "volume": 1.0,
-                    "balance": 0.5,
-                    "enabled": true,
-                    "muted": false,
-                    "push-to-mute": false,
-                    "push-to-mute-delay": 0,
-                    "push-to-talk": false,
-                    "push-to-talk-delay": 0,
-                    "hotkeys": {},
-                    "deinterlace_mode": 0,
-                    "deinterlace_field_order": 0,
-                    "monitoring_type": 0,
-                    "private_settings": {}
-                }
-            ]
-        },
-        {
-            "prev_ver": 536936450,
-            "name": "Display Capture",
-            "uuid": "51efd33e-c393-43c3-8c24-da8ebf57c9af",
-            "id": "pipewire-screen-capture-source",
-            "versioned_id": "pipewire-screen-capture-source",
-            "settings": {
-                "ShowCursor": true
+                "ShowCursor": true,
+                "RestoreToken": ""
             },
             "mixers": 0,
             "sync": 0,
@@ -113,13 +91,82 @@
             "private_settings": {}
         },
         {
-            "prev_ver": 536936450,
-            "name": "Window Capture",
-            "uuid": "206a78ea-ba09-43f2-86a1-7b83a30c7c61",
+            "prev_ver": 553648131,
+            "name": "Window",
+            "uuid": "8ce8486d-bd68-44d9-bd20-e3870a9cdac5",
             "id": "pipewire-window-capture-source",
             "versioned_id": "pipewire-window-capture-source",
             "settings": {
-                "ShowCursor": true
+                "ShowCursor": true,
+                "RestoreToken": ""
+            },
+            "mixers": 0,
+            "sync": 0,
+            "flags": 0,
+            "volume": 1.0,
+            "balance": 0.5,
+            "enabled": true,
+            "muted": false,
+            "push-to-mute": false,
+            "push-to-mute-delay": 0,
+            "push-to-talk": false,
+            "push-to-talk-delay": 0,
+            "hotkeys": {},
+            "deinterlace_mode": 0,
+            "deinterlace_field_order": 0,
+            "monitoring_type": 0,
+            "private_settings": {}
+        },
+        {
+            "prev_ver": 553648131,
+            "name": "Left half",
+            "uuid": "f8aca432-1b8b-4a7f-bfd3-28bd4d01b783",
+            "id": "scene",
+            "versioned_id": "scene",
+            "settings": {
+                "custom_size": false,
+                "id_counter": 1,
+                "items": [
+                    {
+                        "name": "Monitor",
+                        "source_uuid": "f5ef7fbf-2c7e-4689-90c9-3441ce4526d1",
+                        "visible": true,
+                        "locked": false,
+                        "rot": 0.0,
+                        "align": 5,
+                        "bounds_type": 0,
+                        "bounds_align": 0,
+                        "bounds_crop": false,
+                        "crop_left": 0,
+                        "crop_top": 0,
+                        "crop_right": 2560,
+                        "crop_bottom": 0,
+                        "id": 1,
+                        "group_item_backup": false,
+                        "pos": {
+                            "x": 0.0,
+                            "y": 0.0
+                        },
+                        "scale": {
+                            "x": 1.0,
+                            "y": 1.0
+                        },
+                        "bounds": {
+                            "x": 0.0,
+                            "y": 0.0
+                        },
+                        "scale_filter": "disable",
+                        "blend_method": "default",
+                        "blend_type": "normal",
+                        "show_transition": {
+                            "duration": 0
+                        },
+                        "hide_transition": {
+                            "duration": 0
+                        },
+                        "private_settings": {}
+                    }
+                ]
             },
             "mixers": 0,
             "sync": 0,
@@ -133,24 +180,66 @@
             "push-to-talk": false,
             "push-to-talk-delay": 0,
             "hotkeys": {
-                "libobs.mute": [],
-                "libobs.unmute": [],
-                "libobs.push-to-mute": [],
-                "libobs.push-to-talk": []
+                "OBSBasic.SelectScene": [],
+                "libobs.show_scene_item.1": [],
+                "libobs.hide_scene_item.1": []
             },
             "deinterlace_mode": 0,
             "deinterlace_field_order": 0,
             "monitoring_type": 0,
-            "private_settings": {}
+            "private_settings": {},
+            "canvas_uuid": "6c69626f-6273-4c00-9d88-c5136d61696e"
         },
         {
-            "prev_ver": 536936450,
-            "name": "Display Capture 3",
-            "uuid": "f87171aa-c8e8-4ebc-8a32-e9cd98b883be",
-            "id": "pipewire-screen-capture-source",
-            "versioned_id": "pipewire-screen-capture-source",
+            "prev_ver": 553648131,
+            "name": "Right half",
+            "uuid": "f5c7393e-58e9-4173-a60b-ed398e5effef",
+            "id": "scene",
+            "versioned_id": "scene",
             "settings": {
-                "ShowCursor": true
+                "custom_size": false,
+                "id_counter": 1,
+                "items": [
+                    {
+                        "name": "Monitor",
+                        "source_uuid": "f5ef7fbf-2c7e-4689-90c9-3441ce4526d1",
+                        "visible": true,
+                        "locked": false,
+                        "rot": 0.0,
+                        "align": 5,
+                        "bounds_type": 0,
+                        "bounds_align": 0,
+                        "bounds_crop": false,
+                        "crop_left": 2560,
+                        "crop_top": 0,
+                        "crop_right": 0,
+                        "crop_bottom": 0,
+                        "id": 1,
+                        "group_item_backup": false,
+                        "pos": {
+                            "x": 0.0,
+                            "y": 0.0
+                        },
+                        "scale": {
+                            "x": 1.0,
+                            "y": 1.0
+                        },
+                        "bounds": {
+                            "x": 0.0,
+                            "y": 0.0
+                        },
+                        "scale_filter": "disable",
+                        "blend_method": "default",
+                        "blend_type": "normal",
+                        "show_transition": {
+                            "duration": 0
+                        },
+                        "hide_transition": {
+                            "duration": 0
+                        },
+                        "private_settings": {}
+                    }
+                ]
             },
             "mixers": 0,
             "sync": 0,
@@ -163,16 +252,21 @@
             "push-to-mute-delay": 0,
             "push-to-talk": false,
             "push-to-talk-delay": 0,
-            "hotkeys": {},
+            "hotkeys": {
+                "OBSBasic.SelectScene": [],
+                "libobs.show_scene_item.1": [],
+                "libobs.hide_scene_item.1": []
+            },
             "deinterlace_mode": 0,
             "deinterlace_field_order": 0,
             "monitoring_type": 0,
-            "private_settings": {}
+            "private_settings": {},
+            "canvas_uuid": "6c69626f-6273-4c00-9d88-c5136d61696e"
         },
         {
-            "prev_ver": 536936450,
-            "name": "Main Monitor",
-            "uuid": "bcc42ec1-7b0c-4cab-a28b-42aeee9a5d44",
+            "prev_ver": 553648131,
+            "name": "Full monitor",
+            "uuid": "99fe10ca-e5b7-431c-82fa-de6bd4b285a9",
             "id": "scene",
             "versioned_id": "scene",
             "settings": {
@@ -180,8 +274,8 @@
                 "id_counter": 1,
                 "items": [
                     {
-                        "name": "Display Capture 2",
-                        "source_uuid": "d183d1c9-36eb-441e-ad3d-156b01175810",
+                        "name": "Monitor",
+                        "source_uuid": "f5ef7fbf-2c7e-4689-90c9-3441ce4526d1",
                         "visible": true,
                         "locked": false,
                         "rot": 0.0,
@@ -204,8 +298,8 @@
                             "y": 1.0
                         },
                         "bounds": {
-                            "x": 1920.0,
-                            "y": 1080.0
+                            "x": 2560,
+                            "y": 1440
                         },
                         "scale_filter": "disable",
                         "blend_method": "default",
@@ -239,13 +333,13 @@
             "deinterlace_mode": 0,
             "deinterlace_field_order": 0,
             "monitoring_type": 0,
-            "canvas_uuid": "6c69626f-6273-4c00-9d88-c5136d61696e",
-            "private_settings": {}
+            "private_settings": {},
+            "canvas_uuid": "6c69626f-6273-4c00-9d88-c5136d61696e"
         },
         {
-            "prev_ver": 536936450,
-            "name": "Monitor 2",
-            "uuid": "5aeb06a5-b177-4fc1-a8dc-9f40749f086a",
+            "prev_ver": 553648131,
+            "name": "Window",
+            "uuid": "a1088098-a7e8-4b4a-b3f6-2b78eab3b6d9",
             "id": "scene",
             "versioned_id": "scene",
             "settings": {
@@ -253,13 +347,13 @@
                 "id_counter": 1,
                 "items": [
                     {
-                        "name": "Display Capture",
-                        "source_uuid": "51efd33e-c393-43c3-8c24-da8ebf57c9af",
+                        "name": "Window",
+                        "source_uuid": "8ce8486d-bd68-44d9-bd20-e3870a9cdac5",
                         "visible": true,
                         "locked": false,
                         "rot": 0.0,
                         "align": 5,
-                        "bounds_type": 0,
+                        "bounds_type": 2,
                         "bounds_align": 0,
                         "bounds_crop": false,
                         "crop_left": 0,
@@ -277,8 +371,8 @@
                             "y": 1.0
                         },
                         "bounds": {
-                            "x": 0.0,
-                            "y": 0.0
+                            "x": 2560,
+                            "y": 1440
                         },
                         "scale_filter": "disable",
                         "blend_method": "default",
@@ -312,175 +406,29 @@
             "deinterlace_mode": 0,
             "deinterlace_field_order": 0,
             "monitoring_type": 0,
-            "canvas_uuid": "6c69626f-6273-4c00-9d88-c5136d61696e",
-            "private_settings": {}
-        },
-        {
-            "prev_ver": 536936450,
-            "name": "Application specific",
-            "uuid": "e403b134-1a97-490f-bfdb-e6f214ffff3e",
-            "id": "scene",
-            "versioned_id": "scene",
-            "settings": {
-                "id_counter": 1,
-                "custom_size": false,
-                "items": [
-                    {
-                        "name": "Window Capture",
-                        "source_uuid": "206a78ea-ba09-43f2-86a1-7b83a30c7c61",
-                        "visible": true,
-                        "locked": false,
-                        "rot": 0.0,
-                        "align": 5,
-                        "bounds_type": 0,
-                        "bounds_align": 0,
-                        "bounds_crop": false,
-                        "crop_left": 0,
-                        "crop_top": 0,
-                        "crop_right": 0,
-                        "crop_bottom": 0,
-                        "id": 1,
-                        "group_item_backup": false,
-                        "pos": {
-                            "x": 0.0,
-                            "y": 0.0
-                        },
-                        "scale": {
-                            "x": 1.0,
-                            "y": 1.0
-                        },
-                        "bounds": {
-                            "x": 0.0,
-                            "y": 0.0
-                        },
-                        "scale_filter": "disable",
-                        "blend_method": "default",
-                        "blend_type": "normal",
-                        "show_transition": {
-                            "duration": 0
-                        },
-                        "hide_transition": {
-                            "duration": 0
-                        },
-                        "private_settings": {}
-                    }
-                ]
-            },
-            "mixers": 0,
-            "sync": 0,
-            "flags": 0,
-            "volume": 1.0,
-            "balance": 0.5,
-            "enabled": true,
-            "muted": false,
-            "push-to-mute": false,
-            "push-to-mute-delay": 0,
-            "push-to-talk": false,
-            "push-to-talk-delay": 0,
-            "hotkeys": {
-                "OBSBasic.SelectScene": [],
-                "libobs.show_scene_item.1": [],
-                "libobs.hide_scene_item.1": []
-            },
-            "deinterlace_mode": 0,
-            "deinterlace_field_order": 0,
-            "monitoring_type": 0,
-            "canvas_uuid": "6c69626f-6273-4c00-9d88-c5136d61696e",
-            "private_settings": {}
-        },
-        {
-            "prev_ver": 536936450,
-            "name": "Left side of screen",
-            "uuid": "fffa7d86-5cc6-48b4-86e1-275c47d46c3a",
-            "id": "scene",
-            "versioned_id": "scene",
-            "settings": {
-                "id_counter": 1,
-                "custom_size": false,
-                "items": [
-                    {
-                        "name": "Display Capture 3",
-                        "source_uuid": "f87171aa-c8e8-4ebc-8a32-e9cd98b883be",
-                        "visible": true,
-                        "locked": false,
-                        "rot": 0.0,
-                        "align": 5,
-                        "bounds_type": 0,
-                        "bounds_align": 0,
-                        "bounds_crop": false,
-                        "crop_left": 0,
-                        "crop_top": 0,
-                        "crop_right": 0,
-                        "crop_bottom": 0,
-                        "id": 1,
-                        "group_item_backup": false,
-                        "pos": {
-                            "x": 0.0,
-                            "y": 0.0
-                        },
-                        "scale": {
-                            "x": 0.75,
-                            "y": 0.75
-                        },
-                        "bounds": {
-                            "x": 0.0,
-                            "y": 0.0
-                        },
-                        "scale_filter": "disable",
-                        "blend_method": "default",
-                        "blend_type": "normal",
-                        "show_transition": {
-                            "duration": 300
-                        },
-                        "hide_transition": {
-                            "duration": 300
-                        },
-                        "private_settings": {}
-                    }
-                ]
-            },
-            "mixers": 0,
-            "sync": 0,
-            "flags": 0,
-            "volume": 1.0,
-            "balance": 0.5,
-            "enabled": true,
-            "muted": false,
-            "push-to-mute": false,
-            "push-to-mute-delay": 0,
-            "push-to-talk": false,
-            "push-to-talk-delay": 0,
-            "hotkeys": {
-                "OBSBasic.SelectScene": [],
-                "libobs.show_scene_item.1": [],
-                "libobs.hide_scene_item.1": []
-            },
-            "deinterlace_mode": 0,
-            "deinterlace_field_order": 0,
-            "monitoring_type": 0,
-            "canvas_uuid": "6c69626f-6273-4c00-9d88-c5136d61696e",
-            "private_settings": {}
+            "private_settings": {},
+            "canvas_uuid": "6c69626f-6273-4c00-9d88-c5136d61696e"
         }
     ],
     "groups": [],
     "scene_order": [
         {
-            "name": "Monitor 2"
+            "name": "Left half"
         },
         {
-            "name": "Main Monitor"
+            "name": "Right half"
         },
         {
-            "name": "Application specific"
+            "name": "Full monitor"
         },
         {
-            "name": "Left side of screen"
+            "name": "Window"
         }
     ],
-    "current_scene": "Left side of screen",
-    "current_program_scene": "Left side of screen",
+    "current_scene": "Left half",
+    "current_program_scene": "Left half",
     "canvases": [],
-    "current_transition": "Fade",
+    "current_transition": "Cut",
     "transition_duration": 300,
     "transitions": [],
     "quick_transitions": [
@@ -490,20 +438,6 @@
             "hotkeys": [],
             "id": 1,
             "fade_to_black": false
-        },
-        {
-            "name": "Fade",
-            "duration": 300,
-            "hotkeys": [],
-            "id": 2,
-            "fade_to_black": false
-        },
-        {
-            "name": "Fade",
-            "duration": 300,
-            "hotkeys": [],
-            "id": 3,
-            "fade_to_black": true
         }
     ],
     "saved_projectors": [],
@@ -534,17 +468,11 @@
             "switch_if_not_matching": false,
             "active": false,
             "switches": []
-        },
-        "captions": {
-            "source": "",
-            "enabled": false,
-            "lang_id": 1033,
-            "provider": "mssapi"
         }
     },
     "resolution": {
-        "x": 1920,
-        "y": 1080
+        "x": 2560,
+        "y": 1440
     },
     "version": 1
 }
