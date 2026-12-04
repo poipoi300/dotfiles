@@ -44,6 +44,7 @@ GROK_TOOLS = {
     "t3-code__create_threads": "mcp__t3-code__create_threads",
     "t3-code__t3_thread_send": "mcp__t3-code__t3_thread_send",
     "t3-code__t3_thread_configure": "mcp__t3-code__t3_thread_configure",
+    "t3-code__t3_thread_transfer": "mcp__t3-code__t3_thread_transfer",
 }
 ANTIGRAVITY_TOOLS = {
     "run_command": "Bash",
@@ -54,6 +55,7 @@ ANTIGRAVITY_TOOLS = {
     "mcp_t3-code_create_threads": "mcp__t3-code__create_threads",
     "mcp_t3-code_t3_thread_send": "mcp__t3-code__t3_thread_send",
     "mcp_t3-code_t3_thread_configure": "mcp__t3-code__t3_thread_configure",
+    "mcp_t3-code_t3_thread_transfer": "mcp__t3-code__t3_thread_transfer",
 }
 GROK_TRUNCATED = ("This shell command is too large for the hook to read whole, so it was not run. "
                   "Write long content to a file with the edit tools first, then run a shorter command.")

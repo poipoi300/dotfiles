@@ -84,7 +84,8 @@ def handlers(home: Path, provider: str) -> dict:
                                             "mcp_t3-code_t3_thread_launch",
                                             "mcp_t3-code_create_threads",
                                             "mcp_t3-code_t3_thread_send",
-                                            "mcp_t3-code_t3_thread_configure")],
+                                            "mcp_t3-code_t3_thread_configure",
+                                            "mcp_t3-code_t3_thread_transfer")],
                 "SessionStart": [{**handler, "timeout": 20}],
                 "PreInvocation": [{**handler, "timeout": 20}]}
     result = {}

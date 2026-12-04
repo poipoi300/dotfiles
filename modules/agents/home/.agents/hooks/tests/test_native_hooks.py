@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -224,6 +225,25 @@ class ModelGuardTests(unittest.TestCase):
         ):
             out = self.decide("mcp__t3-code__delegate_task", {"task": clean, "target": {"model": "gpt-6.2-sol"}})
             self.assertNotIn("permissionDecision", out, clean)
+
+    def test_thread_transfer_blocks_child_forks_only(self):
+        child_input = (
+            '[T3 Code: the agent in T3 thread "parent-1" sent this message, not the user.]\n\n'
+            "Check the hook tests."
+        )
+        for tool in ("mcp__t3-code__t3_thread_transfer", "mcp__t3_code__t3_thread_transfer"):
+            with self.subTest(tool=tool):
+                denied = self.decide(tool, {"action": "fork"}, last_user_input=child_input)
+                self.assertEqual(denied.get("permissionDecision"), "deny")
+                denied = self.decide(tool, {
+                    "action": "fork", "tool_name": tool, "tool_input": {"action": "status"},
+                }, last_user_input=child_input)
+                self.assertEqual(denied.get("permissionDecision"), "deny")
+                self.assertEqual(self.decide(tool, {"action": "fork"}), {})
+                self.assertEqual(self.decide(tool, {"action": "status"}, last_user_input=child_input), {})
+                self.assertEqual(self.decide(
+                    tool, {"action": "merge_back", "targetThreadId": "parent-1"}, last_user_input=child_input,
+                ), {})
 
     def test_council_child_cannot_spawn_nested_subagents_while_parents_and_authorized_children_can(self):
         # T3 delegated Claude council child transcript -> denied from calling Agent or delegate_task,
@@ -1739,6 +1759,13 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(pre_tool["hooks"][0]["timeout"], 5)
             self.assertEqual(register.handlers(Path.home(), provider)["PreToolUse"][1]["matcher"],
                              model_guard.MATCHER)
+
+    def test_thread_transfer_matches_registered_hook(self):
+        for provider in ("claude", "codex"):
+            matcher = register.handlers(self.home, provider)["PreToolUse"][1]["matcher"]
+            for tool in ("mcp__t3-code__t3_thread_transfer", "mcp__t3_code__t3_thread_transfer"):
+                with self.subTest(provider=provider, tool=tool):
+                    self.assertIsNotNone(re.fullmatch(matcher, tool))
 
     def test_missing_hook_script_passes_through_for_claude_and_codex(self):
         for provider in ("claude", "codex"):

@@ -287,7 +287,8 @@ SPECIALTY_SUFFIX = re.compile(
 # Antigravity invoke_subagent/send_message, and T3 delegation/thread tools.
 MATCHER = (
     r"^(Agent|Task|SendMessage|spawn_agent|followup_task|send_input|invoke_subagent|send_message|"
-    r"mcp__t3[-_]code__(?:delegate_task|t3_thread_launch|create_threads|t3_thread_send|t3_thread_configure))$"
+    r"mcp__t3[-_]code__(?:delegate_task|t3_thread_launch|create_threads|"
+    r"t3_thread_send|t3_thread_configure|t3_thread_transfer))$"
 )
 DELEGATION_TOOLS = {
     "Agent",
@@ -314,6 +315,10 @@ THREAD_SEND_TOOLS = {
 THREAD_CONFIGURE_TOOLS = {
     "mcp__t3-code__t3_thread_configure",
     "mcp__t3_code__t3_thread_configure",
+}
+THREAD_TRANSFER_TOOLS = {
+    "mcp__t3-code__t3_thread_transfer",
+    "mcp__t3_code__t3_thread_transfer",
 }
 T3_LAUNCH_TOOLS = {
     "mcp__t3-code__delegate_task",
@@ -2157,7 +2162,13 @@ def _is_top_level_t3_thread(payload: dict, home: Path | None) -> bool:
 
 
 def _check_child_no_delegation(payload: dict, home: Path | None = None) -> dict | None:
-    if payload.get("tool_name") not in DELEGATION_TOOLS:
+    tool = payload.get("tool_name")
+    if tool in THREAD_TRANSFER_TOOLS:
+        raw = payload.get("tool_input")
+        transfer = raw if isinstance(raw, dict) and "action" in raw else _unwrap_input(payload)
+        if transfer.get("action") != "fork":
+            return None
+    elif tool not in DELEGATION_TOOLS:
         return None
     kind, body = _child_task_body(payload, home=home)
     if kind is None:
@@ -3104,7 +3115,10 @@ def _check_review_round_cap(payload: dict, home: Path | None = None) -> dict | N
 
 
 def guard(payload: dict, home: Path | None = None) -> dict | None:
-    if payload.get("tool_name") not in TOOLS:
+    tool = payload.get("tool_name")
+    if tool in THREAD_TRANSFER_TOOLS:
+        return _check_child_no_delegation(payload, home=home)
+    if tool not in TOOLS:
         return None
     denied = (
         _check_child_no_delegation(payload, home=home)
