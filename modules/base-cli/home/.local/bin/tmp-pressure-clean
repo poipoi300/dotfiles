@@ -1,22 +1,38 @@
 #!/usr/bin/env bash
 # Free /tmp when it gets close to full. /tmp is a tmpfs with a per-user quota
 # (systemd caps one user at 80% of it), and when that fills every tool writing
-# there fails. Above HIGH% used, delete this user's files under /tmp that have
-# been neither modified nor read for a while, starting with the oldest, until
-# usage is at most LOW%. systemd-tmpfiles' daily 10-day sweep still runs too.
+# there fails. Started on demand (the shared agent hook starts
+# tmp-pressure-clean.service when /tmp passes HIGH%), not on a timer.
+#
+# Above HIGH% used:
+#   1. delete this user's files under /tmp that have been neither modified nor
+#      read for a while, oldest age step first, until usage is at most LOW%;
+#   2. if that is not enough, empty (truncate to 0 bytes) this user's log files
+#      (*.log, *.out, *.err) using more than LOG_MIN_KIB, largest first. That
+#      stops a runaway log that is still being written: the writer keeps its
+#      file descriptor, and with tmpfs the freed space comes back at once.
+# systemd-tmpfiles' daily 10-day sweep of /tmp still runs too.
 #
 # Never touched: other users' files, sockets/fifos/devices, anything on another
 # filesystem (FUSE mounts such as AppImages and portal/gvfs mounts in test
-# runtime dirs), and files younger than the last age step.
-set -euo pipefail
+# runtime dirs), X11/ICE dirs and systemd-private dirs.
+#
+# find runs in process substitutions: it exits non-zero on any directory it
+# cannot read, and that must not abort the cleanup under `set -e`.
+set -eu
 
 TMP=${TMP_PRESSURE_DIR:-/tmp}
 HIGH=${TMP_PRESSURE_HIGH:-70}
 LOW=${TMP_PRESSURE_LOW:-55}
-AGES_MIN=(4320 1440 360 120 60)   # 3 days, 1 day, 6 h, 2 h, 1 h
+LOG_MIN_KIB=${TMP_PRESSURE_LOG_MIN_KIB:-1048576}   # 1 GiB
+AGES_MIN=(4320 1440 360 120 60)                     # 3 days, 1 day, 6 h, 2 h, 1 h
 DRY=${TMP_PRESSURE_DRY_RUN:-0}
+ME=$(id -u)
 
 used() { df --output=pcent "$TMP" | tail -1 | tr -dc '0-9'; }
+# Paths this script never descends into.
+prune=( \( -path "$TMP/.X11-unix" -o -path "$TMP/.ICE-unix" -o -path "$TMP/.XIM-unix"
+           -o -path "$TMP/.font-unix" -o -path "$TMP/systemd-private-*" \) -prune -o )
 
 start=$(used)
 (( start < HIGH )) && exit 0
@@ -25,16 +41,33 @@ echo "$TMP is ${start}% used (threshold ${HIGH}%), cleaning down to ${LOW}%"
 for age in "${AGES_MIN[@]}"; do
     (( $(used) <= LOW )) && break
     # -xdev: stay on /tmp's filesystem; -type f/l only: never sockets or fifos.
-    find "$TMP" -xdev -mindepth 1 -user "$(id -u)" \
-        \( -path "$TMP/.X11-unix" -o -path "$TMP/.ICE-unix" -o -path "$TMP/.XIM-unix" \
-           -o -path "$TMP/.font-unix" -o -path "$TMP/systemd-private-*" \) -prune -o \
-        \( -type f -o -type l \) -mmin +"$age" -amin +"$age" -print0 2>/dev/null |
     while IFS= read -r -d '' f; do
         if [[ $DRY == 1 ]]; then echo "would delete: $f"; else rm -f -- "$f" && echo "deleted: $f"; fi
-    done
-    # Drop directories this pass emptied (only old, empty, ours).
-    [[ $DRY == 1 ]] || find "$TMP" -xdev -mindepth 1 -depth -type d -user "$(id -u)" -empty \
+    done < <(find "$TMP" -xdev -mindepth 1 -user "$ME" "${prune[@]}" \
+                 \( -type f -o -type l \) -mmin +"$age" -amin +"$age" -print0 2>/dev/null)
+    [[ $DRY == 1 ]] && break   # a dry run deletes nothing, so later steps would repeat it
+    # Drop old, empty directories of ours.
+    find "$TMP" -xdev -mindepth 1 -depth -type d -user "$ME" -empty \
         -mmin +"$age" -not -path "$TMP/.*-unix" -delete 2>/dev/null || true
+done
+
+# Runaway logs, by space actually used (%b: 512-byte blocks, so a sparse file
+# left behind by a non-append writer after truncation does not count), largest
+# first, each at most once, until under LOW.
+declare -A emptied=()
+while (( $(used) > LOW )) || [[ $DRY == 1 ]]; do
+    big=""
+    while IFS=$'\t' read -r -d '' blocks path; do
+        (( blocks / 2 >= LOG_MIN_KIB )) || break   # sorted, so nothing bigger follows
+        [[ -z ${emptied[$path]+x} ]] && { big=$path; break; }
+    done < <(find "$TMP" -xdev -mindepth 1 -user "$ME" "${prune[@]}" -type f \
+                 \( -name '*.log' -o -name '*.out' -o -name '*.err' \) \
+                 -printf '%b\t%p\0' 2>/dev/null | sort -z -rn)
+    [[ -n $big ]] || break
+    emptied[$big]=1
+    size=$(du -h -- "$big" 2>/dev/null | cut -f1) || size="?"
+    if [[ $DRY == 1 ]]; then echo "would empty: $big ($size)"; continue; fi
+    if truncate -s 0 -- "$big"; then echo "emptied runaway log: $big (was $size)"; fi
 done
 
 echo "$TMP went from ${start}% to $(used)% used"
