@@ -5,7 +5,8 @@ edge, filled aubergine glyphs with muted pastel accents, a light 45-degree long 
 toward the shape's edge, and a tight drop shadow under it.
 
 Run: python3 modules/gaming/sunshine-icons/make.py  (needs rsvg-convert and ImageMagick)
-Writes into home/.config/sunshine/icons next to this module's apps.json.
+Writes into home/.config/sunshine/icons; apps.json (it holds home paths) lives in the private
+desktop-private module.
 """
 import subprocess
 import tempfile
