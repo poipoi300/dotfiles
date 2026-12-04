@@ -29,8 +29,10 @@ optdepends=(
   'gvfs-smb: SMB network share support'
   'imagemagick: additional image preview support'
   'libraw: camera RAW preview support'
+  'squashfs-tools: AppImage icon thumbnails'
   'udiskie: unlock encrypted volumes with Strata'
   'xdg-desktop-portal: use Strata for Open/Save file chooser dialogs'
+  'xdg-terminal-exec: preferred Open in Terminal launcher (AUR)'
 )
 provides=("strata=$_basever" "strata-files=$_basever")
 conflicts=(strata strata-bin strata-rc-bin strata-files)
