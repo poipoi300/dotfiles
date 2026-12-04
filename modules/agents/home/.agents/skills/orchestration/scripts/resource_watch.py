@@ -378,7 +378,7 @@ def loop_anomalies(
             now_ts=now,
         )
 
-        if role == "research":
+        if role in ("research", "design"):
             continue
 
         if role in ("review", "adversary"):

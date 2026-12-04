@@ -1458,6 +1458,81 @@ class ModelGuardTests(unittest.TestCase):
         self.assertEqual(out_adv.get("permissionDecision"), "deny")
         self.assertIn("fresh delegate_task", out_adv.get("permissionDecisionReason", ""))
 
+    def test_builder_cap_excludes_parenthesized_reviews_inherited_worktrees_and_shared_design_tasks(self):
+        cargo_dir = self.home / "rust-repo-cap"
+        cargo_dir.mkdir()
+        (cargo_dir / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+
+        # Parenthesized review titles & trailing round+model tags must classify as review,
+        # while genuine fix-builder titles stay builders.
+        for review_title in (
+            "Rust rewrite: lane 35 P01/G04 PR rows re-review r3 (Opus)",
+            "Rust rewrite: t3-host backup restore sidecar fix review (Gemini)",
+            "Rust rewrite: lane 38 T08/P09 subagent cards review (Opus)",
+            "Rust rewrite: lane 37 settings shell re-review r2 (Opus)",
+            "API schema audit round 2 (GPT)",
+        ):
+            self.assertEqual(model_guard.classify_thread_role("", review_title), "review", review_title)
+        for builder_title in (
+            "Fix #42 adversary findings",
+            "PR #5 fix review comments",
+            "Rust rewrite: lane 32 P04/P10/P11 files panel large text + Range (Opus)",
+        ):
+            self.assertEqual(model_guard.classify_thread_role("", builder_title), "builder", builder_title)
+
+        # Shared-checkout design & review tasks from a parent living in a worktree inherit the parent's
+        # worktreePath in statev2; they must still match their saved non-builder roles and must not
+        # consume builder concurrency slots.
+        parent_wt = "/tmp/wt-parent-shared"
+        with patch.dict(os.environ, {"T3CODE_THREAD_ID": "coord-wt-parent"}):
+            self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
+                "title": "Opaque audit pass",
+                "role": "review",
+                "task": "Review changes in shared checkout.",
+                "target": {"model": "gemini-4-neon"},
+            }, cwd=str(cargo_dir)), {})
+            self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
+                "title": "Builder 1: Smoked Tonal Glass",
+                "role": "design",
+                "task": "Build standalone HTML prototype.",
+                "target": {"model": "claude-sonnet-5-5"},
+            }, cwd=str(cargo_dir)), {})
+
+        self._seed_statev2([
+            ("coord-wt-parent", "Parent in worktree", parent_wt, None, "running"),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Aaaaaaaaa-1111-2222-3333-444444444441",
+             "Opaque audit pass", parent_wt, "subagent", "running", None, None, None, None, "coord-wt-parent"),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Aaaaaaaaa-1111-2222-3333-444444444442",
+             "Builder 1: Smoked Tonal Glass", parent_wt, "subagent", "running", None, None, None, None, "coord-wt-parent"),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Aaaaaaaaa-1111-2222-3333-444444444443",
+             "Rust rewrite: t3-host backup restore sidecar fix review (Gemini)", "/tmp/wt-other", "subagent", "running"),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Aaaaaaaaa-1111-2222-3333-444444444444",
+             "Rust rewrite: lane 35 P01/G04 PR rows re-review r3 (Opus)", "/tmp/wt-other", "subagent", "running"),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Ab1", "Implement #1", "/tmp/wb1", "subagent", "running"),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Ab2", "Implement #2", "/tmp/wb2", "subagent", "running"),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Ab3", "Implement #3", "/tmp/wb3", "subagent", "running"),
+            ("thread:delegated-task:cmd%3Adelegate-task%3Ab4", "Implement #4", "/tmp/wb4", "subagent", "running"),
+        ])
+        self.assertEqual(model_guard._active_builder_count(self.home), 4)
+
+        # Even at cap 4 in a compiled Cargo repo, shared-checkout role="design" is allowed,
+        # while isolation="worktree" role="design" still counts as a builder and is denied.
+        self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
+            "title": "Builder 2: Tactile Hardware",
+            "role": "design",
+            "task": "Build standalone HTML prototype.",
+            "target": {"model": "claude-sonnet-5-5"},
+        }, cwd=str(cargo_dir)), {})
+        out_wt_design = self.decide("mcp__t3-code__delegate_task", {
+            "title": "Builder 2: Tactile Hardware",
+            "role": "design",
+            "isolation": "worktree",
+            "task": "Build isolated checkout prototype.",
+            "target": {"model": "claude-sonnet-5-5"},
+        }, cwd=str(cargo_dir))
+        self.assertEqual(out_wt_design.get("permissionDecision"), "deny")
+        self.assertIn("cap 4", out_wt_design.get("permissionDecisionReason", ""))
+
 
 class NativeHookTests(unittest.TestCase):
     def setUp(self):

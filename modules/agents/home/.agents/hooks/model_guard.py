@@ -108,8 +108,8 @@ COLON_REVIEW_DECL_RE = re.compile(
 TRAILING_REVIEW_TITLE_RE = re.compile(
     r"(?::\s*(?:(?:code\s*(?:&|and)\s*ui\s+)?(?:independent\s+)?(?:delta\s+|final\s+)?"
     r"(?:(?:re-?)?review|adversar\w*|audit|council))\b|"
-    r"(?:^|[\s:/_-])(?:re-?)?review(?:er)?\s*$|"
-    r"(?:^|[\s:/_-])adversar\w*\s*$)",
+    r"(?:^|[\s:/_-])(?:(?:re-?)?review(?:er)?|adversar\w*|audit|council)"
+    r"(?:\s+(?:r|round\s*#?)\s*\d+[a-z]?)?(?:\s*\([^)]*\))*\s*$)",
     re.IGNORECASE,
 )
 RESEARCH_TITLE_RE = re.compile(
@@ -118,7 +118,8 @@ RESEARCH_TITLE_RE = re.compile(
 )
 FIX_BUILDER_TITLE_RE = re.compile(
     r"(?:^\s*(?:fix|implement|build|reconcile|address|apply|port|refactor)\b|"
-    r":\s*(?:finish\s+)?fix\b|\bfix(?:ing)?\s+(?:review|adversar\w*)\b)",
+    r":\s*(?:finish\s+)?fix\b|"
+    r"\bfix(?:ing)?\s+(?:review|adversar\w*)\s+(?:findings?|comments?|feedback|issues?|items?|nits?|blockers?|defects?)\b)",
     re.IGNORECASE,
 )
 REVIEW_OR_ADVERSARY_SLUG_RE = re.compile(
@@ -804,19 +805,23 @@ def _statev2_thread_record(
         conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.5)
         try:
             row = conn.execute(
-                "SELECT title, "
-                "json_extract(payload_json, '$.lineage.relationshipToParent'), "
-                "json_extract(payload_json, '$.lineage.parentThreadId'), "
-                "json_extract(payload_json, '$.providerInstanceId'), "
-                "json_extract(payload_json, '$.modelSelection.provider'), "
-                "json_extract(payload_json, '$.modelSelection.model'), "
+                "SELECT t.title, "
+                "json_extract(t.payload_json, '$.lineage.relationshipToParent'), "
+                "json_extract(t.payload_json, '$.lineage.parentThreadId'), "
+                "json_extract(t.payload_json, '$.providerInstanceId'), "
+                "json_extract(t.payload_json, '$.modelSelection.provider'), "
+                "json_extract(t.payload_json, '$.modelSelection.model'), "
                 "COALESCE("
-                "  json_extract(payload_json, '$.role'),"
-                "  json_extract(payload_json, '$.delegation.role'),"
-                "  json_extract(payload_json, '$.lineage.role')"
+                "  json_extract(t.payload_json, '$.role'),"
+                "  json_extract(t.payload_json, '$.delegation.role'),"
+                "  json_extract(t.payload_json, '$.lineage.role')"
                 "), "
-                "json_extract(payload_json, '$.worktreePath') "
-                "FROM orchestration_v2_projection_threads WHERE thread_id = ? LIMIT 1",
+                "json_extract(t.payload_json, '$.worktreePath'), "
+                "json_extract(p.payload_json, '$.worktreePath') "
+                "FROM orchestration_v2_projection_threads t "
+                "LEFT JOIN orchestration_v2_projection_threads p "
+                "  ON p.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId') "
+                "WHERE t.thread_id = ? LIMIT 1",
                 (thread_id,),
             ).fetchone()
         finally:
@@ -831,7 +836,9 @@ def _statev2_thread_record(
     providers = tuple(v.strip() for v in (row[3], row[4]) if isinstance(v, str) and v.strip())
     model = row[5].strip() if isinstance(row[5], str) and row[5].strip() else ""
     payload_role = row[6].strip().lower() if isinstance(row[6], str) and row[6].strip() else None
-    wt_path = row[7].strip() if isinstance(row[7], str) and row[7].strip() else None
+    raw_wt = row[7].strip() if isinstance(row[7], str) and row[7].strip() else None
+    parent_wt = row[8].strip() if isinstance(row[8], str) and row[8].strip() else None
+    wt_path = raw_wt if (raw_wt and raw_wt != parent_wt) else None
     return title, is_child or rel == "subagent" or bool(parent_id), providers, model, parent_id, payload_role, wt_path, True
 
 
@@ -1180,13 +1187,16 @@ def _statev2_matching_thread_ids(
         conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.5)
         try:
             rows = conn.execute(
-                "SELECT thread_id, json_extract(payload_json, '$.worktreePath') "
-                "FROM orchestration_v2_projection_threads "
-                "WHERE archived_at IS NULL AND deleted_at IS NULL "
-                "AND lower(trim(title)) = ? "
-                "AND json_extract(payload_json, '$.lineage.parentThreadId') = ? "
-                "AND (thread_id LIKE 'thread:delegated-task:%' "
-                "     OR json_extract(payload_json, '$.lineage.relationshipToParent') = 'subagent')",
+                "SELECT t.thread_id, json_extract(t.payload_json, '$.worktreePath'), "
+                "json_extract(p.payload_json, '$.worktreePath') "
+                "FROM orchestration_v2_projection_threads t "
+                "LEFT JOIN orchestration_v2_projection_threads p "
+                "  ON p.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId') "
+                "WHERE t.archived_at IS NULL AND t.deleted_at IS NULL "
+                "AND lower(trim(t.title)) = ? "
+                "AND json_extract(t.payload_json, '$.lineage.parentThreadId') = ? "
+                "AND (t.thread_id LIKE 'thread:delegated-task:%' "
+                "     OR json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent')",
                 (title_low, parent_thread),
             ).fetchall()
         finally:
@@ -1194,9 +1204,11 @@ def _statev2_matching_thread_ids(
     except sqlite3.Error:
         return []
     found: list[tuple[str, bool]] = []
-    for tid, wt in rows:
+    for tid, wt, parent_wt in rows:
         if isinstance(tid, str) and tid.strip():
-            found.append((tid.strip(), isinstance(wt, str) and bool(wt.strip())))
+            raw_wt = wt.strip() if isinstance(wt, str) and wt.strip() else None
+            p_wt = parent_wt.strip() if isinstance(parent_wt, str) and parent_wt.strip() else None
+            found.append((tid.strip(), bool(raw_wt and raw_wt != p_wt)))
     return found
 
 
@@ -1204,6 +1216,8 @@ def _normalize_declared_role(raw_role: object, slug: str, title: str, body: str 
     val = str(raw_role or "").strip().lower()
     if val == "research":
         return "research"
+    if val == "design":
+        return "design"
     if val == "adversary":
         return "adversary"
     if val == "review":
@@ -1899,6 +1913,7 @@ def _active_builder_count(home: Path, now_ts: float | None = None) -> int:
         try:
             rows = conn.execute(
                 "SELECT t.thread_id, t.title, json_extract(t.payload_json, '$.worktreePath'), "
+                "json_extract(p.payload_json, '$.worktreePath'), "
                 "json_extract(t.payload_json, '$.lineage.parentThreadId'), "
                 "COALESCE("
                 "  json_extract(t.payload_json, '$.role'),"
@@ -1908,6 +1923,8 @@ def _active_builder_count(home: Path, now_ts: float | None = None) -> int:
                 "t.updated_at, r.requested_at "
                 "FROM orchestration_v2_projection_runs r "
                 "JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id "
+                "LEFT JOIN orchestration_v2_projection_threads p "
+                "  ON p.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId') "
                 "WHERE r.status IN ('running', 'starting', 'preparing', 'queued') "
                 "AND r.completed_at IS NULL "
                 "AND t.archived_at IS NULL AND t.deleted_at IS NULL "
@@ -1927,7 +1944,7 @@ def _active_builder_count(home: Path, now_ts: float | None = None) -> int:
         return 0
     now = datetime.now(timezone.utc).timestamp() if now_ts is None else now_ts
     by_thread: dict[str, tuple[str, str | None, str | None, str | None, float | None]] = {}
-    for tid, title, wt, parent_id, payload_role, updated_at, requested_at in rows:
+    for tid, title, wt, parent_wt, parent_id, payload_role, updated_at, requested_at in rows:
         tid_s = tid if isinstance(tid, str) else ""
         if not tid_s:
             continue
@@ -1939,7 +1956,9 @@ def _active_builder_count(home: Path, now_ts: float | None = None) -> int:
             merged_ts = latest_ts if (latest_ts is not None and (prev_ts is None or latest_ts > prev_ts)) else prev_ts
             by_thread[tid_s] = (prev_title, prev_wt, prev_parent, prev_role, merged_ts)
         else:
-            wt_s = wt.strip() if isinstance(wt, str) and wt.strip() else None
+            raw_wt = wt.strip() if isinstance(wt, str) and wt.strip() else None
+            p_wt = parent_wt.strip() if isinstance(parent_wt, str) and parent_wt.strip() else None
+            wt_s = raw_wt if (raw_wt and raw_wt != p_wt) else None
             parent_s = parent_id.strip() if isinstance(parent_id, str) and parent_id.strip() else None
             role_s = payload_role.strip().lower() if isinstance(payload_role, str) and payload_role.strip() else None
             by_thread[tid_s] = (title if isinstance(title, str) else "", wt_s, parent_s, role_s, latest_ts)
@@ -1964,7 +1983,7 @@ def _active_builder_count(home: Path, now_ts: float | None = None) -> int:
 
 def _is_non_worktree_review_or_research(item: dict, text_keys: tuple[str, ...]) -> bool:
     role = str(item.get("role") or "").strip().lower()
-    if role in ("review", "research"):
+    if role in ("review", "research", "design"):
         return True
     title = str(item.get("title") or "")
     body = next((str(item.get(k)) for k in text_keys if isinstance(item.get(k), str) and item.get(k).strip()), "")
