@@ -24,8 +24,17 @@ import native
 import register
 
 needs_rtk = unittest.skipUnless(shutil.which("rtk"), "rtk is not installed")
+
 DENY = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                "permissionDecisionReason": "fixture reason"}}
+
+
+def setUpModule():
+    # The hooks read the T3 thread the agent runs in; a test run inside a T3 thread must not see it.
+    env = patch.dict(os.environ)
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+    os.environ.pop("T3CODE_THREAD_ID", None)
 
 
 def _seed_rates(home: Path) -> None:

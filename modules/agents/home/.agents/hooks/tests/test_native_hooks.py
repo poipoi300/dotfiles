@@ -28,6 +28,14 @@ needs_engine = unittest.skipUnless(behavior.impeccable_engine(ROOT / "skills" / 
                                    "the impeccable engine is not installed")
 
 
+def setUpModule():
+    # The hooks read the T3 thread the agent runs in; a test run inside a T3 thread must not see it.
+    env = patch.dict(os.environ)
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+    os.environ.pop("T3CODE_THREAD_ID", None)
+
+
 def usage(**kwargs):
     """Stand-in for the private usage/budget.py module the SessionStart hook optionally uses."""
     return patch.object(native, "budget", types.SimpleNamespace(**kwargs))
@@ -262,6 +270,93 @@ class ModelGuardTests(unittest.TestCase):
             {},
         )
 
+        # A thread another agent opened with t3_thread_launch is top-level in T3 (no parent in
+        # its lineage): the user works in it directly, so it may spawn subagents. A delegate_task
+        # child of the same brief, and a native subagent inside the top-level thread, still may not.
+        launched_tr = self.home / "launched.jsonl"
+        launched_tr.write_text(json.dumps({
+            "type": "user",
+            "message": {"content": (
+                '[T3 Code: the agent in T3 thread "parent-1" sent this message, not the user.]\n\n'
+                "The user wants to work on their streaming tiles."
+            )},
+        }) + "\n", encoding="utf-8")
+        self._seed_statev2([
+            ("mcp:launch:top", "Tiles", None, None, "running"),
+            ("thread:child", "Tiles", None, "subagent", "running", None, None, None, None, "parent-1"),
+            ("thread:delegated-task:command%3Ax", "Tiles", None, None, "running"),
+            ("mcp:top:fork", "Tiles", None, "fork", "running", None, None, None, None, "mcp:launch:top"),
+            ("mcp:top:fork:fork", "Tiles", None, "fork", "running", None, None, None, None, "mcp:top:fork"),
+            ("mcp:child:fork", "Tiles", None, "fork", "running", None, None, None, None, "thread:child"),
+            ("mcp:loop:a", "Tiles", None, "fork", "running", None, None, None, None, "mcp:loop:b"),
+            ("mcp:loop:b", "Tiles", None, "fork", "running", None, None, None, None, "mcp:loop:a"),
+            *((f"mcp:chain:{n}", "Tiles", None, "fork", "running", None, None, None, None,
+               f"mcp:chain:{n + 1}" if n < 20 else "mcp:launch:top") for n in range(21)),
+            ("thread:codex-top", "Tiles", None, None, "running"),
+        ])
+        conn = sqlite3.connect(self.home / ".t3/userdata/statev2.sqlite")
+        conn.execute("CREATE TABLE orchestration_v2_projection_provider_threads "
+                     "(provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT)")
+        for provider_thread, thread, native_id in (("pt:1", "thread:codex-top", "codex-session-1"),
+                                                   ("pt:2", "thread:child", "child-session"),
+                                                   ("pt:3", "mcp:launch:top", "shared-session"),
+                                                   ("pt:4", "thread:codex-top", "shared-session")):
+            conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?)",
+                         (provider_thread, thread, json.dumps({"nativeThreadRef": {"nativeId": native_id}})))
+        conn.commit()
+        conn.close()
+        agent_call = ("Agent", {"prompt": "critique icons", "subagent_type": "general-purpose"})
+        with patch.dict(os.environ, {"T3CODE_THREAD_ID": "mcp:launch:top"}):
+            self.assertEqual(self.decide(*agent_call, transcript_path=str(launched_tr)), {})
+            # Claude Code fires a subagent's hooks with the main session's transcript and agent_id.
+            for tool, tool_input in (agent_call, ("mcp__t3-code__delegate_task", {"task": "x"})):
+                self.assertEqual(
+                    self.decide(tool, tool_input, transcript_path=str(launched_tr), agent_id="a123",
+                                agent_type="general-purpose").get("permissionDecision"),
+                    "deny", tool)
+        for thread_id in ("thread:child", "thread:unknown", "thread:delegated-task:command%3Ax"):
+            with patch.dict(os.environ, {"T3CODE_THREAD_ID": thread_id}):
+                self.assertEqual(
+                    self.decide(*agent_call, transcript_path=str(launched_tr)).get("permissionDecision"),
+                    "deny", thread_id)
+
+        # A fork of a user thread (or of its fork) is a user thread too; a fork of a delegated
+        # child is still a child, and a fork cycle never resolves to a user thread.
+        for thread_id, allowed in (("mcp:top:fork", True), ("mcp:top:fork:fork", True),
+                                   ("mcp:child:fork", False), ("mcp:loop:a", False),
+                                   ("mcp:chain:15", True), ("mcp:chain:0", False)):  # depth cap 16
+            with patch.dict(os.environ, {"T3CODE_THREAD_ID": thread_id}):
+                out = self.decide(*agent_call, transcript_path=str(launched_tr))
+                self.assertEqual(out.get("permissionDecision"), None if allowed else "deny", thread_id)
+        # The session id names the thread before T3CODE_THREAD_ID, which a shared process may inherit.
+        with patch.dict(os.environ, {"T3CODE_THREAD_ID": "mcp:launch:top"}):
+            self.assertEqual(self.decide(*agent_call, transcript_path=str(launched_tr),
+                                         session_id="child-session").get("permissionDecision"), "deny")
+        # A session id that names two threads is ambiguous and decides nothing.
+        self.assertEqual(self.decide(*agent_call, transcript_path=str(launched_tr),
+                                     session_id="shared-session").get("permissionDecision"), "deny")
+        # A top-level builder thread whose brief forbids subagents keeps that rule.
+        builder_tr = self.home / "builder.jsonl"
+        builder_tr.write_text(json.dumps({"type": "user", "message": {"content": (
+            '[T3 Code: the agent in T3 thread "coord-1" sent this message, not the user.]\n\n'
+            "Implement issue #95 and open a PR. Builders: no subagents."
+        )}}) + "\n", encoding="utf-8")
+        with patch.dict(os.environ, {"T3CODE_THREAD_ID": "mcp:launch:top"}):
+            self.assertEqual(self.decide(*agent_call, transcript_path=str(builder_tr)).get("permissionDecision"),
+                             "deny")
+        # A Codex native subagent inside the top-level thread: its rollout header marks it.
+        codex_sub = self.home / "codex-sub.jsonl"
+        codex_sub.write_text(json.dumps({"type": "session_meta", "payload": {"source": {"subagent": "review"}}}) + "\n"
+                             + json.dumps({"type": "response_item", "payload": {"role": "user", "content": "Review."}})
+                             + "\n", encoding="utf-8")
+        self.assertEqual(self.decide("spawn_agent", {"prompt": "helper"}, transcript_path=str(codex_sub),
+                                     session_id="codex-session-1").get("permissionDecision"), "deny")
+        # Codex runs one shared app-server without T3CODE_THREAD_ID: the session id finds the thread.
+        self.assertEqual(self.decide(*agent_call, transcript_path=str(launched_tr), session_id="codex-session-1"), {})
+        self.assertEqual(
+            self.decide(*agent_call, transcript_path=str(launched_tr), session_id="other").get("permissionDecision"),
+            "deny")
+
         # Delegated child explicitly authorized to spawn subagents is allowed.
         coord_tr = self.home / "coord.jsonl"
         coord_tr.write_text(json.dumps({
@@ -274,6 +369,12 @@ class ModelGuardTests(unittest.TestCase):
         self.assertEqual(
             self.decide("Agent", {"prompt": "audit auth", "subagent_type": "adversary"}, transcript_path=str(coord_tr)),
             {},
+        )
+        # The grant is the coordinator's: its own Claude subagents (agent_id) still may not delegate.
+        self.assertEqual(
+            self.decide("Agent", {"prompt": "audit auth", "subagent_type": "adversary"}, transcript_path=str(coord_tr),
+                        agent_id="a123").get("permissionDecision"),
+            "deny",
         )
 
         # A coordinator told to use delegate_task may delegate, even when the brief also limits

@@ -587,9 +587,14 @@ def _strip_t3_boilerplate(text: str) -> str:
     return re.sub(r"<t3_code_instructions>.*?</t3_code_instructions>", "", text, flags=re.S | re.I)
 
 
-def _child_task_body(payload: dict, home: Path | None = None) -> tuple[bool, str]:
-    """Return `(is_child_session, task_text)` for delegated T3 children and native subagents."""
-    is_native_sub = bool(payload.get("subagentType"))
+def _child_task_body(payload: dict, home: Path | None = None) -> tuple[str | None, str]:
+    """Return `(kind, task_text)`: kind is "native" for a native subagent, "t3" for a session whose
+    first message another T3 agent sent, and None for a session the user started."""
+    # Claude Code marks a subagent's calls with agent_id but passes the main session's transcript,
+    # whose brief (and any delegation grant in it) belongs to the parent, not to the subagent.
+    if payload.get("agent_id"):
+        return "native", ""
+    is_native_sub = bool(payload.get("subagentType"))  # Grok
     tpath_raw = payload.get("transcript_path")
     tpath = Path(tpath_raw) if isinstance(tpath_raw, str) and tpath_raw.strip() else None
     if tpath is not None and "/subagents/" in tpath.as_posix():
@@ -601,9 +606,9 @@ def _child_task_body(payload: dict, home: Path | None = None) -> tuple[bool, str
         cleaned = _strip_t3_boilerplate(last_in)
         match = T3_CHILD_PREFIX.search(cleaned)
         if match:
-            return True, cleaned[match.end():]
+            return "native" if is_native_sub else "t3", cleaned[match.end():]
         if is_native_sub:
-            return True, cleaned
+            return "native", cleaned
 
     # Inspect head of transcript file (preferring sibling transcript_full.jsonl for Antigravity).
     candidates: list[Path] = []
@@ -673,16 +678,16 @@ def _child_task_body(payload: dict, home: Path | None = None) -> tuple[bool, str
                         cleaned = _strip_t3_boilerplate(chunk)
                         match = T3_CHILD_PREFIX.search(cleaned)
                         if match:
-                            return True, cleaned[match.end():]
+                            return "native" if is_native_sub else "t3", cleaned[match.end():]
                         user_chunks.append(cleaned)
                     if (is_native_sub and user_chunks) or bytes_read >= TRANSCRIPT_HEAD_MAX_BYTES:
                         break
         except OSError:
             continue
         if is_native_sub and user_chunks:
-            return True, "\n".join(user_chunks)
+            return "native", "\n".join(user_chunks)
 
-    return is_native_sub, ""
+    return "native" if is_native_sub else None, ""
 
 
 def _unwrap_input(payload: dict) -> dict:
@@ -2070,11 +2075,73 @@ def _check_concurrency_and_resources(payload: dict, home: Path | None = None) ->
     return None
 
 
+T3_FORK_DEPTH = 16  # forks of forks followed back to the original thread before giving up
+
+
+def _is_top_level_t3_thread(payload: dict, home: Path | None) -> bool:
+    """True when T3's statev2 projection lists the current thread as one the user works in: a
+    thread with no parent, or a fork whose chain of forks starts at one. A delegate_task child
+    (relationship "subagent", or a `thread:delegated-task:` id), a fork of one, an unknown or
+    ambiguous thread, and an unreadable projection are not.
+
+    The thread comes from the payload's session id, which T3 records as the thread's native id,
+    and otherwise from T3CODE_THREAD_ID (a shared provider process such as Codex's app-server has
+    no per-thread variable, and a stray inherited one would name the wrong thread).
+    """
+    db_path = (Path.home() if home is None else home) / ".t3/userdata/statev2.sqlite"
+    if not db_path.is_file():
+        return False
+    session_id = payload.get("session_id") or payload.get("sessionId")
+    try:
+        conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.5)
+        try:
+            thread_id = None
+            if isinstance(session_id, str) and session_id.strip():
+                has_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'orchestration_v2_projection_provider_threads'"
+                ).fetchone()
+                rows = conn.execute(
+                    "SELECT DISTINCT thread_id FROM orchestration_v2_projection_provider_threads "
+                    "WHERE json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?",
+                    (session_id.strip(),),
+                ).fetchall() if has_table else []
+                if len(rows) > 1:
+                    return False
+                if rows and isinstance(rows[0][0], str):
+                    thread_id = rows[0][0]
+            thread_id = thread_id or _current_parent_thread(payload)
+            seen: set[str] = set()
+            while thread_id and thread_id not in seen and len(seen) < T3_FORK_DEPTH:
+                seen.add(thread_id)
+                if thread_id.startswith("thread:delegated-task:"):
+                    return False
+                row = conn.execute(
+                    "SELECT json_extract(payload_json, '$.lineage.relationshipToParent'), "
+                    "json_extract(payload_json, '$.lineage.parentThreadId') "
+                    "FROM orchestration_v2_projection_threads WHERE thread_id = ? LIMIT 1",
+                    (thread_id,),
+                ).fetchone()
+                if row is None:
+                    return False
+                relationship, parent_id = row
+                if relationship is None and parent_id is None:
+                    return True
+                if relationship != "fork" or not isinstance(parent_id, str):
+                    return False
+                thread_id = parent_id
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return False
+
+
 def _check_child_no_delegation(payload: dict, home: Path | None = None) -> dict | None:
     if payload.get("tool_name") not in DELEGATION_TOOLS:
         return None
-    is_child, body = _child_task_body(payload, home=home)
-    if not is_child:
+    kind, body = _child_task_body(payload, home=home)
+    if kind is None:
         return None
     # An explicit grant wins: a coordinator's brief also states its own delegates' limits
     # ("builders: no subagents"), which would otherwise read as a prohibition aimed at it.
@@ -2085,6 +2152,11 @@ def _check_child_no_delegation(payload: dict, home: Path | None = None) -> dict 
             "This delegated child/council reviewer session must not spawn subagents or child tasks. "
             "Complete the work directly yourself."
         )
+    if kind == "t3" and _is_top_level_t3_thread(payload, home):
+        # Another agent opened this thread (t3_thread_launch, create_threads) but T3 records no
+        # parent: like any top-level thread it may use subagents unless its brief forbids them,
+        # as a coordinator's builder briefs do.
+        return None
     return _deny(
         "Delegated child and subagent sessions must do the work themselves and must not spawn subagents "
         "unless the parent task explicitly authorizes delegation (e.g. 'you may delegate ...'). "
