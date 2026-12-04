@@ -12,5 +12,6 @@ aur    = ["yay"]   # until every AUR package is adopted by aurlock (modules/aurl
 
 [units]
 system = ["fstrim.timer", "systemd-timesyncd.service", "paccache.timer", "sshd.service"]   # paccache: keep 3 versions, weekly
-user   = ["ssh-agent.socket"]   # socket-activated; the service has no [Install]
+user   = ["ssh-agent.socket",   # socket-activated; the service has no [Install]
+          "tmp-pressure-clean.timer"]   # /tmp ≥70% used: delete my oldest files there down to 55%
 now    = true

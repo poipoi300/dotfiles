@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Free /tmp when it gets close to full. /tmp is a tmpfs with a per-user quota
+# (systemd caps one user at 80% of it), and when that fills every tool writing
+# there fails. Above HIGH% used, delete this user's files under /tmp that have
+# been neither modified nor read for a while, starting with the oldest, until
+# usage is at most LOW%. systemd-tmpfiles' daily 10-day sweep still runs too.
+#
+# Never touched: other users' files, sockets/fifos/devices, anything on another
+# filesystem (FUSE mounts such as AppImages and portal/gvfs mounts in test
+# runtime dirs), and files younger than the last age step.
+set -euo pipefail
+
+TMP=${TMP_PRESSURE_DIR:-/tmp}
+HIGH=${TMP_PRESSURE_HIGH:-70}
+LOW=${TMP_PRESSURE_LOW:-55}
+AGES_MIN=(4320 1440 360 120 60)   # 3 days, 1 day, 6 h, 2 h, 1 h
+DRY=${TMP_PRESSURE_DRY_RUN:-0}
+
+used() { df --output=pcent "$TMP" | tail -1 | tr -dc '0-9'; }
+
+start=$(used)
+(( start < HIGH )) && exit 0
+echo "$TMP is ${start}% used (threshold ${HIGH}%), cleaning down to ${LOW}%"
+
+for age in "${AGES_MIN[@]}"; do
+    (( $(used) <= LOW )) && break
+    # -xdev: stay on /tmp's filesystem; -type f/l only: never sockets or fifos.
+    find "$TMP" -xdev -mindepth 1 -user "$(id -u)" \
+        \( -path "$TMP/.X11-unix" -o -path "$TMP/.ICE-unix" -o -path "$TMP/.XIM-unix" \
+           -o -path "$TMP/.font-unix" -o -path "$TMP/systemd-private-*" \) -prune -o \
+        \( -type f -o -type l \) -mmin +"$age" -amin +"$age" -print0 2>/dev/null |
+    while IFS= read -r -d '' f; do
+        if [[ $DRY == 1 ]]; then echo "would delete: $f"; else rm -f -- "$f" && echo "deleted: $f"; fi
+    done
+    # Drop directories this pass emptied (only old, empty, ours).
+    [[ $DRY == 1 ]] || find "$TMP" -xdev -mindepth 1 -depth -type d -user "$(id -u)" -empty \
+        -mmin +"$age" -not -path "$TMP/.*-unix" -delete 2>/dev/null || true
+done
+
+echo "$TMP went from ${start}% to $(used)% used"

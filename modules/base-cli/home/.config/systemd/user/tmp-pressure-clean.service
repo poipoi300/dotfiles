@@ -1,0 +1,8 @@
+[Unit]
+Description=Delete old files of mine under /tmp when it is nearly full
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/bin/bash %h/.local/bin/tmp-pressure-clean
