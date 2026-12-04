@@ -13,11 +13,14 @@ import os
 import pathlib
 import queue
 import shutil
+import signal
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+from typing import Iterable
 
 TIMEOUT_S = 30
 GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
@@ -29,6 +32,126 @@ EXTRA_PATH = [
     str(pathlib.Path.home() / ".cargo" / "bin"),
     str(pathlib.Path.home() / ".bun" / "bin"),
 ]
+# Strip API-key, ADC, and launcher overrides so the ACP probe always exercises OAuth.
+AGY_STRIP_ENV = frozenset({
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "AGY_ACP_ENABLE_OAUTH",
+    "AGY_ACP_CCPA_PROJECT",
+    "GEMINI_HOME",
+    "ELECTRON_RUN_AS_NODE",
+    "CHROME_CRASHPAD_PIPE_NAME",
+    "WSL_DISTRO_NAME",
+})
+
+
+class _StdioJsonRpc:
+    """Bounded stdio JSON-RPC client with guaranteed subprocess and pipe cleanup."""
+
+    def __init__(self, argv: Iterable[str], env: dict[str, str], timeout_s: float | None = None) -> None:
+        self._argv = list(argv)
+        self._env = env
+        self._timeout_s = TIMEOUT_S if timeout_s is None else timeout_s
+        self._proc: subprocess.Popen[str] | None = None
+        self._reader: threading.Thread | None = None
+        self._messages: queue.Queue[dict[str, object] | None] = queue.Queue()
+        self._deadline = 0.0
+
+    def __enter__(self) -> _StdioJsonRpc:
+        self._proc = subprocess.Popen(
+            self._argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            env=self._env,
+            start_new_session=True,
+        )
+        self._deadline = time.monotonic() + self._timeout_s
+        self._reader = threading.Thread(target=self._consume, daemon=True)
+        self._reader.start()
+        return self
+
+    def _consume(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        try:
+            for line in self._proc.stdout:
+                try:
+                    parsed = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    self._messages.put(parsed)
+        except OSError:
+            pass
+        finally:
+            self._messages.put(None)
+
+    def send(self, payload: dict[str, object]) -> None:
+        assert self._proc is not None and self._proc.stdin is not None
+        self._proc.stdin.write(json.dumps(payload) + "\n")
+        self._proc.stdin.flush()
+
+    def wait_id(self, req_id: int, timeout_s: float | None = None) -> tuple[dict[str, object] | None, bool]:
+        """Return (message, timed_out) for `req_id`."""
+        limit = self._deadline if timeout_s is None else min(self._deadline, time.monotonic() + timeout_s)
+        while True:
+            remaining = limit - time.monotonic()
+            if remaining <= 0:
+                return None, True
+            try:
+                msg = self._messages.get(timeout=remaining)
+            except queue.Empty:
+                return None, True
+            if msg is None:
+                return None, False
+            if msg.get("id") == req_id:
+                return msg, False
+
+    def __exit__(self, *_exc: object) -> None:
+        proc = self._proc
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+        else:
+            # Reap any background child that inherited the process group/pipes.
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        if self._reader is not None:
+            self._reader.join(timeout=1)
+        if self._reader is None or not self._reader.is_alive():
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except OSError:
+                pass
 
 
 def _base_env() -> dict[str, str]:
@@ -122,72 +245,24 @@ def _probe_codex(env: dict[str, str]) -> str:
     exe = shutil.which("codex", path=env["PATH"])
     if not exe:
         return "missing"
-    proc = subprocess.Popen(
-        [exe, "app-server", "--listen", "stdio://"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-        env=env,
-    )
-    messages: queue.Queue[dict[str, object] | None] = queue.Queue()
-
-    def _consume() -> None:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            try:
-                parsed = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(parsed, dict):
-                messages.put(parsed)
-        messages.put(None)
-
-    threading.Thread(target=_consume, daemon=True).start()
-    deadline = time.monotonic() + TIMEOUT_S
-
-    def _send(payload: dict[str, object]) -> None:
-        assert proc.stdin is not None
-        proc.stdin.write(json.dumps(payload) + "\n")
-        proc.stdin.flush()
-
-    def _wait_id(req_id: int) -> dict[str, object] | None:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            try:
-                msg = messages.get(timeout=remaining)
-            except queue.Empty:
-                return None
-            if msg is None:
-                return None
-            if msg.get("id") == req_id:
-                return msg
-
     try:
-        _send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "t3-provider-keepwarm", "version": "1.0"}}})
-        init_res = _wait_id(1)
-        if not init_res or "error" in init_res:
+        with _StdioJsonRpc([exe, "app-server", "--listen", "stdio://"], env) as rpc:
+            rpc.send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "t3-provider-keepwarm", "version": "1.0"}}})
+            init_res, timed_out = rpc.wait_id(1)
+            if timed_out:
+                return "timeout"
+            if not init_res or "error" in init_res:
+                return "unauthenticated"
+            rpc.send({"method": "initialized", "params": {}})
+            rpc.send({"id": 2, "method": "account/rateLimits/read", "params": {}})
+            limits_res, timed_out = rpc.wait_id(2)
+            if timed_out:
+                return "timeout"
+            if limits_res and isinstance(limits_res.get("result"), dict) and "error" not in limits_res:
+                return "ok"
             return "unauthenticated"
-        _send({"method": "initialized", "params": {}})
-        _send({"id": 2, "method": "account/rateLimits/read", "params": {}})
-        limits_res = _wait_id(2)
-        if limits_res and isinstance(limits_res.get("result"), dict) and "error" not in limits_res:
-            return "ok"
+    except OSError:
         return "unauthenticated"
-    finally:
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-        except OSError:
-            pass
-        proc.terminate()
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
 
 
 def _probe_grok(env: dict[str, str]) -> str:
@@ -232,23 +307,75 @@ def _probe_grok(env: dict[str, str]) -> str:
         return "unauthenticated"
 
 
-def _agy_models_ok(exe: str, env: dict[str, str]) -> bool:
-    try:
-        proc = subprocess.run(
-            [exe, "models"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=TIMEOUT_S,
-            env=env,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return False
-    combined = f"{proc.stdout}\n{proc.stderr}"
-    if proc.returncode != 0 or "Please sign in" in combined:
-        return False
-    return any("\t" in line and not line.startswith("Error:") for line in proc.stdout.splitlines())
+def _agy_acp_probe(
+    exe: str,
+    gemini_dir: pathlib.Path,
+    app_data_dir: str,
+    env: dict[str, str],
+) -> str:
+    """Verify Antigravity OAuth for a specific profile via zero-token ACP handshake.
+
+    `agy models` ignores ANTIGRAVITY_APP_DATA_DIR and reads only ~/.gemini/antigravity-cli;
+    `agy acp --stdio --gemini-dir ... --app-data-dir ...` honors per-profile file storage.
+    """
+    with tempfile.TemporaryDirectory(prefix="agy-keepwarm-") as scratch_dir:
+        profile_env = {k: v for k, v in env.items() if k not in AGY_STRIP_ENV}
+        profile_env["AGY_ACP_FORCE_FILE_STORAGE"] = "1"
+        profile_env["TMPDIR"] = scratch_dir
+        argv = [
+            exe,
+            "acp",
+            "--stdio",
+            "--gemini-dir",
+            str(gemini_dir),
+            "--app-data-dir",
+            app_data_dir,
+        ]
+        try:
+            with _StdioJsonRpc(argv, profile_env) as rpc:
+                rpc.send({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": 1,
+                        "clientCapabilities": {},
+                        "clientInfo": {"name": "t3-provider-keepwarm", "version": "1.0"},
+                    },
+                })
+                init_res, timed_out = rpc.wait_id(1)
+                if timed_out:
+                    return "timeout"
+                if not init_res or "error" in init_res:
+                    return "unauthenticated"
+                rpc.send({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": scratch_dir, "mcpServers": []},
+                })
+                session_res, timed_out = rpc.wait_id(2)
+                if timed_out:
+                    return "timeout"
+                if not session_res or "error" in session_res:
+                    return "unauthenticated"
+                result = session_res.get("result")
+                if not isinstance(result, dict):
+                    return "unauthenticated"
+                session_id = result.get("sessionId")
+                if isinstance(session_id, str) and session_id:
+                    rpc.send({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "session/close",
+                        "params": {"sessionId": session_id},
+                    })
+                    rpc.wait_id(3, timeout_s=3.0)
+                models = result.get("models")
+                available = models.get("availableModels") if isinstance(models, dict) else None
+                return "ok" if isinstance(available, list) and len(available) > 0 else "unauthenticated"
+        except OSError:
+            return "unauthenticated"
 
 
 def _probe_agy(env: dict[str, str]) -> str:
@@ -256,22 +383,33 @@ def _probe_agy(env: dict[str, str]) -> str:
     if not exe:
         return "missing"
     home = pathlib.Path.home()
-    t3_profiles = sorted((home / ".t3" / "userdata" / "providers" / "antigravity").glob("*/antigravity-acp"))
+    candidates = [
+        *sorted((home / ".t3" / "userdata" / "providers" / "antigravity").glob("*/antigravity-acp")),
+        home / ".gemini" / "antigravity-acp",
+        home / ".gemini" / "antigravity-cli",
+    ]
+    seen_tokens: set[pathlib.Path] = set()
     any_ok = False
-    for profile_dir in t3_profiles:
-        if not (profile_dir / "antigravity-oauth-token").is_file():
+    any_timeout = False
+    for profile_dir in candidates:
+        token_path = profile_dir / "antigravity-oauth-token"
+        if not token_path.is_file():
             continue
-        profile_env = {
-            **env,
-            "ANTIGRAVITY_APP_DATA_DIR": str(profile_dir),
-            "AGY_ACP_FORCE_FILE_STORAGE": "1",
-        }
-        if _agy_models_ok(exe, profile_env):
+        try:
+            resolved = token_path.resolve()
+        except OSError:
+            resolved = token_path
+        if resolved in seen_tokens:
+            continue
+        seen_tokens.add(resolved)
+        status = _agy_acp_probe(exe, profile_dir.parent, profile_dir.name, env)
+        if status == "ok":
             any_ok = True
-    if (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").is_file():
-        if _agy_models_ok(exe, env):
-            any_ok = True
-    return "ok" if any_ok else "unauthenticated"
+        elif status == "timeout":
+            any_timeout = True
+    if any_ok:
+        return "ok"
+    return "timeout" if any_timeout else "unauthenticated"
 
 
 def main() -> int:
