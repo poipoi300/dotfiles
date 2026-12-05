@@ -1,34 +1,44 @@
-# Personal fork of lgse/strata (the file manager) with content search in Ctrl+K: a Contents tab
-# that queries the local media-index service over its Unix socket and opens PDFs at the matching
-# page and audio/video at the matching timestamp (poipoi300/strata#1, merged as poipoi300/strata#2).
+# Personal fork of lgse/strata (the file manager) with content search in Ctrl+K: Tab switches to
+# a Contents mode that queries the local media-index service over its Unix socket and opens PDFs
+# at the matching page and audio/video at the matching timestamp (poipoi300/strata#3, the Rune
+# port of poipoi300/strata#2).
 # Replaces the AUR strata-bin. Built from source because the prebuilt release archive is upstream's.
-# The fork's main is v1.2.1 + 23 commits and does not yet carry upstream v1.2.2; rebase it on
-# upstream (the fork's sync-upstream-main workflow) before bumping `_commit` to pick that up.
+# The fork's main is upstream main (Rune, v1.3.0-rc.1 and later) plus that feature; pull upstream
+# into it (the fork's sync-upstream-main workflow) before bumping `_commit` to pick up more.
 # Pinned to a commit and the checksum of the GitHub archive of that commit. Crates come from
 # Cargo.lock (`cargo fetch --locked`, then `--frozen`); the network is used in prepare() only.
 # Build flags follow upstream's packaging: the in-app updater is compiled out (pacman owns the
 # binary, as in the Fedora and Nix packages), and RAR support stays on (upstream default).
+# Dependencies follow upstream's Rune-era RPM spec (packaging/rpm/strata.spec.in): the libraries
+# it links, plus what it executes or loads by name (Vulkan loader, sound clients, ffmpeg).
 # The LTO release build (codegen-units = 1) is memory heavy; cap CARGO_BUILD_JOBS on a busy host.
 # The FileManager1 D-Bus service is installed into the system directory, as strata-bin did, so
 # Strata keeps answering org.freedesktop.FileManager1 (open folder / show item in file manager).
 pkgname=strata-poipoi
 _pkgname=strata
-_commit=62aa0c96770e69ca6fbce9f1de9d41e9970e1622
-pkgver=1.2.1.r23.g62aa0c9
-_basever=1.2.1
+_commit=87cc8f90752578f6d99e89cc0983bb8baba5816f
+pkgver=1.3.0rc1.r22.g87cc8f9
+_tag=v1.3.0-rc.1
+_basever=1.3.0rc1
 pkgrel=1
 pkgdesc="A fast, keyboard-first file manager (personal fork with media-index content search in Ctrl+K)"
 arch=(x86_64)
 url="https://github.com/poipoi300/strata"
 license=(MIT LicenseRef-UnRAR)
-depends=(bubblewrap desktop-file-utils ffmpeg ffmpegthumbnailer fontconfig 'glibc>=2.39' gst-libav
-         gst-plugins-base gst-plugins-good gstreamer gtk4 gtksourceview5 gvfs poppler-glib xdg-utils)
-makedepends=(glib2 pkgconf rust)
+depends=(alsa-lib bubblewrap cairo ffmpeg ffmpegthumbnailer fontconfig gdk-pixbuf2 glib2
+         'glibc>=2.39' gvfs hicolor-icon-theme libpulse libxkbcommon pango poppler-glib
+         vulkan-icd-loader wayland xdg-utils)
+makedepends=(pkgconf rust)
+checkdepends=(desktop-file-utils)
 optdepends=(
   'dcraw: camera RAW preview support'
   'gvfs-smb: SMB network share support'
   'imagemagick: additional image preview support'
   'libraw: camera RAW preview support'
+  'libxcursor: X11 sessions'
+  'libxi: X11 sessions'
+  'libxkbcommon-x11: X11 sessions'
+  'libxrandr: X11 sessions'
   'squashfs-tools: AppImage icon thumbnails'
   'udiskie: unlock encrypted volumes with Strata'
   'xdg-desktop-portal: use Strata for Open/Save file chooser dialogs'
@@ -36,12 +46,9 @@ optdepends=(
 )
 provides=("strata=$_basever" "strata-files=$_basever")
 conflicts=(strata strata-bin strata-rc-bin strata-files)
-# !strip !debug: leave the binary as the build produced it, as upstream's own packages do.
-# !lto: makepkg's -flto turns the vendored C/C++ crates (unrar, zstd, quickjs, ring) into GCC LTO
-# objects that rust-lld cannot link (undefined RAROpenArchiveEx and others).
 options=(!strip !debug !lto)
 source=("$_pkgname-$_commit.tar.gz::$url/archive/$_commit.tar.gz")
-sha256sums=('f7996d3ad851fe1f3f4aded622240550eb2e192343cdf653a83256d6511cf8e2')
+sha256sums=('ac5d249fca72bb01cb68d67a08649f12c046e4bbc96f3becfae10e0611b5df9a')
 
 prepare() {
   cd "$_pkgname-$_commit"
@@ -52,8 +59,8 @@ build() {
   cd "$_pkgname-$_commit"
   export STRATA_UPDATER=disabled
   export STRATA_BUILD_COMMIT="$_commit"
-  export STRATA_RELEASE_TAG="v$_basever"
-  export STRATA_BUILD_KIND=stable
+  export STRATA_RELEASE_TAG="$_tag"
+  export STRATA_BUILD_KIND=rc
   # Keep the build directory out of the binary (panic paths, and __FILE__ in the vendored C).
   export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=src"
   export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$srcdir=src"
