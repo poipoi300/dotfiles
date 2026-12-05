@@ -6,6 +6,7 @@
 #   llm-setup comfyui              clone ComfyUI at COMFYUI_TAG, venv, PyTorch, requirements
 #   llm-setup textgen              venv for ~/src/textgen (upstream Linux/CUDA requirements)
 #   llm-setup sillytavern          npm ci for ~/src/SillyTavern
+#   llm-setup media-index          venv for ~/src/media-index from its lockfile (PyTorch, Transformers)
 #   llm-setup stabilitymatrix      point StabilityMatrix at a data dir on ext4 and the shared model store
 #   llm-setup models-overlay       symlink the read-only LLM store into a writable model dir
 #   llm-setup import-sillytavern OLD_ROOT   copy user data from an old SillyTavern install
@@ -52,6 +53,11 @@ textgen)
 sillytavern)
     cd "$SRC/SillyTavern"
     NODE_ENV=production npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+    ;;
+media-index)
+    cd "$SRC/media-index"
+    # uv.lock pins every package (PyTorch from PyPI); --inexact keeps what the dev clone added
+    uv sync --frozen --inexact --extra gpu
     ;;
 stabilitymatrix)
     [ -r "$PATHS_ENV" ] || die "missing $PATHS_ENV (SD_MODELS_DIR=...)"
@@ -112,7 +118,7 @@ import-textgen)
     [ -e "$dst/users/Default.yaml" ] || { mkdir -p "$dst/users"; cp --no-preserve=mode,ownership "$old/users/Default.yaml" "$dst/users/"; }
     ;;
 check)
-    for v in "$SRC/ComfyUI" "$SRC/textgen"; do
+    for v in "$SRC/ComfyUI" "$SRC/textgen" "$SRC/media-index"; do
         echo "== $v"
         "$v/.venv/bin/python" -I -c '
 import torch

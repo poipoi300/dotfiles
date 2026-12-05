@@ -1,8 +1,9 @@
 # llm
 
 Local AI apps, built from the user's own clones in `~/src`. The module installs `llm-setup`
-(build and import helper), `start-tavern` (the dock launcher) and three user units that are
-installed but **not enabled**: `comfyui` and `textgen` (bind `0.0.0.0` for LAN inference), and `sillytavern` (loopback fallback).
+(build and import helper), `start-tavern` (the dock launcher), three user units that are
+installed but **not enabled**: `comfyui` and `textgen` (bind `0.0.0.0` for LAN inference), and `sillytavern` (loopback fallback),
+and the enabled `media-index` unit (Unix socket only).
 Personal paths (the model drive) live in the private `llm-private` module, which supplies
 `~/.config/llm/paths.env` (`LLM_MODELS_SRC`, `SD_MODELS_DIR`) and
 `~/.config/comfyui/extra_model_paths.yaml`.
@@ -20,6 +21,8 @@ Personal paths (the model drive) live in the private `llm-private` module, which
 | textgen writable model dir (symlinks to the read-only store) | `~/.local/share/textgen/models` | ext4 |
 | SillyTavern code | `~/src/SillyTavern` (branch `release`, 1.19.0) | ext4 |
 | SillyTavern `config.yaml` and `data/` | `~/.local/share/SillyTavern` (`--global`) | ext4 |
+| media-index code and venv | `~/src/media-index` (the user's repo, branch `main`) | ext4 |
+| media-index database (indexed folders, text, vectors) | `~/.local/share/media-index/index.db` | ext4 |
 | StabilityMatrix data dir | `~/.local/share/StabilityMatrix`, pointer in `~/.config/StabilityMatrix/library.json` | ext4 |
 | Hugging Face cache | `~/.cache/huggingface` (`HF_HOME`) | ext4 |
 
@@ -33,6 +36,7 @@ arcus on llm llm-private            # packages, scripts, units, paths
 llm-setup comfyui                   # clone at COMFYUI_TAG, venv (Python 3.13), PyTorch, requirements
 llm-setup textgen                   # venv for ~/src/textgen, upstream Linux/CUDA requirements
 llm-setup sillytavern               # npm ci (no scripts)
+llm-setup media-index               # uv sync from uv.lock (gpu extra)
 llm-setup stabilitymatrix           # data dir + shared models override
 llm-setup check                     # torch import, CUDA, device capability per venv
 
@@ -45,6 +49,11 @@ llm-setup import-textgen     <old text-generation-webui root>
 Run them: `systemctl --user start comfyui` (http://127.0.0.1:8188), `systemctl --user start textgen`
 (UI :7860, OpenAI-style API :5000), `systemctl --user start sillytavern` (:8000), or
 `start-tavern` for textgen plus SillyTavern and the browser. Logs: `journalctl --user -u <unit>`.
+
+media-index runs whenever the session does and answers on `$XDG_RUNTIME_DIR/media-index.sock`
+(Strata's Ctrl+K Contents mode, poi-nodes). It indexes only when asked: register a folder with
+`uv run media-index add-root DIR` in `~/src/media-index`, then index it through the daemon with
+`printf '{"cmd":"index_folders","roots":["DIR"]}\n' | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/media-index.sock`.
 
 ### start-tavern
 

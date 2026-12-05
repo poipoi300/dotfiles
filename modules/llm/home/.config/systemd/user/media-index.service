@@ -1,0 +1,18 @@
+[Unit]
+Description=media-index (content index on $XDG_RUNTIME_DIR/media-index.sock, Strata's Ctrl+K Contents search)
+# Created by `llm-setup media-index`; the folders it indexes live in its database
+# (~/.local/share/media-index/index.db).
+ConditionPathExists=%h/src/media-index/.venv/bin/media-index
+
+[Service]
+Type=simple
+WorkingDirectory=%h/src/media-index
+Environment=PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1 HF_HOME=%h/.cache/huggingface
+ExecStart=%h/src/media-index/.venv/bin/media-index daemon
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

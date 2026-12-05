@@ -1,10 +1,13 @@
-description = "Local AI apps: ComfyUI, text-generation-webui, SillyTavern (user units, off by default) and StabilityMatrix settings"
+description = "Local AI apps: ComfyUI, text-generation-webui, SillyTavern (user units, off by default), the media-index daemon and StabilityMatrix settings"
 category    = "ai"
 requires    = ["dev", "ai"]   # dev: node, npm, uv; ai: CUDA and the stabilitymatrix package
 
 [packages]
-pacman = ["git", "curl", "xdg-utils"]
+pacman = ["git", "curl", "xdg-utils",
+          # media-index: audio/video, PDF text and pages, OCR (and its languages), the socket
+          "ffmpeg", "poppler", "tesseract", "tesseract-data-eng", "tesseract-data-fra", "socat"]
 
 [units]
-# Installed but not enabled: start them on demand (start-tavern, systemctl --user start comfyui).
-user = []
+# comfyui, textgen and sillytavern are installed but not enabled: start them on demand
+# (start-tavern, systemctl --user start comfyui). media-index answers Strata's content search.
+user = ["media-index.service"]
