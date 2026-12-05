@@ -66,6 +66,15 @@ def antigravity(name: str, args: dict, event: str = "PreToolUse") -> dict:
 
 
 class GrokTests(unittest.TestCase):
+    def test_delegated_child_cannot_fork_with_wrapped_transfer_input(self):
+        tool = "t3-code__t3_thread_transfer"
+        payload = grok(tool, {"tool_name": tool, "tool_input": {"action": "fork"}}, last_user_input=(
+            '[T3 Code: the agent in T3 thread "parent-1" sent this message, not the user.]\n\n'
+            "Check the hook tests."
+        ))
+        denied = native.dispatch("grok", payload)
+        self.assertEqual(denied.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
     def test_shell_calls_reach_the_route_guard_as_bash(self):
         payload = grok("run_terminal_command", {"command": "git push origin main", "description": "push"})
         with patch.object(native.vcs_guard, "guard", return_value=DENY) as guard:
@@ -542,7 +551,7 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual([group["matcher"] for group in entry["PreToolUse"]], [
             "run_command", "invoke_subagent", "send_message", "mcp_t3-code_delegate_task",
             "mcp_t3-code_t3_thread_launch", "mcp_t3-code_create_threads",
-            "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_configure",
+            "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_t3_thread_transfer",
         ])
         self.assertTrue(entry["SessionStart"][0]["command"].endswith(" antigravity || true"))
         self.assertTrue(entry["PreInvocation"][0]["command"].endswith(" antigravity || true"))
