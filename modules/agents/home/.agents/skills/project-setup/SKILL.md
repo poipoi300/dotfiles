@@ -132,6 +132,11 @@ The global instructions' "Preferred stack" lists the defaults. Choose by job:
   (`split-debuginfo = "unpacked"`, `-fuse-ld=...`, `RUSTC_BOOTSTRAP`, `-Z`)
   in a repository's `Cargo.toml` or `.cargo/config.toml`: `unpacked` breaks
   Windows MSVC, and global linker flags break `wasm32` and cross-targets.
+- **Keep one Cargo target scope during edit loops:** alternating between
+  `--workspace` and `-p <subset>` changes Cargo's unified feature set across
+  shared dependencies (including dev-dependencies), invalidating compiled
+  rlibs and forcing heavy upstream crates to recompile. Pick one `-p` scope
+  for fast inner-loop tests and run `--workspace` once before committing.
 - **sccache and fast linking are machine-wide.** The dotfiles `dev` module
   sets them up: `modules/dev/home/.cargo/config.toml` holds `rustc-wrapper`
   and target-scoped Linux x86_64 flags under
