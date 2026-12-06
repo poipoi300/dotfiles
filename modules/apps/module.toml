@@ -4,7 +4,7 @@ dirs        = ["Applications"]   # removed on off once empty
 
 [packages]
 local  = ["pear-desktop-poipoi", "strata-poipoi", "haruneko", "svp", "python-mozjpeg-lossless-optimization", "kcc"]   # pear, strata: own forks
-pacman = ["discord", "obsidian", "krita", "krita-plugin-gmic", "partitionmanager",
+pacman = ["discord", "obsidian", "krita", "python-pyqt6", "krita-plugin-gmic", "partitionmanager",  # krita loads Python plugins with PyQt6 but does not depend on it
           "ark", "mpv", "bitwarden", "qbittorrent", "okular", "libreoffice-fresh", "blender",
           "obs-studio", "audacity", "handbrake", "ffmpeg", "vapoursynth", "satty", "grim",
           "slurp", "displaycal", "argyllcms",
