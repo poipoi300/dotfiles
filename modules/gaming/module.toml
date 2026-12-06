@@ -5,6 +5,11 @@ category    = "games"
 local  = ["cosmos-cheathappens"]   # closed source, runs as root via sudo (user accepted)
 pacman = ["steam", "mangohud", "goverlay", "lutris", "prismlauncher",
           "flite",          # Minecraft's narrator loads libflite on Linux
-          "protontricks"]   # winetricks for Proton games
+          "protontricks",   # winetricks for Proton games
+          "avahi"]          # Sunshine advertises itself to Moonlight/VoidLink clients over mDNS
 aur    = ["heroic-games-launcher-bin", "r2modman-bin", "osu-lazer-bin", "sunshine",
           "protonplus"]   # GE-Proton and other compatibility tools
+
+[units]
+system = ["avahi-daemon.service"]   # without it Sunshine logs "Failed to create client: Daemon not running"
+now    = true
