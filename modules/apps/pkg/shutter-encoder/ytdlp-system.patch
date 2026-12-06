@@ -1,0 +1,187 @@
+--- a/Ytdlp.java
++++ b/Ytdlp.java
+@@ -22,17 +22,9 @@
+ import java.awt.Color;
+ import java.io.BufferedReader;
+ import java.io.File;
+-import java.io.FileOutputStream;
+ import java.io.IOException;
+ import java.io.InputStreamReader;
+ import java.io.OutputStream;
+-import java.net.URL;
+-import java.nio.channels.Channels;
+-import java.nio.file.Files;
+-import java.nio.file.Path;
+-import java.nio.file.Paths;
+-import java.nio.file.StandardCopyOption;
+-import java.nio.file.attribute.PosixFilePermissions;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.List;
+@@ -47,8 +39,8 @@
+ 
+ public class Ytdlp extends Main {
+ 	
+-	public static File ytdlp;
+-	private static String PathToYOUTUBEDL;
++	public static File ytdlp = new File("/usr/bin/yt-dlp");
++	private static String PathToYOUTUBEDL = "\"/usr/bin/yt-dlp\"";
+ 	public static boolean error = false;
+ 	static int dureeTotale = 0; 
+ 	public static boolean isRunning = false;
+@@ -59,87 +51,10 @@
+ 	public static String format = "";
+ 
+ 	public static boolean checkYOUTUBEDL() {
+-
+-		if (System.getProperty("os.name").contains("Windows"))
+-		{
+-			ytdlp = new File(Main.documents + "/Library/yt-dlp.exe");
+-		}
+-		else
+-		{
+-			String youtubedl;						
+-			if (System.getProperty("os.name").contains("Mac"))
+-			{							
+-				youtubedl = "yt-dlp_macos";	
+-			}
+-			else
+-				youtubedl = "yt-dlp_linux";
+-			
+-			ytdlp = new File(Main.documents + "/Library/" + youtubedl);
+-		}
+-		
++		ytdlp = new File("/usr/bin/yt-dlp");
+ 		PathToYOUTUBEDL = '"' + ytdlp.toString() + '"';
+-		
+-		if (ytdlp.exists() == false)
+-		{		
+-			installYOUTUBEDL();			
+-			return false;
+-		}
+-		
+-		return true;
++		return ytdlp.isFile() && ytdlp.canExecute();
+ 	}
+-	
+-	private static void installYOUTUBEDL() {
+-		
+-		Thread download = new Thread(new Runnable() {
+-
+-			@SuppressWarnings("deprecation")
+-			@Override
+-			public void run() {
+-
+-				try {
+-					
+-					isRunning = true;					
+-										
+-					String base = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/";
+-			        String url, dest;
+-			        
+-			        if (System.getProperty("os.name").contains("Windows"))
+-			        {
+-			            url = base + "yt-dlp.exe";
+-			        }
+-			        else if (System.getProperty("os.name").contains("Mac"))
+-			        {
+-			            url = base + "yt-dlp_macos";
+-			        }         
+-			        else //Linux
+-			        {
+-			            url = base + "yt-dlp_linux";
+-			        }
+-			        
+-			        dest = ytdlp.toString();
+-			        
+-			        Path p = Paths.get(dest);
+-			        Path temp = Paths.get(dest + ".tmp");
+-			        Files.createDirectories(p.getParent());
+-			        
+-			        try (FileOutputStream fos = new FileOutputStream(temp.toFile()))
+-			        {
+-			            fos.getChannel().transferFrom(Channels.newChannel(new URL(url).openStream()), 0, Long.MAX_VALUE);
+-			        }
+-			        
+-			        Files.move(temp, p, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+-			        if (System.getProperty("os.name").contains("Windows") == false)
+-			            Files.setPosixFilePermissions(p, PosixFilePermissions.fromString("rwxr-xr-x"));
+-					
+-				} catch (Exception e) {}
+-				finally {
+-					isRunning = false;					
+-				}
+-			}
+-			
+-		});
+-		download.start();
+-    }
+ 
+ 	public static void run(final String cmd, final String options) {
+ 		
+@@ -319,61 +234,11 @@
+ 	}
+ 
+ 	public static void update() {
+-			
+-		if (checkYOUTUBEDL() == false)
+-			return;
+-		
++		checkYOUTUBEDL();
+ 		error = false;
+-		cancelled  = false;
+-		
+-	    Console.consoleYOUTUBEDL.append(language.getProperty("command") + " -U " + System.lineSeparator());
+-
+-		runProcess = new Thread(new Runnable()  {
+-			
+-			@Override
+-			public void run() {
+-				
+-				try {			
+-					
+-					ProcessBuilder processYOUTUBEDL;					
+-					if (System.getProperty("os.name").contains("Windows"))
+-					{											
+-						processYOUTUBEDL = new ProcessBuilder(PathToYOUTUBEDL, "-U");						
+-					}
+-					else
+-					{													
+-						processYOUTUBEDL = new ProcessBuilder("/bin/bash", "-c", PathToYOUTUBEDL + " -U");
+-					}
+-									
+-					isRunning = true;	
+-					process = processYOUTUBEDL.start();
+-			         
+-			        InputStreamReader isr = new InputStreamReader(process.getInputStream());
+-			        BufferedReader br = new BufferedReader(isr);
+-			        String lineOutput;
+-			        	
+-			        Console.consoleYOUTUBEDL.append(System.lineSeparator());
+-			        
+-					do {
+-						lineOutput = br.readLine();		
+-												
+-					    Console.consoleYOUTUBEDL.append(lineOutput + System.lineSeparator());		                
+-						          						        		
+-					} while(lineOutput != null && cancelled == false);	
+-					process.waitFor();			
+-					
+-					Console.consoleYOUTUBEDL.append(System.lineSeparator());
+-														
+-					} catch (IOException | InterruptedException e) {
+-	                    error = true;
+-	                    cancelled = true;
+-					} finally {
+-						isRunning = false;
+-					}
+-						
+-			}				
+-		});		
+-		runProcess.start();
++		cancelled = false;
++		isRunning = false;
++		Console.consoleYOUTUBEDL.append(System.lineSeparator() + "yt-dlp is managed by pacman (/usr/bin/yt-dlp); in-app update disabled." + System.lineSeparator());
+ 	}
+ 
+ 	public static void getAvailableFormats(final String cmd, final String options) {

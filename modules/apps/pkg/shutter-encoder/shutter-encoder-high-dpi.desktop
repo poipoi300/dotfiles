@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Shutter Encoder (High-DPI)
+Comment=Free professional video, audio and image converter
+Exec=shutter-encoder-high-dpi %F
+Icon=shutter-encoder
+Terminal=false
+Categories=AudioVideo;AudioVideoEditing;Video;

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Shutter Encoder
+Comment=Free professional video, audio and image converter
+Exec=shutter-encoder %F
+Icon=shutter-encoder
+Terminal=false
+Categories=AudioVideo;AudioVideoEditing;Video;

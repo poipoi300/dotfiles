@@ -1,0 +1,124 @@
+# Own build from the vendor's official .deb (https://www.shutterencoder.com,
+# linked from github.com/paulpacifico/shutter-encoder). Used instead of AUR:
+#   - aur/shutter-encoder is out of date (20.0-1).
+#   - aur/shutter-encoder-bin (20.5-1) has a stale sha256 against upstream's
+#     2026-11-20 in-place re-upload, truncates /usr/bin/shutter-encoder* via
+#     `sed -i ... > .tmp`, and creates mismatched symlinks (7za/dcraw vs
+#     7zz/dcraw_emu).
+# Upstream does not publish standalone checksums and periodically re-uploads
+# .deb files under the same version URL (noted in Homebrew's cask). Verified
+# over valid TLS (CN=*.shutterencoder.com; Last-Modified 2026-11-20 11:23 GMT);
+# re-upload updated the bundled Temurin JRE to 25.0.5.1, while Shutter
+# Encoder.jar is byte-identical to tag 20.5 on GitHub (sha256 2f241210...).
+# No .install file: pacman owns desktop entries and icons; deb scripts never run.
+# Bundled static Ubuntu ffmpeg segfaults on NVENC against Arch glibc/CUDA and
+# lacks VAAPI/Vulkan, and bundled dvdauthor links against removed libxml2.so.2,
+# so ffmpeg, ffprobe, and dvdauthor symlink to system binaries.
+# Ytdlp.java from tag 20.5 is patched and recompiled into Shutter Encoder.jar so
+# yt-dlp uses /usr/bin/yt-dlp directly instead of downloading an unverified
+# binary into ~/Shutter Encoder/Library/yt-dlp_linux or running `yt-dlp -U`.
+#
+# Licensing: upstream Java source headers and vendor FAQ explicitly grant
+# GPL-2.0-or-later (which permits use under GPLv3, shipped in LICENSE.txt),
+# and the bundled Temurin runtime carries GPL-2.0-only WITH Classpath-exception-2.0
+# under /opt/shutter-encoder/lib/runtime/legal/.
+pkgname=shutter-encoder
+pkgver=20.5
+_reupload=20261120
+pkgrel=1
+pkgdesc="Professional video, audio and image converter built on FFmpeg"
+arch=(x86_64)
+url="https://www.shutterencoder.com/"
+license=('GPL-2.0-or-later' 'GPL-2.0-only WITH Classpath-exception-2.0')
+depends=(alsa-lib bzip2 dvdauthor ffmpeg fontconfig freetype2 glibc
+         hicolor-icon-theme libgcc libgomp libsndfile libstdc++ libx11 libxext
+         libxi libxrender libxtst perl util-linux-libs vulkan-icd-loader yt-dlp
+         zlib)
+makedepends=('java-environment>=20' python)
+provides=(shutter-encoder-bin)
+conflicts=(shutter-encoder-bin)
+options=(!strip)
+source=("shutter-encoder-${pkgver}-${_reupload}.deb::https://www.shutterencoder.com/Shutter%20Encoder%20${pkgver}%20Linux%2064bits.deb"
+        "Ytdlp-${pkgver}.java::https://raw.githubusercontent.com/paulpacifico/shutter-encoder/${pkgver}/src/shutterencoder/library/Ytdlp.java"
+        ytdlp-system.patch
+        shutter-encoder
+        shutter-encoder-high-dpi
+        shutter-encoder.desktop
+        shutter-encoder-high-dpi.desktop)
+noextract=("shutter-encoder-${pkgver}-${_reupload}.deb")
+sha256sums=('882a04115ffb143c887a0f3d278e3079a79194dc33aecc397ec7b47200fd5553'
+            'ff0166a993bde75cfe60521a0e7b3a3163277ee58b4c5f834781360af6dde74c'
+            '215bbfe29ce0896d5c4daffe336050d3007531b00edfaeaddf353422ac0139cb'
+            '9790f448396ccffccdf90c58367278f6c8538e3459a43ebf803054fbca35b23b'
+            '0358587f2de5ad890ee90bf664403a5c5be7f13242cf8df2e610690fab261c39'
+            'c6b21862cba7f6a81f25a50e8d6aa4a415d2c63bff9614d4b732b67d96f121a6'
+            '0f1864570099344b826411e402ebc98abae90b3a14b8925e322f26f5b82302bd')
+
+prepare() {
+  rm -rf "$srcdir/payload" "$srcdir/src"
+  install -d "$srcdir/payload" "$srcdir/src/shutterencoder/library"
+  bsdtar -xOf "$srcdir/shutter-encoder-${pkgver}-${_reupload}.deb" data.tar.zst \
+    | bsdtar -xf - -C "$srcdir/payload"
+  cp "$srcdir/Ytdlp-${pkgver}.java" "$srcdir/src/shutterencoder/library/Ytdlp.java"
+  patch -d "$srcdir/src/shutterencoder/library" -Np1 -i "$srcdir/ytdlp-system.patch"
+}
+
+build() {
+  local _jar="$srcdir/payload/opt/shutter-encoder/lib/app/Shutter Encoder.jar"
+  local _javac="" _cand _ver
+  for _cand in /usr/lib/jvm/*/bin/javac /usr/bin/javac; do
+    [[ -x $_cand ]] || continue
+    _ver=$("$_cand" -version 2>&1 | sed -nE 's/^javac ([0-9]+).*/\1/p')
+    if [[ -n $_ver ]] && (( _ver >= 20 )); then
+      _javac=$_cand
+      break
+    fi
+  done
+  [[ -n $_javac ]] || { echo "No javac >= 20 found" >&2; return 1; }
+  rm -rf "$srcdir/classes" "$srcdir/Shutter Encoder.jar"
+  install -d "$srcdir/classes"
+  "$_javac" --release 20 -cp "$_jar" -d "$srcdir/classes" \
+    "$srcdir/src/shutterencoder/library/Ytdlp.java"
+  python3 - "$_jar" "$srcdir/Shutter Encoder.jar" "$srcdir/classes" <<'PY'
+import os, sys, zipfile
+src_jar, dst_jar, classes_dir = sys.argv[1:4]
+with zipfile.ZipFile(src_jar, 'r') as zin, zipfile.ZipFile(dst_jar, 'w') as zout:
+    for info in zin.infolist():
+        if info.filename == 'shutterencoder/library/Ytdlp.class' or (
+            info.filename.startswith('shutterencoder/library/Ytdlp$')
+            and info.filename.endswith('.class')
+        ):
+            continue
+        zout.writestr(info, zin.read(info.filename), compress_type=info.compress_type)
+    for root, _, files in os.walk(classes_dir):
+        for name in sorted(files):
+            full = os.path.join(root, name)
+            arc = os.path.relpath(full, classes_dir)
+            zout.write(full, arc, compress_type=zipfile.ZIP_DEFLATED)
+PY
+}
+
+package() {
+  install -d "$pkgdir/opt"
+  cp -a "$srcdir/payload/opt/shutter-encoder" "$pkgdir/opt/shutter-encoder"
+
+  local _app="$pkgdir/opt/shutter-encoder/lib/app"
+  install -Dm644 "$srcdir/Shutter Encoder.jar" "$_app/Shutter Encoder.jar"
+  chmod 644 "$_app/LICENSE.txt" \
+    "$_app/LUTs/"*.cube \
+    "$_app/Languages/"*.properties \
+    "$_app/Library/"{bluray.meta,dvd.xml,colorize.py}
+
+  ln -sf /usr/bin/ffmpeg "$_app/Library/ffmpeg"
+  ln -sf /usr/bin/ffprobe "$_app/Library/ffprobe"
+  ln -sf /usr/bin/dvdauthor "$_app/Library/dvdauthor"
+
+  install -Dm755 "$srcdir/shutter-encoder" "$pkgdir/usr/bin/shutter-encoder"
+  install -Dm755 "$srcdir/shutter-encoder-high-dpi" "$pkgdir/usr/bin/shutter-encoder-high-dpi"
+  install -Dm644 "$srcdir/shutter-encoder.desktop" "$pkgdir/usr/share/applications/shutter-encoder.desktop"
+  install -Dm644 "$srcdir/shutter-encoder-high-dpi.desktop" "$pkgdir/usr/share/applications/shutter-encoder-high-dpi.desktop"
+  install -Dm644 "$pkgdir/opt/shutter-encoder/lib/Shutter_Encoder.png" \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/shutter-encoder.png"
+  install -Dm644 "$_app/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  ln -s /opt/shutter-encoder/lib/runtime/legal "$pkgdir/usr/share/licenses/$pkgname/runtime"
+}

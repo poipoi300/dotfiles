@@ -3,14 +3,14 @@ category    = "apps"
 dirs        = ["Applications"]   # removed on off once empty
 
 [packages]
-local  = ["pear-desktop-poipoi", "strata-poipoi", "haruneko", "svp", "python-mozjpeg-lossless-optimization", "kcc"]   # pear, strata: own forks
+local  = ["pear-desktop-poipoi", "strata-poipoi", "haruneko", "svp", "python-mozjpeg-lossless-optimization", "kcc", "shutter-encoder"]   # pear, strata: own forks
 pacman = ["discord", "obsidian", "krita", "python-pyqt6", "krita-plugin-gmic", "partitionmanager",  # krita loads Python plugins with PyQt6 but does not depend on it
           "ark", "mpv", "bitwarden", "qbittorrent", "okular", "libreoffice-fresh", "blender",
-          "obs-studio", "audacity", "handbrake", "ffmpeg", "vapoursynth", "satty", "grim",
+          "obs-studio", "audacity", "ffmpeg", "vapoursynth", "satty", "grim",
           "slurp", "displaycal", "argyllcms",
           "tesseract", "tesseract-data-eng", "tesseract-data-fra", "socat"]
 aur    = ["obs-vkcapture", "qdirstat", "postybirb-bin", "filmcraft",
-          "solidcraft", "openbot-bin"]
+          "solidcraft", "openbot-bin", "losslesscut-bin"]
 
 # T3 Code updates itself in place; the pin is what a fresh machine starts from.
 [appimages.t3code]
