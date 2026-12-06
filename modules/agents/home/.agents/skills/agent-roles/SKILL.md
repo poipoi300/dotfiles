@@ -45,19 +45,37 @@ reply format are defined in `~/.agents/roles/reviewer.md`.
   `~/.agents/roles/reviewer.md`. Do not relabel a security, data-loss, or
   intended-behavior defect as a nit because it is rare. Another path or a
   small cost is a nit when that file says so, whatever label it came with.
-  Agree: make the smallest fix, preferring to delete or narrow code. Disagree:
-  give evidence (file:line, test, output). Nit or out of scope: decline in one
-  line and list it as a follow-up. Do not agree just to end the loop.
-- Keep a ledger of id, severity, and outcome (`fixed`, `disagree`,
-  `declined`), and send it with each new round. If a round grew the diff
+  Agree: make the smallest fix, preferring to delete or narrow code. Nit or
+  out of scope: decline in one line and list it as a follow-up. Do not agree
+  just to end the loop.
+- **Veto:** the agent receiving the review owns the change and always has the
+  final say on each finding. Veto a finding with a one-line reason and
+  evidence (file:line, test, output). A vetoed finding is closed: it does not
+  block shipping, the reviewer does not re-raise it, and any real work it
+  describes becomes a follow-up issue. List every vetoed `blocker` and
+  `should` in the final report.
+- **Scope is fixed:** the round-1 brief sets the intent and scope, and a
+  reviewer cannot change them. Veto findings that expand them (new features,
+  hardening beyond the stated threat model, problems in code the change does
+  not touch) and file the real ones as follow-ups.
+- Keep a ledger of id, severity, and outcome (`fixed`, `vetoed`, `declined`),
+  and send it with each new round. If a round grew the diff
   (`git diff --shortstat <base>`), keep the growth the fix itself needs: the
   smallest correct fix and a focused regression test. Cut the rest before the
   next round.
-- **Non-convergence / workaround-spiral stop:** If two consecutive rounds mostly
-  find new holes inside the previous round's guard or workaround code, or keep
-  growing the diff without shrinking open findings, stop patching and escalate
-  the architectural boundary to the user (for example, moving an untrusted
-  parser into an isolated worker process instead of statically emulating it).
+- **Rabbit holes: redesign before patching.** Triage a round's findings
+  before fixing them. Stop patching and change the design when any of these
+  holds: a fix needs retry, rollback, recovery, locking or other guard code
+  around a design property (shared mutable state, a protocol whose replies
+  can be lost, two sources of truth); most findings sit in code the previous
+  round's fixes added; the reviewer starts with `RABBIT HOLE:`; or the fixes
+  would grow the diff by more than about a quarter. One such round is enough;
+  do not wait for a second. Prefer the design that makes the failure
+  impossible by construction: remove the protocol, the shared state or the
+  second copy, or move an untrusted parser into an isolated worker process
+  instead of statically emulating it. Make the redesign yourself when it stays
+  within the intent and scope; when it changes the intent, the scope, or an
+  architecture the user chose, put it to the user with the trade-off first.
 - Each round gets the round-1 task brief, the ledger, the same base diff, and
   the change since the last round. A re-review is a new delegated task when
   the launch used `delegate_task`. Otherwise follow up the same native
@@ -72,16 +90,16 @@ reply format are defined in `~/.agents/roles/reviewer.md`.
   attacks it lists under Held, and a "Could not run" item that would be a
   blocker gets its command run before the loop ends. An adversary does not
   replace the `reviewer` where AGENTS.md requires a review.
-- Finish on `APPROVE` for the current diff with no blocker or should open. If an
-  item stays disputed after two replies, or the budget runs out, show both sides
-  in two or three lines and let the user decide. Budget end is not approval. Only
-  when the budget ends with zero open or disputed blockers or `should`s from any
-  round, zero untested fixes, and every final-round code `blocker`/`should` fix
-  covered by a passing regression test (or direct verification for non-code
-  changes) may you recommend shipping now — and you must explicitly disclose
-  which final fixes were not re-reviewed. Never recommend shipping while a
-  `blocker`, an open `should`, a security/data-loss defect, or an untested fix
-  remains open.
+- Finish on `APPROVE` for the current diff, or when every `blocker` and
+  `should` from any round is fixed or vetoed. A finding still disputed after
+  two replies needs no user decision: veto it with the evidence. Budget end is
+  not approval: if the budget runs out with a `blocker` or `should` neither
+  fixed nor vetoed, show both sides in two or three lines and let the user
+  decide. Recommend shipping only with zero open `blocker`s or `should`s
+  (vetoed ones are closed), zero untested fixes, and every final-round code
+  `blocker`/`should` fix covered by a passing regression test (or direct
+  verification for non-code changes); disclose which final fixes were not
+  re-reviewed and which `blocker`s and `should`s you vetoed.
 
 The `sol-loop` skill launches the reviewer and follows this section.
 

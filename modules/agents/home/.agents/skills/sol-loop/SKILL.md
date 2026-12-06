@@ -78,7 +78,9 @@ Repo: <abs path> Base: <sha> Intent: <intent> Out of scope: <scope> Checks: <res
 See: git diff <base> [-- <paths>]; git status --short (read untracked).
 Read surrounding code. Find bugs, broken callers, mismatch with intent.
 Skip style unless it hides a bug. Hold to the smallest change. Flag code,
-tests, or guards the intent does not need.
+tests, or guards the intent does not need. The intent and scope above are
+fixed: list anything beyond them under `Out of scope:`, not as findings.
+Prefer fixes that remove a class of problem by construction over new guards.
 Severities and reply format: <absolute path of ~/.agents/roles/reviewer.md>
 Read that file and use it. Do not invent labels or a reply format.
 ```

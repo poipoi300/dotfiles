@@ -120,8 +120,8 @@ Full confidence means all of these are true on the latest commit:
 - `mergeStateStatus` is `CLEAN` or `HAS_HOOKS`. `UNKNOWN` means re-check
   later, not a pass. Any other state fails the gate.
 
-An open blocker or should, or a disputed finding, means ask and leave the PR
-unmerged.
+An open blocker or should (neither fixed nor vetoed with a written reason, as
+`agent-roles` "Review loops" describes) means ask and leave the PR unmerged.
 
 Merge with the method the repo uses. Check the allowed methods and recent merged
 PRs. Auto-merge and the merge queue only enforce branch protection, which is

@@ -136,10 +136,11 @@ double-review by letting builders run same-family review subagents first.
 5. Stop at `APPROVE` (or nits-only) within the 3-round budget (5 only for
    security/auth/data-loss/concurrency with live evidence), then file/update and
    merge according to [vcs](../vcs/SKILL.md) and user merge authorization.
-   **Quarantine stuck PRs:** if any PR hits the 5-round cap without `APPROVE`
-   (or enters a workaround spiral where fixes keep spawning new guard bugs),
-   park that PR and escalate both sides to the user while continuing the rest of
-   the independent waves — never keep churning one stuck PR in the background.
+   **Quarantine stuck PRs:** if any PR hits the 5-round cap without `APPROVE`,
+   or shows a rabbit-hole signal (`agent-roles` "Review loops") that a redesign
+   within its scope cannot clear, park that PR and escalate both sides to the
+   user while continuing the rest of the independent waves — never keep
+   churning one stuck PR in the background.
 
 ## 5. Monitoring long batches (zero-token watchdog + 30-min audit)
 
