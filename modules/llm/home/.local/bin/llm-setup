@@ -56,8 +56,9 @@ sillytavern)
     ;;
 media-index)
     cd "$SRC/media-index"
-    # uv.lock pins every package (PyTorch from PyPI); --inexact keeps what the dev clone added
-    uv sync --frozen --inexact --extra gpu
+    # uv.lock pins every package (PyTorch from PyPI); --inexact keeps what the dev clone added.
+    # The audio extra (gpu plus faster-whisper) lets the daemon's default Whisper transcripts run.
+    uv sync --frozen --inexact --extra audio
     ;;
 stabilitymatrix)
     [ -r "$PATHS_ENV" ] || die "missing $PATHS_ENV (SD_MODELS_DIR=...)"
