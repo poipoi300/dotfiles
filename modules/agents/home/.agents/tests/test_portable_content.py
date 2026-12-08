@@ -134,7 +134,7 @@ class InstalledContentTests(unittest.TestCase):
             "reverse-engineer-anything", "sillytavern-local", "skill-creator", "sol-loop",
             "systematic-debugging", "system-changes", "vcs", "council", "correct", "bro",
             "benchmark-checklist", "hillclimb", "statechart", "create-verification-skill",
-            "maintain-verification-skill",
+            "maintain-verification-skill", "thanos-snap",
         )
         for name in names:
             if not (SKILLS / name).is_dir():
