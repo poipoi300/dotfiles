@@ -22,12 +22,15 @@ looks wrong. A choice between options is never a ballpark.
   ("export is 30% faster at p50 on the 60k-row dataset"). The questions test
   that sentence.
 - Read the measurement script. Note what it times, counts, and ignores.
-- Check the load average with `uptime`, the core count with `nproc`, and for
-  GPU work `nvidia-smi`. If the machine is busy, find out what is running.
-  Never stop the user's processes. If the GPU is running the user's work, do
-  not start a benchmark that competes for its memory or compute: report the
-  conflict and wait or ask. CPU load you cannot avoid is shared by
-  interleaving the sides so both see the same noise; say so in the report.
+- Check `uptime`, `nproc`, `nvidia-smi` (for GPU work), and active sibling
+  threads (`t3_thread_list`). Serialize concurrent GPU benchmarks and GPU tests
+  with a shared host `flock`. If the machine is busy, find out what is running;
+  never stop the user's processes, and do not compete with their GPU work
+  (report the conflict and wait or ask). Unavoidable CPU load is shared by
+  interleaving sides; say so in the report.
+- Poll competing CPU/GPU processes *during* each timed window, not only before.
+  Flag or discard runs entered by unrelated heavy loads, and treat mid-run
+  foreign GPU faults (`Xid`) as contamination to investigate, not noise to hide.
 
 ## The questions
 

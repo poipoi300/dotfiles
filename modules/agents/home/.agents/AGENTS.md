@@ -36,6 +36,11 @@ scheduling tools are available, also create one thread-bound fallback
 for normal variation. If you cannot arm a trigger, use the fallback as the
 timed check. If neither is available, say what to check next.
 
+Detach shell jobs over ~15 min from the agent session (e.g. `systemd-run --user`
+with a log/status file) or split them into shorter runs; in-process background
+tools die when a turn closes or an idle scope is reaped (sometimes logged as
+user cancellation).
+
 Snooze the thread (`t3_thread_organize`) until the fallback is due, so it
 resurfaces even if both automations fail to fire. If several waits are pending
 in the thread, use the earliest fallback deadline. Report what event will wake
@@ -213,3 +218,11 @@ started once done, by PID/process group you own (never broad `pkill`; ask
 before killing foreign listeners). If a fix "isn't showing up", check `ss -ltnp`
 and the PID's cmdline early for stale listeners before blaming caching. Use
 Markdown links for local files with absolute paths (angle-bracketed if spaced).
+
+On a shared root checkout, keep the root repo (and nested repos) clean on the
+default branch: put feature branches in a dedicated `git worktree` (for children
+or new T3 threads, use `isolation: "worktree"` / `workspaceStrategy`, not shell
+worktrees), and keep unversioned root wrappers working on the default branch.
+Before grabbing an exclusive resource (GPU benchmark, shared lock) or calling an
+unexpected process, file change, or kernel error external, check active sibling
+threads (`t3_thread_list`) and worktrees.
