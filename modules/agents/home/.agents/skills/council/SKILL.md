@@ -17,7 +17,8 @@ candidate that hard tests cannot verify. There are two modes:
   computes each status and the gate, so no status rests on an agent's word.
 - **[Panel council](#panel-council)**, for designs, writing and other artifacts
   no command can check, and for Hillclimb criteria no witness can establish.
-  Reviewers judge a rubric and the verdict comes from aggregation.
+  Reviewers judge from their seat focus (plus any user-supplied rubric) and the
+  verdict comes from aggregation.
 
 A request to interrogate a change or design, or to break it, runs the code
 council with its [break-it seats](#break-it-requests). Inside Hillclimb, use the
@@ -307,28 +308,37 @@ Held". Without a repository, use the panel council.
 
 ## Panel council
 
-Use the user's rubric and requested scale. Otherwise derive a short rubric from
-the brief and state it. Define what weak, acceptable, and excellent mean for
-each scored criterion. Only add numeric scores when useful or requested.
+Use the user's rubric and requested scale when explicitly provided. When the
+user did not supply a rubric, derive any acceptance criteria strictly from the
+user's goal and constraints—never from the caller's draft mechanism or
+implementation checklist. Only add numeric scores when useful or requested.
 An evaluation can provide critique without a pass target; do not invent one.
-When a verdict is needed, fix the acceptance threshold, mandatory constraints,
-and aggregation rule before collecting reviews. Keep these stable across rounds.
+When a verdict is needed, the caller fixes the acceptance threshold, mandatory
+constraints, and aggregation rule before collecting reviews and keeps them
+stable across rounds (if the caller realizes its own rubric baked in an
+unrequested implementation mechanism instead of the user's goal, discard it,
+reset to the user's goal, and disclose the reset).
 
 Default to three independent reviewers with complementary focuses chosen by the
 caller for the current artifact (such as domain quality, user impact, and
 failure modes); any agreed smaller panel still needs at least two. Across
-repeated rounds, keep the **rubric and acceptance rule** stable, not the
+repeated rounds, keep the **goal-level acceptance rule** stable, not the
 model-to-focus mapping: let the caller choose which lenses fit each round,
 rotate which model family covers which focus automatically so lenses do not go
 stale (avoid keeping one model family on the same lens for more than two
 rounds), and avoid re-running untouched or already-clean domains unless a fresh
-pass is warranted. Send each reviewer the same candidate, rubric anchors, and
-raw evidence—**never** the numeric target, pass threshold, round number, or
-prior scores; the caller alone compares the aggregated result against any
-target. Ask each for criterion-level judgments and requested scores; concrete
-evidence or locations; important strengths, defects, and uncertainties; and the
-highest-impact improvements. Reviewers identify real defects without
-manufacturing objections or awarding unsupported praise.
+pass is warranted. Send each reviewer only the candidate, the raw user goal and
+evidence, its seat job/focus, and the requested scale (plus any rubric the user
+or Hillclimb contract explicitly supplied)—**never** send caller-invented
+rubrics/checklists, the numeric target, pass threshold, round number, or prior
+scores. Keeping seats limited to their focus, the user's goal, and the scale
+leaves them free to judge what actually matters, including questioning whether a
+piece of the design should exist at all. The caller alone compares completed
+judgments against any target or acceptance rule. Ask each for focused judgments
+and requested scores; concrete evidence or locations; important strengths,
+defects, and uncertainties; and the highest-impact improvements. Reviewers
+identify real defects without manufacturing objections or awarding unsupported
+praise.
 
 Keep individual judgments visible. Separate agreement, dissent, and missing
 coverage. Check factual objections against the artifact; do not vote away a
@@ -370,7 +380,10 @@ compatibility, and small performance work the goal does not need, and list them
 as follow-ups. When repeated findings stem from an unbounded spec promise
 (e.g., claiming heuristic detection catches every possible secret spelling),
 narrow or restructure the contract instead of chasing infinite edge-case
-patches. Rejecting advice does not erase a confirmed required-check failure, a
+patches. When two or more independent reviewers question a component's size,
+complexity, or necessity, treat that as a stop-and-simplify signal: decide
+whether to cut or replace it before spending another round patching its edge
+cases. Rejecting advice does not erase a confirmed required-check failure, a
 blocking witnessed claim, the agreed acceptance criteria, or the Council's
 recorded judgments.
 

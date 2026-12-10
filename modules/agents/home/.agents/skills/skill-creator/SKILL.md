@@ -12,10 +12,13 @@ Author, refine, validate, and test portable agent skills across Claude Code, Cod
 
 ## 1. Core Principles
 
-- **Assume the agent is capable.** Only add instructions, edge cases, local invariants, or scripts an agent would not reliably get right on its own. Challenge every paragraph: if removing it does not change behavior, cut it.
+Optimize for quality, speed, and economy together: remove ambiguity where none exists, and reserve agent intelligence for the decisions that actually need it.
+
+- **Assume the agent is capable.** State only the goals, invariants, local constraints, and failure modes a capable agent would not reliably infer on its own. Challenge every paragraph: if removing it does not change behavior, cut it.
+- **Separate what is settled from what is open-ended.**
+  - **Keep unbounded work in open prose.** Tasks whose real-world shape cannot be enumerated upfront (reviewing or merging a PR, planning, triaging, resolving conflicts, coordinating workers) need concise goals, constraints, and decision principles—not scripts encoding policy, shadow progress files, or exhaustive edge-case branches. Trying to pre-determine judgment-heavy work adds surface area to maintain while existing tools (git, the forge, tests, the chat transcript) already hold truth.
+  - **Offload zero-ambiguity mechanics.** When a narrow sub-step has one exact answer and runs repeatedly—parsing a format, validating metadata, checking process liveness, hashing, computing a deterministic metric—put it in a small stdlib script so the agent does not burn turns, latency, or accuracy redoing settled work. When only the output shape is fixed, use a short template.
 - **Keep `SKILL.md` lean (<500 lines) with 1-level-deep references.** Split heavy reference material (>100 lines), reusable scripts, and output templates into sibling files under `references/`, `scripts/`, or `assets/`, linked directly from `SKILL.md` with clear guidance on *when* to read each file. Do not nest reference chains (`SKILL.md` -> `a.md` -> `b.md`).
-- **Match degrees of freedom to fragility.** Use open guidance when multiple approaches work, constrained templates when output shape matters, and deterministic stdlib scripts when operations are brittle or repeated identically across runs.
-- **Automate mechanical rules first.** If a rule can be enforced with a hook, linter, schema check, or unit test, enforce it mechanically rather than hoping prose catches it. Reserve helper scripts for genuinely brittle mechanical operations (parsing, liveness checks, validation); do not build hand-rolled state machines or tracking wrappers for judgment-heavy coordination when existing tools (git, the forge, the transcript) already hold state.
 - **Preserve user intent and scope.** Do not invent auxiliary `README.md` or changelog files inside a skill folder, do not add surprising side effects, use forward-slash relative paths, make script errors explicit (never silent fallbacks), and avoid time-sensitive assumptions ("before 2026...").
 - **Explain the why, then match the form to the failure.** Before writing behavioral guidance, classify the baseline failure—the wrong wording form measurably backfires:
 
