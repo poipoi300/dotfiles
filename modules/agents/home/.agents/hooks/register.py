@@ -15,12 +15,15 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import app_router
 import model_guard
-from sync import provider_enabled
+from sync import SyncError, provider_enabled, sync_lock
 
 # Antigravity's hooks.json is shared by named hooks; this is the one these scripts own.
 ANTIGRAVITY_HOOK = "agents-common"
 GROK_SHELL = "^run_terminal_command$"
+CODEX_TRUST_ACK_FILE = "codex-trust-ack.json"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def read_json(path: Path) -> dict:
@@ -85,12 +88,14 @@ def handlers(home: Path, provider: str) -> dict:
                                             "mcp_t3-code_create_threads",
                                             "mcp_t3-code_t3_thread_send",
                                             "mcp_t3-code_t3_thread_configure",
-                                            "mcp_t3-code_t3_thread_transfer")],
+                                            "mcp_t3-code_t3_thread_transfer",
+                                            *app_router.ANTIGRAVITY_BROWSER_TOOL_MAP.keys())],
                 "SessionStart": [{**handler, "timeout": 20}],
                 "PreInvocation": [{**handler, "timeout": 20}]}
     result = {}
     for event, matcher, timeout in (
         ("SessionStart", None, 20),
+        ("UserPromptSubmit", None, 5),
         ("PostToolUse", "^(Edit|Write|apply_patch)$", 5),
         ("PostToolUse", "^Bash$", 5),
         ("Stop", None, 30),
@@ -104,6 +109,8 @@ def handlers(home: Path, provider: str) -> dict:
         {"type": "command", "command": command, "timeout": 5},
     ]}, {"matcher": model_guard.MATCHER, "hooks": [
         {"type": "command", "command": command, "timeout": 20},
+    ]}, {"matcher": app_router.BROWSER_TOOL_MATCHER, "hooks": [
+        {"type": "command", "command": command, "timeout": 5},
     ]}]
     return result
 
@@ -293,16 +300,98 @@ def synchronize(home: Path, apply: bool = False, problems: dict | None = None) -
     return [provider for provider, *_ in written]
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "sync"))
-    arguments = parser.parse_args()
+def _codex_hooks_sha256(home: Path) -> str | None:
+    path = home / ".codex/hooks.json"
     try:
-        changed = synchronize(Path.home(), apply=arguments.action == "sync")
-    except (OSError, ValueError, TypeError, AttributeError):
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    return hashlib.sha256(raw).hexdigest()
+
+
+def unacked_codex_hooks_sha(home: Path) -> str | None:
+    """Return the current SHA-256 of ``~/.codex/hooks.json`` unless acknowledged for that exact revision."""
+    current = _codex_hooks_sha256(home)
+    if current is None:
+        return None
+    try:
+        with app_router.open_private_dir(home / ".agents", "hooks", "state", create=False, tighten_from=2) as state_fd:
+            ack = app_router.read_private_dir_json(state_fd, CODEX_TRUST_ACK_FILE)
+    except OSError:
+        return current
+    if isinstance(ack, dict) and ack.get("hooks_sha256") == current:
+        return None
+    return current
+
+
+def codex_trust_notice(sha: str) -> str:
+    return (
+        f"Notice: ~/.codex/hooks.json ({sha[:12]}) is awaiting Codex trust; "
+        "open Codex's interactive TUI once to trust the updated hook hashes, then run: "
+        f"python3 -I -B ~/.agents/hooks/register.py ack-codex-trust --sha {sha}"
+    )
+
+
+def warn_codex_trust(home: Path) -> None:
+    """Print the revision-pinned Codex trust reminder to stderr if the current hooks file is unacknowledged."""
+    try:
+        sha = unacked_codex_hooks_sha(home)
+    except OSError:
+        return
+    if sha is not None:
+        print(codex_trust_notice(sha), file=sys.stderr)
+
+
+def ack_codex_trust(home: Path, expected_sha: str) -> bool:
+    """Record user trust acknowledgement iff ``expected_sha`` matches the live ``~/.codex/hooks.json`` under lock."""
+    normalized = expected_sha.strip().lower()
+    if not _SHA256_RE.fullmatch(normalized):
+        return False
+    with sync_lock(home):
+        current = _codex_hooks_sha256(home)
+        if current != normalized:
+            return False
+        with app_router.open_private_dir(home / ".agents", "hooks", "state", create=True, tighten_from=2) as state_fd:
+            app_router.write_private_dir_json(state_fd, CODEX_TRUST_ACK_FILE, {
+                "schema_version": 1,
+                "hooks_sha256": current,
+            })
+    return True
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("check", "sync", "ack-codex-trust"))
+    parser.add_argument("--sha", help="Full 64-character SHA-256 of the trusted ~/.codex/hooks.json")
+    arguments = parser.parse_args(argv)
+    home = Path.home()
+    if arguments.action == "ack-codex-trust":
+        if not arguments.sha:
+            print("ack-codex-trust requires --sha <64-hex>.", file=sys.stderr)
+            raise SystemExit(1)
+        try:
+            ok = ack_codex_trust(home, arguments.sha)
+        except (OSError, SyncError):
+            print("Could not record Codex hook trust acknowledgement.", file=sys.stderr)
+            raise SystemExit(1)
+        if not ok:
+            print("Codex hook SHA-256 mismatch or missing ~/.codex/hooks.json; not acknowledged.", file=sys.stderr)
+            warn_codex_trust(home)
+            raise SystemExit(1)
+        print(f"Codex hook trust acknowledged: {arguments.sha.strip().lower()[:12]}")
+        return
+    try:
+        if arguments.action == "sync":
+            with sync_lock(home):
+                changed = synchronize(home, apply=True)
+        else:
+            changed = synchronize(home, apply=False)
+    except (OSError, SyncError, ValueError, TypeError, AttributeError):
         print("Hook registration refused: invalid configuration, collision, drift, or concurrent edit.", file=sys.stderr)
+        warn_codex_trust(home)
         raise SystemExit(2)
     print("Hooks " + ("updated: " if arguments.action == "sync" and changed else "need sync: " if changed else "current") + ", ".join(changed))
+    warn_codex_trust(home)
     if arguments.action == "check" and changed:
         raise SystemExit(1)
 
