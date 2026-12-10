@@ -598,19 +598,41 @@ class SessionStateAndDispatchTests(unittest.TestCase):
             'echo "$(echo ok\n)" <<\'EOF\'\n$(rbw get item)\nEOF\n',
             'cat <<\'OUTER\' "$(cat <<\'INNER\'\n$(rbw get item)\nINNER\n)"\n$(rbw get item)\nOUTER\n',
             'echo "rbw $((1 << 2))"',
+            "declare -A a; a[')']=3; echo \"rbw $((a[')'] << 2))\"",
+            "declare -A a; a['))']=3; echo \"rbw $((a['))'] << 2))\"",
             "cat foo\\ #tag <<'EOF'\nrbw get item\nEOF\n",
             "cat foo\\\n#tag <<'EOF'\nrbw get item\nEOF\n",
             "echo ok # <<EOF\necho rbw\n",
             "echo ok \\\n# <<EOF\necho rbw\n",
+            "(( 1 ))# <<EOF\ncat <<'Q'\nrbw get item\nQ\n",
         ):
             with self.subTest(safe=safe):
                 self.assertIsNone(app_router.guard_secret_command({"tool_name": "Bash", "tool_input": {"command": safe}}))
         # Arithmetic shift inside $((...)) keeps vcs_guard parsing intact, while embedded substitutions stay denied.
         self.assertIsNotNone(app_router.vcs_guard.parse_script('git log -1 --grep="$((1 << 2))"', self.home))
         self.assertIsNotNone(app_router.vcs_guard._extract_heredocs('(( x = 1 << 2 )) && echo "rbw ok"'))
+        self.assertIsNotNone(app_router.vcs_guard._extract_heredocs("(( 1 ))# <<EOF\necho rbw\n"))
+        self.assertFalse(app_router._has_expandable_rbw_substitution("(( 1 ))# <<EOF\necho rbw\n"))
+        self.assertIsNone(app_router.vcs_guard._extract_heredocs("echo $(( 1 ))# <<EOF\necho rbw\n"))
         self.assertFalse(app_router._has_expandable_rbw_substitution('(( x = 1 << 2 )) && echo "rbw ok"'))
         self.assertFalse(app_router._has_expandable_rbw_substitution("echo ok # $(rbw get item)\n"))
         self.assertFalse(app_router._has_expandable_rbw_substitution("echo ok \\\n# $(rbw get item)\n"))
+        # Nested ambiguous `$((...` subshell substitutions stay linear via scanner memoization.
+        nested = "echo ok"
+        for _ in range(20):
+            nested = f"$(({nested}) && (echo ok))"
+        calls = 0
+        orig_scan = app_router.vcs_guard._scan_shell
+
+        def counted_scan(*args, **kwargs):
+            nonlocal calls
+            if kwargs.get("stop_on_rparen"):
+                calls += 1
+            return orig_scan(*args, **kwargs)
+
+        with mock.patch.object(app_router.vcs_guard, "_scan_shell", side_effect=counted_scan):
+            self.assertIsNotNone(app_router.vcs_guard._extract_heredocs(f"echo {nested}"))
+        self.assertLessEqual(calls, 40)
         for denied_expr in (
             'echo "$((1 + $(rbw get item)))"',
             'echo $((rbw get item) && (echo ok))',

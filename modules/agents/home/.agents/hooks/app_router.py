@@ -637,101 +637,66 @@ def _extract_browser_hosts(payload: dict) -> set[str]:
     return hosts
 
 
-def _has_expandable_rbw_substitution(command: str, _depth: int = 0, *, in_heredoc: bool = False) -> bool:
-    """True when an expandable ``$(...)`` or backtick substitution references ``rbw``."""
+def _substitution_mentions_rbw(kind: str, inner: str, _depth: int) -> bool:
     if _depth > 4:
-        return bool(_RBW_WORD_RE.search(command))
-    if in_heredoc:
-        scanned = command
-    else:
-        extracted = vcs_guard._extract_heredocs(command)
-        if extracted is None:
-            return bool(_RBW_WORD_RE.search(command))
-        scanned, bodies = extracted
-        if any(
-            not is_quoted and _has_expandable_rbw_substitution(body, _depth + 1, in_heredoc=True)
-            for body, is_quoted in bodies
-        ):
-            return True
+        return bool(_RBW_WORD_RE.search(inner))
+    if kind == "bt":
+        return bool(_RBW_WORD_RE.search(inner))
+    if kind == "arith":
+        return _body_has_rbw_substitution(inner, _depth + 1)
+    scanned = vcs_guard._scan_shell(inner)
+    if scanned is None:
+        return bool(_RBW_WORD_RE.search(inner))
+    stripped_inner, inner_bodies, _, _ = scanned
+    return bool(_RBW_WORD_RE.search(stripped_inner)) or any(
+        not is_quoted and _body_has_rbw_substitution(body, _depth + 1)
+        for body, is_quoted in inner_bodies
+    )
 
+
+def _body_has_rbw_substitution(body: str, _depth: int) -> bool:
+    """Scan an unquoted heredoc or arithmetic body (quotes are literal; only $, `, \\, newline escape)."""
+    if _depth > 4:
+        return bool(_RBW_WORD_RE.search(body))
+    memo: dict[tuple[str, int], object] = {}
     index = 0
-    length = len(scanned)
-    in_single = False
-    in_double = False
-    at_word_start = True
+    length = len(body)
     while index < length:
-        ch = scanned[index]
-        if in_heredoc:
-            # In unquoted heredoc bodies, quotes are literal and only $, `, \, and newline escape.
-            if ch == "\\" and index + 1 < length and scanned[index + 1] in ("$", "`", "\\", "\n"):
-                index += 2
-                continue
-        else:
-            if not in_single and not in_double and ch == "#" and at_word_start:
-                nl = scanned.find("\n", index)
-                at_word_start = True
-                index = length if nl == -1 else nl + 1
-                continue
-            if ch == "\\" and not in_single and index + 1 < length:
-                if not in_double and scanned[index + 1] != "\n":
-                    at_word_start = False
-                index += 2
-                continue
-            if ch == "'" and not in_double:
-                in_single = not in_single
-                at_word_start = False
-                index += 1
-                continue
-            if ch == '"' and not in_single:
-                in_double = not in_double
-                at_word_start = False
-                index += 1
-                continue
-            if not in_single and not in_double and at_word_start and scanned.startswith("((", index):
-                arith_end = vcs_guard._find_arith_end(scanned, index + 2)
-                if arith_end is not None:
-                    if _has_expandable_rbw_substitution(scanned[index + 2:arith_end - 1], _depth + 1, in_heredoc=True):
-                        return True
-                    at_word_start = False
-                    index = arith_end + 1
-                    continue
-        if not in_single and scanned.startswith("$(", index):
-            exp = vcs_guard._scan_dollar_expansion(scanned, index)
+        ch = body[index]
+        if ch == "\\" and index + 1 < length and body[index + 1] in ("$", "`", "\\", "\n"):
+            index += 2
+            continue
+        if body.startswith("$(", index):
+            exp = vcs_guard._scan_dollar_expansion(body, index, memo, 0)
             if exp is None:
-                return bool(_RBW_WORD_RE.search(scanned[index + 2:]))
+                return bool(_RBW_WORD_RE.search(body[index + 2:]))
             is_arith, end = exp
-            if is_arith:
-                if _has_expandable_rbw_substitution(scanned[index + 3:end - 1], _depth + 1, in_heredoc=True):
-                    return True
-            else:
-                inner = scanned[index + 2:end]
-                inner_extracted = vcs_guard._extract_heredocs(inner)
-                if inner_extracted is None:
-                    if _RBW_WORD_RE.search(inner):
-                        return True
-                else:
-                    stripped_inner, inner_bodies = inner_extracted
-                    if _RBW_WORD_RE.search(stripped_inner) or any(
-                        not is_quoted and _has_expandable_rbw_substitution(body, _depth + 1, in_heredoc=True)
-                        for body, is_quoted in inner_bodies
-                    ):
-                        return True
-            at_word_start = False
-            index = end + 1
-            continue
-        if not in_single and ch == "`":
-            end = vcs_guard._find_backtick_end(scanned, index + 1)
-            if end is None:
-                return bool(_RBW_WORD_RE.search(scanned[index + 1:]))
-            if _RBW_WORD_RE.search(scanned[index + 1:end]):
+            kind, inner = ("arith", body[index + 3:end - 1]) if is_arith else ("sub", body[index + 2:end])
+            if _substitution_mentions_rbw(kind, inner, _depth + 1):
                 return True
-            at_word_start = False
             index = end + 1
             continue
-        if not in_heredoc and not in_single and not in_double:
-            at_word_start = ch in vcs_guard._WORD_BREAKS
+        if ch == "`":
+            end = vcs_guard._find_backtick_end(body, index + 1, memo)
+            if end is None:
+                return bool(_RBW_WORD_RE.search(body[index + 1:]))
+            if _RBW_WORD_RE.search(body[index + 1:end]):
+                return True
+            index = end + 1
+            continue
         index += 1
     return False
+
+
+def _has_expandable_rbw_substitution(command: str) -> bool:
+    """True when an expandable ``$(...)`` or backtick substitution references ``rbw``."""
+    scanned = vcs_guard._scan_shell(command)
+    if scanned is None:
+        return bool(_RBW_WORD_RE.search(command))
+    _, bodies, substitutions, _ = scanned
+    return any(_substitution_mentions_rbw(kind, inner, 0) for kind, inner in substitutions) or any(
+        not is_quoted and _body_has_rbw_substitution(body, 0) for body, is_quoted in bodies
+    )
 
 
 def _is_allowed_rbw_argv(argv: list[str]) -> bool:
