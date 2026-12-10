@@ -622,7 +622,7 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         for _ in range(20):
             nested = f"$(({nested}) && (echo ok))"
         calls = 0
-        orig_scan = app_router.vcs_guard._scan_shell
+        orig_scan = app_router.vcs_guard._scan_shell_inner
 
         def counted_scan(*args, **kwargs):
             nonlocal calls
@@ -630,9 +630,24 @@ class SessionStateAndDispatchTests(unittest.TestCase):
                 calls += 1
             return orig_scan(*args, **kwargs)
 
-        with mock.patch.object(app_router.vcs_guard, "_scan_shell", side_effect=counted_scan):
+        with mock.patch.object(app_router.vcs_guard, "_scan_shell_inner", side_effect=counted_scan):
             self.assertIsNotNone(app_router.vcs_guard._extract_heredocs(f"echo {nested}"))
         self.assertLessEqual(calls, 40)
+        # Nested arithmetic reading a shell variable named `rbw` stays allowed; command substitution stays denied.
+        self.assertIsNone(app_router.guard_secret_command({
+            "tool_name": "Bash",
+            "tool_input": {"command": 'rbw=3; echo "$((1 + $((1 + $((1 + rbw))))))"'},
+        }))
+        self.assertIsNotNone(app_router.guard_secret_command({
+            "tool_name": "Bash",
+            "tool_input": {"command": 'echo "$((1 + $((1 + $((1 + $(rbw get item))))))))"'},
+        }))
+        # Deeply nested ordinary command substitutions stay parseable past the former 64-level cutoff.
+        deep_sub = "ok"
+        for _ in range(80):
+            deep_sub = f"$(echo {deep_sub})"
+        self.assertIsNotNone(app_router.vcs_guard._extract_heredocs(f"echo {deep_sub}"))
+        self.assertIsNotNone(app_router.vcs_guard.parse_script(f'git log -1 --grep="{deep_sub}"', self.home))
         for denied_expr in (
             'echo "$((1 + $(rbw get item)))"',
             'echo $((rbw get item) && (echo ok))',

@@ -1088,7 +1088,6 @@ def _match_heredoc_operator(text: str, index: int) -> tuple[tuple[str, bool, boo
 
 
 _WORD_BREAKS = frozenset(" \t\n;|&()")
-_MAX_SCAN_DEPTH = 128
 
 
 def _find_backtick_end(text: str, start: int, memo: dict[tuple[str, int], object]) -> int | None:
@@ -1111,13 +1110,11 @@ def _find_backtick_end(text: str, start: int, memo: dict[tuple[str, int], object
     return result
 
 
-def _find_arith_end(text: str, start: int, memo: dict[tuple[str, int], object], depth: int) -> int | None:
+def _find_arith_end(text: str, start: int, memo: dict[tuple[str, int], object]) -> int | None:
     """Given ``start`` just after ``$((`` or ``((``, return the closing second ``)`` index or None."""
     key = ("arith", start)
     if key in memo:
         return memo[key]  # type: ignore[return-value]
-    if depth > _MAX_SCAN_DEPTH:
-        return None
     paren_depth = 0
     in_single = False
     in_double = False
@@ -1134,7 +1131,7 @@ def _find_arith_end(text: str, start: int, memo: dict[tuple[str, int], object], 
             index += 2
             continue
         if text.startswith("$(", index):
-            scanned = _scan_dollar_expansion(text, index, memo, depth + 1)
+            scanned = _scan_dollar_expansion(text, index, memo)
             if scanned is None:
                 memo[key] = None
                 return None
@@ -1178,21 +1175,19 @@ def _find_arith_end(text: str, start: int, memo: dict[tuple[str, int], object], 
 
 
 def _scan_dollar_expansion(
-    text: str, index: int, memo: dict[tuple[str, int], object], depth: int,
+    text: str, index: int, memo: dict[tuple[str, int], object],
 ) -> tuple[bool, int] | None:
     """Scan ``$((...))`` or ``$(...)`` starting at ``$``; return ``(is_arith, end_index)`` or None."""
     key = ("dollar", index)
     if key in memo:
         return memo[key]  # type: ignore[return-value]
-    if depth > _MAX_SCAN_DEPTH:
-        return None
     result: tuple[bool, int] | None = None
     if text.startswith("$((", index):
-        arith_end = _find_arith_end(text, index + 3, memo, depth + 1)
+        arith_end = _find_arith_end(text, index + 3, memo)
         if arith_end is not None:
             result = (True, arith_end)
     if result is None:
-        sub = _scan_shell(text, index + 2, stop_on_rparen=True, memo=memo, depth=depth + 1)
+        sub = _scan_shell_inner(text, index + 2, stop_on_rparen=True, memo=memo)
         if sub is not None:
             result = (False, sub[3])
     memo[key] = result
@@ -1234,22 +1229,29 @@ def _scan_shell(
     start: int = 0,
     *,
     stop_on_rparen: bool = False,
-    memo: dict[tuple[str, int], object] | None = None,
-    depth: int = 0,
 ) -> tuple[str, list[tuple[str, bool]], list[tuple[str, str]], int] | None:
     """Single quote- and word-boundary-aware shell scanner for heredocs and expansions.
 
     Returns ``(stripped, bodies, substitutions, end_index)`` or None when a delimiter or
-    expansion cannot be closed. Reuses ``memo`` entries across arithmetic fallback scans.
+    expansion cannot be closed (or exceeds Python's call stack on synthetic nesting).
     """
-    if memo is None:
-        memo = {}
+    try:
+        return _scan_shell_inner(text, start, stop_on_rparen=stop_on_rparen, memo={})
+    except RecursionError:
+        return None
+
+
+def _scan_shell_inner(
+    text: str,
+    start: int,
+    *,
+    stop_on_rparen: bool,
+    memo: dict[tuple[str, int], object],
+) -> tuple[str, list[tuple[str, bool]], list[tuple[str, str]], int] | None:
     sub_key = ("sub", start)
     if stop_on_rparen and sub_key in memo:
         cached_end = memo[sub_key]
         return None if cached_end is None else ("", [], [], cached_end)  # type: ignore[arg-type]
-    if depth > _MAX_SCAN_DEPTH:
-        return None
 
     collect = not stop_on_rparen
     kept: list[str] = []
@@ -1283,7 +1285,7 @@ def _scan_shell(
                 index += 2
                 continue
             if text.startswith("$(", index):
-                scanned = _scan_dollar_expansion(text, index, memo, depth + 1)
+                scanned = _scan_dollar_expansion(text, index, memo)
                 if scanned is None:
                     fail()
                     return None
@@ -1338,7 +1340,7 @@ def _scan_shell(
             index += 1
             continue
         if text.startswith("$(", index):
-            scanned = _scan_dollar_expansion(text, index, memo, depth + 1)
+            scanned = _scan_dollar_expansion(text, index, memo)
             if scanned is None:
                 fail()
                 return None
@@ -1350,7 +1352,7 @@ def _scan_shell(
             index = end + 1
             continue
         if at_word_start and text.startswith("((", index):
-            arith_end = _find_arith_end(text, index + 2, memo, depth + 1)
+            arith_end = _find_arith_end(text, index + 2, memo)
             if arith_end is not None:
                 # Standalone `(( ... ))` is a compound command terminated by operator `))`,
                 # so an immediately following `#` begins a comment in Bash.

@@ -637,27 +637,23 @@ def _extract_browser_hosts(payload: dict) -> set[str]:
     return hosts
 
 
-def _substitution_mentions_rbw(kind: str, inner: str, _depth: int) -> bool:
-    if _depth > 4:
-        return bool(_RBW_WORD_RE.search(inner))
+def _substitution_mentions_rbw(kind: str, inner: str) -> bool:
     if kind == "bt":
         return bool(_RBW_WORD_RE.search(inner))
     if kind == "arith":
-        return _body_has_rbw_substitution(inner, _depth + 1)
+        return _body_has_rbw_substitution(inner)
     scanned = vcs_guard._scan_shell(inner)
     if scanned is None:
         return bool(_RBW_WORD_RE.search(inner))
     stripped_inner, inner_bodies, _, _ = scanned
     return bool(_RBW_WORD_RE.search(stripped_inner)) or any(
-        not is_quoted and _body_has_rbw_substitution(body, _depth + 1)
+        not is_quoted and _body_has_rbw_substitution(body)
         for body, is_quoted in inner_bodies
     )
 
 
-def _body_has_rbw_substitution(body: str, _depth: int) -> bool:
+def _body_has_rbw_substitution(body: str) -> bool:
     """Scan an unquoted heredoc or arithmetic body (quotes are literal; only $, `, \\, newline escape)."""
-    if _depth > 4:
-        return bool(_RBW_WORD_RE.search(body))
     memo: dict[tuple[str, int], object] = {}
     index = 0
     length = len(body)
@@ -667,12 +663,12 @@ def _body_has_rbw_substitution(body: str, _depth: int) -> bool:
             index += 2
             continue
         if body.startswith("$(", index):
-            exp = vcs_guard._scan_dollar_expansion(body, index, memo, 0)
+            exp = vcs_guard._scan_dollar_expansion(body, index, memo)
             if exp is None:
                 return bool(_RBW_WORD_RE.search(body[index + 2:]))
             is_arith, end = exp
             kind, inner = ("arith", body[index + 3:end - 1]) if is_arith else ("sub", body[index + 2:end])
-            if _substitution_mentions_rbw(kind, inner, _depth + 1):
+            if _substitution_mentions_rbw(kind, inner):
                 return True
             index = end + 1
             continue
@@ -690,13 +686,16 @@ def _body_has_rbw_substitution(body: str, _depth: int) -> bool:
 
 def _has_expandable_rbw_substitution(command: str) -> bool:
     """True when an expandable ``$(...)`` or backtick substitution references ``rbw``."""
-    scanned = vcs_guard._scan_shell(command)
-    if scanned is None:
+    try:
+        scanned = vcs_guard._scan_shell(command)
+        if scanned is None:
+            return bool(_RBW_WORD_RE.search(command))
+        _, bodies, substitutions, _ = scanned
+        return any(_substitution_mentions_rbw(kind, inner) for kind, inner in substitutions) or any(
+            not is_quoted and _body_has_rbw_substitution(body) for body, is_quoted in bodies
+        )
+    except RecursionError:
         return bool(_RBW_WORD_RE.search(command))
-    _, bodies, substitutions, _ = scanned
-    return any(_substitution_mentions_rbw(kind, inner, 0) for kind, inner in substitutions) or any(
-        not is_quoted and _body_has_rbw_substitution(body, 0) for body, is_quoted in bodies
-    )
 
 
 def _is_allowed_rbw_argv(argv: list[str]) -> bool:
