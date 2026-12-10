@@ -31,6 +31,7 @@ independently; weak ones ("make it work") invite unnecessary clarification.
 
 ## Style
 - Functional and component-based; highly reactive where the platform supports it (Vue reactivity, Convex live queries, React state derived not duplicated).
+- **No explicit state machines:** avoid hand-rolled state enums, synced status fields, and transition tables—they have better alternatives and invite drift and edge-case guards. Express sequencing with plain control flow and derive current state from the real underlying source of truth (git, database facts, live process handles).
 - Modular, DRY, compact, guard clauses first — handle edge cases early and exit. Prefer broad, general solutions, but never at the cost of design, performance, or flexibility.
 - Abstract only when there is churn, or when one logical change would otherwise require edits in multiple files. Premature abstraction is a defect.
 - Check what already exists in the codebase for reuse before writing from scratch.
