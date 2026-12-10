@@ -37,7 +37,6 @@ _DISPATCH_TOOLS = frozenset(f"mcp__{slug}__tool_call" for slug in _T3_SLUGS)
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>'\"`)\]]+", re.IGNORECASE)
-_HEREDOC_OP_RE = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|([A-Za-z0-9_]+))")
 _RBW_WORD_RE = re.compile(r"\brbw\b")
 _RBW_TOKEN_RE = re.compile(r"(?:^|[\s/'\"=])rbw(?:$|[\s'\"])")
 _COMBINING_CATEGORY = "Mn"
@@ -179,17 +178,24 @@ def normalize_url_host(raw: str, *, require_https: bool = False) -> str:
     """Return the normalized lowercase hostname for a URL (no port or trailing dot)."""
     if not isinstance(raw, str) or not raw.strip():
         raise ManifestError("URL must be a non-empty string")
-    parsed = urlsplit(raw.strip())
-    if parsed.username is not None or parsed.password is not None:
+    try:
+        parsed = urlsplit(raw.strip())
+        username = parsed.username
+        password = parsed.password
+        raw_host = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        raise ManifestError(f"Malformed URL: {raw!r}") from None
+    if username is not None or password is not None:
         raise ManifestError("URL must not include credentials")
     scheme = parsed.scheme.lower()
     if require_https and scheme != "https":
         raise ManifestError(f"URL must use https: {raw!r}")
     if not require_https and scheme not in ("http", "https"):
         raise ManifestError(f"Unsupported URL scheme: {raw!r}")
-    if not parsed.hostname:
+    if not raw_host:
         raise ManifestError(f"URL is missing a hostname: {raw!r}")
-    host = parsed.hostname.lower().rstrip(".")
+    host = raw_host.lower().rstrip(".")
     if not host:
         raise ManifestError(f"URL hostname is empty: {raw!r}")
     return host
@@ -339,6 +345,10 @@ def _load_account_file(app_id: str, path: Path, defaults: AccountDefaults) -> Ac
 
 
 def _load_app_dir(app_dir: Path) -> AppManifest:
+    if app_dir.is_symlink():
+        raise ManifestError(f"{app_dir}: app directory must not be a symlink")
+    if not app_dir.is_dir():
+        raise ManifestError(f"{app_dir}: expected app directory")
     app_name = app_dir.name
     _validate_id(app_name, app_name, "app directory")
     manifest_path = app_dir / "APP.md"
@@ -370,6 +380,8 @@ def _load_app_dir(app_dir: Path) -> AppManifest:
         )
     accounts: dict[str, AccountSpec] = {}
     accounts_dir = app_dir / "accounts"
+    if accounts_dir.is_symlink():
+        raise ManifestError(f"{accounts_dir}: accounts directory must not be a symlink")
     if accounts_dir.is_dir():
         for entry in sorted(accounts_dir.iterdir(), key=lambda p: p.name):
             if entry.name.startswith("."):
@@ -425,8 +437,29 @@ def validate_all(apps_root: Path) -> dict[str, AppManifest]:
     return manifests
 
 
+def _has_valid_requires(manifests: dict[str, AppManifest], start_id: str) -> bool:
+    """True when ``start_id`` and its full transitive ``requires`` closure exist without cycles."""
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(app_id: str) -> bool:
+        if app_id in visited:
+            return True
+        if app_id in visiting or app_id not in manifests:
+            return False
+        visiting.add(app_id)
+        for dep in manifests[app_id].requires:
+            if not visit(dep):
+                return False
+        visiting.remove(app_id)
+        visited.add(app_id)
+        return True
+
+    return visit(start_id)
+
+
 def load_manifests(apps_root: Path) -> dict[str, AppManifest]:
-    """Load valid app manifests under ``apps_root``, skipping malformed entries for live hook safety."""
+    """Load valid app manifests under ``apps_root``, skipping malformed or broken-dependency entries."""
     if not apps_root.is_dir():
         return {}
     manifests: dict[str, AppManifest] = {}
@@ -442,7 +475,7 @@ def load_manifests(apps_root: Path) -> dict[str, AppManifest]:
         except ManifestError:
             continue
         manifests[manifest.id] = manifest
-    return manifests
+    return {app_id: manifest for app_id, manifest in manifests.items() if _has_valid_requires(manifests, app_id)}
 
 
 def load_account(apps_root: Path, app_id: str, account_id: str) -> AccountSpec:
@@ -605,71 +638,6 @@ def _extract_browser_hosts(payload: dict) -> set[str]:
     return hosts
 
 
-def _line_heredocs(line: str, in_single: bool, in_double: bool) -> list[tuple[str, bool, bool]]:
-    """Return ``(delimiter, strip_tabs, is_quoted)`` heredocs introduced outside quotes on ``line``."""
-    specs: list[tuple[str, bool, bool]] = []
-    index = 0
-    length = len(line)
-    while index < length:
-        ch = line[index]
-        if ch == "\\" and not in_single and index + 1 < length:
-            index += 2
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            index += 1
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            index += 1
-            continue
-        if not in_single and not in_double and line.startswith("<<", index):
-            if line.startswith("<<<", index):
-                index += 3
-                continue
-            match = _HEREDOC_OP_RE.match(line, index)
-            if match is not None:
-                strip_tabs = bool(match.group(1))
-                is_quoted = match.group(2) is not None or match.group(3) is not None
-                word = match.group(2) or match.group(3) or match.group(4)
-                specs.append((word, strip_tabs, is_quoted))
-                index = match.end()
-                continue
-        index += 1
-    return specs
-
-
-def _consume_heredocs(text: str, index: int, queue: list[tuple[str, bool, bool]]) -> tuple[int, list[tuple[str, bool]], bool]:
-    """Advance ``index`` past queued heredoc bodies starting after a newline.
-
-    Returns ``(new_index, [(body, is_quoted), ...], all_closed)``.
-    """
-    length = len(text)
-    bodies: list[tuple[str, bool]] = []
-    for word, strip_tabs, is_quoted in queue:
-        body_start = index
-        closed = False
-        while index <= length:
-            nl = text.find("\n", index)
-            end = length if nl == -1 else nl
-            body_line = text[index:end]
-            candidate = body_line.lstrip("\t") if strip_tabs else body_line
-            next_index = length if nl == -1 else nl + 1
-            if candidate == word:
-                bodies.append((text[body_start:index], is_quoted))
-                index = next_index
-                closed = True
-                break
-            if nl == -1:
-                bodies.append((text[body_start:length], is_quoted))
-                return length, bodies, False
-            index = next_index
-        if not closed:
-            bodies.append((text[body_start:length], is_quoted))
-            return length, bodies, False
-    return index, bodies, True
-
-
 def _find_dollar_paren_end(text: str, start: int) -> int | None:
     """Given ``start`` just after ``$(``, return the index of its matching ``)`` or None."""
     depth = 1
@@ -680,13 +648,20 @@ def _find_dollar_paren_end(text: str, start: int) -> int | None:
     line_start = start
     line_single = False
     line_double = False
+    pending_queue: list[tuple[str, bool, bool]] = []
     while index < length:
         ch = text[index]
         if ch == "\n":
-            queue = _line_heredocs(text[line_start:index], line_single, line_double)
+            queue = vcs_guard._heredoc_operators(
+                text[line_start:index], in_single=line_single, in_double=line_double,
+            )
+            if queue is None:
+                return None
+            pending_queue.extend(queue)
             index += 1
-            if not in_single and not in_double and queue:
-                index, _, closed = _consume_heredocs(text, index, queue)
+            if not in_single and not in_double and pending_queue:
+                index, _, closed = vcs_guard._consume_heredocs(text, index, pending_queue)
+                pending_queue.clear()
                 if not closed:
                     return None
             line_start = index
@@ -715,13 +690,18 @@ def _find_dollar_paren_end(text: str, start: int) -> int | None:
             inner_end = _find_dollar_paren_end(text, index + 2)
             if inner_end is None:
                 return None
+            crossed_newline = "\n" in text[index + 2:inner_end]
             index = inner_end + 1
+            if crossed_newline:
+                line_start = index
+                line_single = in_single
+                line_double = in_double
             continue
         index += 1
     return None
 
 
-def _has_expandable_rbw_substitution(command: str, _depth: int = 0) -> bool:
+def _has_expandable_rbw_substitution(command: str, _depth: int = 0, *, in_heredoc: bool = False) -> bool:
     """True when an expandable ``$(...)`` or backtick substitution references ``rbw``."""
     if _depth > 4:
         return bool(_RBW_WORD_RE.search(command))
@@ -732,15 +712,22 @@ def _has_expandable_rbw_substitution(command: str, _depth: int = 0) -> bool:
     line_start = 0
     line_single = False
     line_double = False
+    pending_queue: list[tuple[str, bool, bool]] = []
     while index < length:
         ch = command[index]
-        if ch == "\n":
-            queue = _line_heredocs(command[line_start:index], line_single, line_double)
+        if ch == "\n" and not in_heredoc:
+            queue = vcs_guard._heredoc_operators(
+                command[line_start:index], in_single=line_single, in_double=line_double,
+            )
+            if queue is None:
+                return bool(_RBW_WORD_RE.search(command[line_start:]))
+            pending_queue.extend(queue)
             index += 1
-            if not in_single and not in_double and queue:
-                index, bodies, closed = _consume_heredocs(command, index, queue)
+            if not in_single and not in_double and pending_queue:
+                index, bodies, closed = vcs_guard._consume_heredocs(command, index, pending_queue)
+                pending_queue.clear()
                 for body, is_quoted in bodies:
-                    if not is_quoted and _has_expandable_rbw_substitution(body, _depth + 1):
+                    if not is_quoted and _has_expandable_rbw_substitution(body, _depth + 1, in_heredoc=True):
                         return True
                 if not closed:
                     return any(_RBW_WORD_RE.search(body) for body, _ in bodies)
@@ -748,29 +735,44 @@ def _has_expandable_rbw_substitution(command: str, _depth: int = 0) -> bool:
             line_single = in_single
             line_double = in_double
             continue
-        if ch == "\\" and not in_single and index + 1 < length:
-            index += 2
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            index += 1
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            index += 1
-            continue
+        if in_heredoc:
+            # In unquoted heredoc bodies, quotes are literal and only $, `, \, and newline escape.
+            if ch == "\\" and index + 1 < length and command[index + 1] in ("$", "`", "\\", "\n"):
+                index += 2
+                continue
+        else:
+            if ch == "\\" and not in_single and index + 1 < length:
+                index += 2
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+                index += 1
+                continue
+            if ch == '"' and not in_single:
+                in_double = not in_double
+                index += 1
+                continue
         if not in_single and command.startswith("$(", index):
             end = _find_dollar_paren_end(command, index + 2)
             if end is None:
                 return bool(_RBW_WORD_RE.search(command[index + 2:]))
             inner = command[index + 2:end]
-            stripped_inner = vcs_guard._strip_heredocs(inner)
-            if stripped_inner is None:
+            extracted = vcs_guard._extract_heredocs(inner)
+            if extracted is None:
                 if _RBW_WORD_RE.search(inner):
                     return True
-            elif _RBW_WORD_RE.search(stripped_inner) or _has_expandable_rbw_substitution(inner, _depth + 1):
-                return True
+            else:
+                stripped_inner, inner_bodies = extracted
+                if _RBW_WORD_RE.search(stripped_inner) or any(
+                    not is_quoted and _has_expandable_rbw_substitution(body, _depth + 1, in_heredoc=True)
+                    for body, is_quoted in inner_bodies
+                ):
+                    return True
             index = end + 1
+            if not in_heredoc and "\n" in inner:
+                line_start = index
+                line_single = in_single
+                line_double = in_double
             continue
         if not in_single and ch == "`":
             end = index + 1
@@ -783,9 +785,14 @@ def _has_expandable_rbw_substitution(command: str, _depth: int = 0) -> bool:
                 end += 1
             if end >= length:
                 return bool(_RBW_WORD_RE.search(command[index + 1:]))
-            if _RBW_WORD_RE.search(command[index + 1:end]):
+            inner_bt = command[index + 1:end]
+            if _RBW_WORD_RE.search(inner_bt):
                 return True
             index = end + 1
+            if not in_heredoc and "\n" in inner_bt:
+                line_start = index
+                line_single = in_single
+                line_double = in_double
             continue
         index += 1
     return False
@@ -1010,6 +1017,8 @@ def _expand_requires(manifests: dict[str, AppManifest], targets: Iterable[tuple[
         visited_apps.add(app_id)
 
     for app_id, account_id in targets:
+        if not _has_valid_requires(manifests, app_id):
+            continue
         add_target((app_id, account_id))
         add_deps(app_id)
     return ordered
@@ -1136,7 +1145,7 @@ def _check_private_reg_fd(fd: int) -> os.stat_result:
 @contextmanager
 def open_private_dir(root: Path, *parts: str, create: bool = True, tighten_from: int = 1) -> Iterator[int]:
     """Open ``root/parts...`` step-by-step using ``dir_fd`` and ``O_NOFOLLOW``, enforcing ownership and 0700."""
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
     current_fd = os.open(root, flags)
     try:
         _check_private_dir_fd(current_fd, tighten=tighten_from <= 0)
@@ -1164,7 +1173,7 @@ def open_private_dir(root: Path, *parts: str, create: bool = True, tighten_from:
 @contextmanager
 def locked_file(dir_fd: int, name: str, *, timeout: float = LOCK_TIMEOUT_SECONDS) -> Iterator[int]:
     """Acquire a non-blocking exclusive flock on ``name`` (never unlinked) with a bounded retry deadline."""
-    fd = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    fd = os.open(name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dir_fd)
     locked = False
     try:
         _check_private_reg_fd(fd)
@@ -1191,7 +1200,7 @@ def locked_file(dir_fd: int, name: str, *, timeout: float = LOCK_TIMEOUT_SECONDS
 def read_private_dir_json(dir_fd: int, name: str) -> dict | None:
     """Read a private regular JSON object relative to ``dir_fd`` without following symlinks."""
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
     try:
@@ -1278,7 +1287,7 @@ def _append_log(root: Path, row: dict) -> None:
                         os.replace(LOG_FILE, LOG_BACKUP, src_dir_fd=state_fd, dst_dir_fd=state_fd)
                 except FileNotFoundError:
                     pass
-                fd = os.open(LOG_FILE, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=state_fd)
+                fd = os.open(LOG_FILE, os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=state_fd)
                 try:
                     _check_private_reg_fd(fd)
                     line = (json.dumps(row, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
@@ -1308,7 +1317,7 @@ def _log_row(provider: str, event: str, session_key: str | None, decision: Route
 
 @contextmanager
 def _open_child_private_dir(parent_fd: int, name: str, *, create: bool, tighten: bool = True) -> Iterator[int]:
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         child_fd = os.open(name, flags, dir_fd=parent_fd)
     except FileNotFoundError:

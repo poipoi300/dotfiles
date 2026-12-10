@@ -288,6 +288,26 @@ class SyncTests(unittest.TestCase):
             launch.sync_generated_adapters(self.home)
         self.assertEqual((stdout2.getvalue(), stderr2.getvalue()), ("", ""))
 
+    def test_startup_hook_sync_succeeds_without_optional_app_router(self):
+        import shutil
+        from io import StringIO
+        for name in ("roles", "hooks"):
+            shutil.copytree(MODULE.parent / name, self.home / ".agents" / name,
+                            ignore=shutil.ignore_patterns("archive", "state", "backups", "*-state.json", "__pycache__"))
+        (self.home / ".agents/hooks/app_router.py").unlink()
+        launch = self.load_launch()
+        with mock.patch.dict(sys.modules), \
+             mock.patch.object(sys, "path", [p for p in sys.path if not p.endswith("/hooks")]), \
+             mock.patch("sys.stdout", new_callable=StringIO) as stdout, \
+             mock.patch("sys.stderr", new_callable=StringIO) as stderr:
+            sys.modules.pop("app_router", None)
+            launch.sync_generated_adapters(self.home)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertNotIn("not refreshed", stderr.getvalue())
+        codex_hooks = json.loads((self.home / ".codex/hooks.json").read_text())["hooks"]
+        self.assertIn("SessionStart", codex_hooks)
+        self.assertNotIn("UserPromptSubmit", codex_hooks)
+
     def test_startup_adapter_failure_is_reported_on_stderr_and_not_fatal(self):
         from io import StringIO
         launch = self.load_launch()

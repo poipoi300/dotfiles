@@ -1077,37 +1077,80 @@ def _track_gh_repo(raw: list[str], argv: list[str], current: object) -> object:
 _HEREDOC = re.compile(r"<<-?[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|([A-Za-z0-9_]+))")
 
 
-def _strip_heredocs(command: str) -> str | None:
-    """Remove heredoc bodies. None when a delimiter never closes, which the guard allows."""
-    lines = command.split("\n")
+def _consume_heredocs(
+    text: str, index: int, queue: list[tuple[str, bool, bool]],
+) -> tuple[int, list[tuple[str, bool]], bool]:
+    """Advance ``index`` past queued heredoc bodies starting after a newline."""
+    length = len(text)
+    bodies: list[tuple[str, bool]] = []
+    for word, strip_tabs, is_quoted in queue:
+        body_start = index
+        closed = False
+        while index <= length:
+            nl = text.find("\n", index)
+            end = length if nl == -1 else nl
+            body_line = text[index:end]
+            candidate = body_line.lstrip("\t") if strip_tabs else body_line
+            next_index = length if nl == -1 else nl + 1
+            if candidate == word:
+                bodies.append((text[body_start:index], is_quoted))
+                index = next_index
+                closed = True
+                break
+            if nl == -1:
+                bodies.append((text[body_start:length], is_quoted))
+                return length, bodies, False
+            index = next_index
+        if not closed:
+            bodies.append((text[body_start:length], is_quoted))
+            return length, bodies, False
+    return index, bodies, True
+
+
+def _extract_heredocs(command: str) -> tuple[str, list[tuple[str, bool]]] | None:
+    """Remove heredoc bodies and return ``(stripped, [(body, is_quoted), ...])`` or None."""
     kept: list[str] = []
+    bodies: list[tuple[str, bool]] = []
     index = 0
-    while index < len(lines):
-        operators = _heredoc_operators(lines[index])
+    length = len(command)
+    while index <= length:
+        nl = command.find("\n", index)
+        end = length if nl == -1 else nl
+        line = command[index:end]
+        operators = _heredoc_operators(line)
         if operators is None:
             return None
-        kept.append(lines[index])
-        index += 1
-        for word, strip_tabs in operators:
-            closed = False
-            while index < len(lines):
-                body = lines[index]
-                index += 1
-                candidate = body.lstrip("\t") if strip_tabs else body
-                if candidate == word:
-                    closed = True
-                    break
+        kept.append(line)
+        if nl == -1:
+            if operators:
+                return None
+            break
+        index = nl + 1
+        if operators:
+            index, consumed, closed = _consume_heredocs(command, index, operators)
             if not closed:
                 return None
-    return "\n".join(kept)
+            bodies.extend(consumed)
+            if index == length and not command.endswith("\n"):
+                break
+    return "\n".join(kept), bodies
 
 
-def _heredoc_operators(line: str) -> list[tuple[str, bool]] | None:
-    """Heredoc words on ``line``, outside quotes. None when a ``<<`` is not one we can delimit."""
-    operators: list[tuple[str, bool]] = []
+def _strip_heredocs(command: str) -> str | None:
+    """Remove heredoc bodies. None when a delimiter never closes, which the guard allows."""
+    extracted = _extract_heredocs(command)
+    return None if extracted is None else extracted[0]
+
+
+def _heredoc_operators(
+    line: str, *, in_single: bool = False, in_double: bool = False,
+) -> list[tuple[str, bool, bool]] | None:
+    """Heredoc ``(word, strip_tabs, is_quoted)`` tuples on ``line``, outside quotes.
+
+    Returns None when a ``<<`` is not one we can delimit.
+    """
+    operators: list[tuple[str, bool, bool]] = []
     index = 0
-    in_single = False
-    in_double = False
     while index < len(line):
         character = line[index]
         if in_single:
@@ -1141,8 +1184,9 @@ def _heredoc_operators(line: str) -> list[tuple[str, bool]] | None:
             match = _HEREDOC.match(line, index)
             if match is None:
                 return None
+            is_quoted = match.group(1) is not None or match.group(2) is not None
             word = match.group(1) or match.group(2) or match.group(3)
-            operators.append((word, line.startswith("<<-", index)))
+            operators.append((word, line.startswith("<<-", index), is_quoted))
             index = match.end()
             continue
         index += 1

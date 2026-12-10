@@ -28,9 +28,30 @@ class VaultwardenHelperTests(unittest.TestCase):
             self.assertEqual(vw.status(), {"ok": True, "installed": True, "unlocked": False})
             self.assertEqual(run.call_args.args[0], ["rbw", "unlocked"])
             self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            self.assertTrue(run.call_args.kwargs["start_new_session"])
         with mock.patch.object(vw.shutil, "which", return_value="/usr/bin/rbw"), \
              mock.patch.object(vw.subprocess, "run", return_value=_completed(0)):
             self.assertEqual(vw.status(), {"ok": True, "installed": True, "unlocked": True})
+
+    def test_run_rbw_strips_prompt_env_and_pins_invalid_wayland_socket(self):
+        fake_env = {
+            "PATH": "/usr/bin",
+            "XDG_RUNTIME_DIR": "/run/user/1000",
+            "DISPLAY": ":0",
+            "WAYLAND_DISPLAY": "wayland-1",
+            "XDG_SESSION_TYPE": "wayland",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+            "RBW_TTY": "/dev/pts/0",
+            "TERM": "xterm-256color",
+        }
+        with mock.patch.dict(os.environ, fake_env, clear=True), \
+             mock.patch.object(vw.subprocess, "run", return_value=_completed(0)) as run:
+            vw._run_rbw(["unlocked"])
+        child_env = run.call_args.kwargs["env"]
+        self.assertEqual(child_env["XDG_RUNTIME_DIR"], "/run/user/1000")
+        self.assertEqual(child_env["WAYLAND_DISPLAY"], "/dev/null")
+        for removed in ("DISPLAY", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS", "RBW_TTY", "TERM"):
+            self.assertNotIn(removed, child_env)
 
     def test_find_omits_user_by_default_preserves_tabs_in_name_and_counts_malformed(self):
         stdout = (

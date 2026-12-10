@@ -569,6 +569,105 @@ class SessionStateAndDispatchTests(unittest.TestCase):
                 register.main(["ack-codex-trust", "--sha", sha_b])
             self.assertIsNone(register.unacked_codex_hooks_sha(self.home))
 
+    def test_unquoted_heredoc_literal_quotes_do_not_hide_rbw_substitution(self):
+        # Single quotes and apostrophes are literal inside unquoted heredoc bodies.
+        for command in (
+            "cat <<EOF\n'$(rbw get item)'\nEOF\n",
+            "cat <<EOF\ndon't run $(rbw get item)\nEOF\n",
+            "cat <<EOF\n'`rbw get item`'\nEOF\n",
+            "cat <<EOF\n\\\\$(rbw get item)\nEOF\n",
+            'echo "$(echo ok\n)" <<EOF\n\'$(rbw get item)\'\nEOF\n',
+        ):
+            with self.subTest(command=command):
+                self.assertIsNotNone(app_router.guard_secret_command({"tool_name": "Bash", "tool_input": {"command": command}}))
+        for safe in (
+            "cat <<'EOF'\n'$(rbw get item)'\nEOF\n",
+            'cat <<"EOF"\n\'$(rbw get item)\'\nEOF\n',
+            "cat <<EOF\n\\$(rbw get item)\nEOF\n",
+            "cat <<EOF\n'$(cat <<'INNER'\nrbw get item\nINNER\n)'\nEOF\n",
+        ):
+            with self.subTest(safe=safe):
+                self.assertIsNone(app_router.guard_secret_command({"tool_name": "Bash", "tool_input": {"command": safe}}))
+
+    def test_fifo_private_entries_fail_without_blocking(self):
+        state = self.root / "hooks/state"
+        sessions = state / app_router.SESSIONS_DIR
+        sessions.mkdir(parents=True)
+        os.chmod(state, 0o700)
+        os.chmod(sessions, 0o700)
+        codex_hooks = self.home / ".codex/hooks.json"
+        _write(codex_hooks, '{"hooks": {}}')
+        os.mkfifo(state / register.CODEX_TRUST_ACK_FILE, 0o600)
+        expected_sha = hashlib.sha256(codex_hooks.read_bytes()).hexdigest()
+        self.assertEqual(register.unacked_codex_hooks_sha(self.home), expected_sha)
+
+        key = app_router._session_hash("claude", {"session_id": "s-fifo"})
+        assert key is not None
+        os.mkfifo(sessions / f"{key}.json", 0o600)
+        route = app_router.route_tool("claude", {"session_id": "s-fifo", "tool_name": "Bash", "tool_input": {"command": "rbw unlocked"}}, self.root)
+        self.assertFalse(route.should_deny)
+
+        (state / app_router.LOG_FILE).unlink(missing_ok=True)
+        os.mkfifo(state / app_router.LOG_FILE, 0o600)
+        app_router._append_log(self.root, {"schema_version": 1})
+
+        os.mkfifo(state / "fifo.lock", 0o600)
+        with app_router.open_private_dir(self.root, "hooks", "state", create=False, tighten_from=2) as sfd:
+            with self.assertRaises(OSError):
+                with app_router.locked_file(sfd, "fifo.lock"):
+                    pass
+
+    def test_symlinked_app_and_accounts_dirs_rejected_while_file_symlinks_load(self):
+        outside = self.home / "outside"
+        _write(outside / "APP.md", '+++\nid = "linked"\ndescription = "Linked"\n+++\nBody\n')
+        (self.root / "apps/linked").symlink_to(outside)
+        with self.assertRaises(app_router.ManifestError):
+            app_router.validate_all(self.root / "apps")
+        self.assertNotIn("linked", app_router.load_manifests(self.root / "apps"))
+        (self.root / "apps/linked").unlink()
+
+        (self.root / "apps/vaultwarden/accounts").symlink_to(self.root / "apps/omnivox/accounts")
+        with self.assertRaises(app_router.ManifestError):
+            app_router.validate_all(self.root / "apps")
+        self.assertNotIn("vaultwarden", app_router.load_manifests(self.root / "apps"))
+        (self.root / "apps/vaultwarden/accounts").unlink()
+
+        # Arcus-style per-file manifest and account symlinks remain valid.
+        _write(outside / "acct.toml", 'id = "main"\nlabel = "Main"\nurl = "https://main.example.invalid"\n')
+        real_app = self.root / "apps/filelinked"
+        (real_app / "accounts").mkdir(parents=True)
+        _write(outside / "fl.md", '+++\nid = "filelinked"\ndescription = "File linked"\n+++\nBody\n')
+        (real_app / "APP.md").symlink_to(outside / "fl.md")
+        (real_app / "accounts/main.toml").symlink_to(outside / "acct.toml")
+        loaded = app_router.validate_all(self.root / "apps")
+        self.assertIn("main", loaded["filelinked"].accounts)
+
+    def test_malformed_bracketed_url_raises_manifest_error_without_breaking_routing(self):
+        with self.assertRaises(app_router.ManifestError):
+            app_router.normalize_url_host("https://[::1")
+        _write(self.root / "apps/broken/APP.md", '+++\nid = "broken"\ndescription = "Broken"\n+++\nBody\n')
+        _write(self.root / "apps/broken/accounts/bad.toml", 'id = "bad"\nlabel = "Bad"\nurl = "https://[::1"\n')
+        loaded = app_router.load_manifests(self.root / "apps")
+        self.assertNotIn("broken", loaded)
+        self.assertIn("omnivox", loaded)
+        injected = app_router.route_prompt(
+            "claude",
+            {"session_id": "s-bad-url", "prompt": "check https://[::1 and omnivox", "cwd": str(self.home)},
+            self.root,
+        )
+        self.assertIn("App `omnivox`", injected)
+
+    def test_live_routing_excludes_apps_with_missing_or_cyclic_requires(self):
+        shutil.rmtree(self.root / "apps/vaultwarden")
+        _write(self.root / "apps/cyc-a/APP.md", '+++\nid = "cyc-a"\ndescription = "A"\nrequires = ["cyc-b"]\n[triggers]\nexact = ["cyca"]\n+++\nA\n')
+        _write(self.root / "apps/cyc-b/APP.md", '+++\nid = "cyc-b"\ndescription = "B"\nrequires = ["cyc-a"]\n[triggers]\nexact = ["cycb"]\n+++\nB\n')
+        _write(self.root / "apps/solo/APP.md", '+++\nid = "solo"\ndescription = "Solo"\n[triggers]\nexact = ["soloapp"]\n+++\nSolo\n')
+        loaded = app_router.load_manifests(self.root / "apps")
+        self.assertEqual(list(loaded), ["solo"])
+        self.assertEqual(app_router.route_prompt("claude", {"session_id": "s-dep", "prompt": "open omnivox", "cwd": str(self.home)}, self.root), "")
+        self.assertEqual(app_router.route_prompt("claude", {"session_id": "s-dep", "prompt": "open cyca", "cwd": str(self.home)}, self.root), "")
+        self.assertIn("App `solo`", app_router.route_prompt("claude", {"session_id": "s-dep", "prompt": "open soloapp", "cwd": str(self.home)}, self.root))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,10 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import app_router
+try:
+    import app_router
+except ImportError:
+    app_router = None  # type: ignore[assignment]
 import model_guard
 from sync import SyncError, provider_enabled, sync_lock
 
@@ -89,17 +92,19 @@ def handlers(home: Path, provider: str) -> dict:
                                             "mcp_t3-code_t3_thread_send",
                                             "mcp_t3-code_t3_thread_configure",
                                             "mcp_t3-code_t3_thread_transfer",
-                                            *app_router.ANTIGRAVITY_BROWSER_TOOL_MAP.keys())],
+                                            *(app_router.ANTIGRAVITY_BROWSER_TOOL_MAP.keys() if app_router is not None else ()))],
                 "SessionStart": [{**handler, "timeout": 20}],
                 "PreInvocation": [{**handler, "timeout": 20}]}
     result = {}
-    for event, matcher, timeout in (
+    events = [
         ("SessionStart", None, 20),
-        ("UserPromptSubmit", None, 5),
         ("PostToolUse", "^(Edit|Write|apply_patch)$", 5),
         ("PostToolUse", "^Bash$", 5),
         ("Stop", None, 30),
-    ):
+    ]
+    if app_router is not None:
+        events.insert(1, ("UserPromptSubmit", None, 5))
+    for event, matcher, timeout in events:
         group = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
         if matcher:
             group["matcher"] = matcher
@@ -109,9 +114,11 @@ def handlers(home: Path, provider: str) -> dict:
         {"type": "command", "command": command, "timeout": 5},
     ]}, {"matcher": model_guard.MATCHER, "hooks": [
         {"type": "command", "command": command, "timeout": 20},
-    ]}, {"matcher": app_router.BROWSER_TOOL_MATCHER, "hooks": [
-        {"type": "command", "command": command, "timeout": 5},
     ]}]
+    if app_router is not None:
+        result["PreToolUse"].append({"matcher": app_router.BROWSER_TOOL_MATCHER, "hooks": [
+            {"type": "command", "command": command, "timeout": 5},
+        ]})
     return result
 
 
@@ -314,6 +321,8 @@ def unacked_codex_hooks_sha(home: Path) -> str | None:
     current = _codex_hooks_sha256(home)
     if current is None:
         return None
+    if app_router is None:
+        return current
     try:
         with app_router.open_private_dir(home / ".agents", "hooks", "state", create=False, tighten_from=2) as state_fd:
             ack = app_router.read_private_dir_json(state_fd, CODEX_TRUST_ACK_FILE)
@@ -348,6 +357,8 @@ def ack_codex_trust(home: Path, expected_sha: str) -> bool:
     if not _SHA256_RE.fullmatch(normalized):
         return False
     with sync_lock(home):
+        if app_router is None:
+            raise OSError("app_router module is unavailable")
         current = _codex_hooks_sha256(home)
         if current != normalized:
             return False

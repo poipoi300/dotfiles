@@ -5,12 +5,37 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
 from typing import NoReturn
 
 DEFAULT_TIMEOUT_SECONDS = 15
+# Mirrors rbw 1.15.0's protocol::ENVIRONMENT_VARIABLES plus RBW_TTY so rbw-agent receives no
+# TTY, display, or DBus session handle if a read races with auto-lock and reaches pinentry.
+_RBW_PROMPT_ENV_VARS = (
+    "RBW_TTY",
+    "TERM",
+    "DISPLAY",
+    "XAUTHORITY",
+    "XMODIFIERS",
+    "WAYLAND_DISPLAY",
+    "XDG_SESSION_TYPE",
+    "QT_QPA_PLATFORM",
+    "GTK_IM_MODULE",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "QT_IM_MODULE",
+    "PINENTRY_USER_DATA",
+    "PINENTRY_GEOM_HINT",
+)
+
+
+def _non_interactive_env() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key not in _RBW_PROMPT_ENV_VARS}
+    # Pin an invalid absolute socket path so a direct Wayland pinentry cannot default to wayland-0.
+    env["WAYLAND_DISPLAY"] = "/dev/null"
+    return env
 
 
 class VaultError(Exception):
@@ -42,6 +67,8 @@ def _run_rbw(args: list[str], *, timeout: int = DEFAULT_TIMEOUT_SECONDS) -> subp
             capture_output=True,
             text=True,
             encoding="utf-8",
+            env=_non_interactive_env(),
+            start_new_session=True,
             check=False,
             timeout=timeout,
         )
@@ -73,8 +100,9 @@ def find(query: str, *, folder: str | None = None, include_user: bool = False) -
     if _run_rbw(["unlocked"]).returncode != 0:
         raise VaultError("vault_locked", "Vault is locked; run `rbw unlock` in your own terminal.")
     fields = ("id", "type", "folder", "user", "name") if include_user else ("id", "type", "folder", "name")
-    # The unlocked check and list call are separate invocations; capture stderr and return a fixed
-    # error if the vault locks between them.
+    # rbw 1.15.0 exposes no non-unlocking list CLI flag; unlocked checks lock state without
+    # starting rbw-agent, and _non_interactive_env() + start_new_session strip forwarded TTY,
+    # display, and DBus variables so pinentry fails fast if auto-lock races right before list.
     result = _run_rbw(["list", "--fields", ",".join(fields)])
     if result.returncode != 0:
         raise VaultError("vault_error", "rbw list failed (the vault may have locked).")
