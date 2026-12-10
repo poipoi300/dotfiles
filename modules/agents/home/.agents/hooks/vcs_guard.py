@@ -1101,8 +1101,53 @@ def _find_backtick_end(text: str, start: int) -> int | None:
     return None
 
 
-def _is_comment_start(text: str, index: int, boundary: int = 0) -> bool:
-    return text[index] == "#" and (index == boundary or text[index - 1] in " \t;|&(\n")
+_WORD_BREAKS = frozenset(" \t\n;|&()")
+
+
+def _find_arith_end(text: str, start: int) -> int | None:
+    """Given ``start`` just after ``$((`` or ``((``, return the closing second ``)`` index or None."""
+    depth = 0
+    index = start
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if ch == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if text.startswith("$(", index):
+            scanned = _scan_dollar_expansion(text, index)
+            if scanned is None:
+                return None
+            index = scanned[1] + 1
+            continue
+        if ch == "`":
+            end = _find_backtick_end(text, index + 1)
+            if end is None:
+                return None
+            index = end + 1
+            continue
+        if ch == "(":
+            depth += 1
+            index += 1
+            continue
+        if ch == ")":
+            if depth == 0:
+                return index + 1 if index + 1 < length and text[index + 1] == ")" else None
+            depth -= 1
+            index += 1
+            continue
+        index += 1
+    return None
+
+
+def _scan_dollar_expansion(text: str, index: int) -> tuple[bool, int] | None:
+    """Scan ``$((...))`` or ``$(...)`` starting at ``$``; return ``(is_arith, end_index)`` or None."""
+    if text.startswith("$((", index):
+        arith_end = _find_arith_end(text, index + 3)
+        if arith_end is not None:
+            return True, arith_end
+    sub_end = _find_dollar_paren_end(text, index + 2)
+    return None if sub_end is None else (False, sub_end)
 
 
 def _consume_heredocs(
@@ -1142,6 +1187,7 @@ def _find_dollar_paren_end(text: str, start: int) -> int | None:
     length = len(text)
     in_single = False
     in_double = False
+    at_word_start = True
     pending_queue: list[tuple[str, bool, bool]] = []
     while index < length:
         ch = text[index]
@@ -1155,10 +1201,10 @@ def _find_dollar_paren_end(text: str, start: int) -> int | None:
                 index += 2
                 continue
             if text.startswith("$(", index):
-                inner_end = _find_dollar_paren_end(text, index + 2)
-                if inner_end is None:
+                scanned = _scan_dollar_expansion(text, index)
+                if scanned is None:
                     return None
-                index = inner_end + 1
+                index = scanned[1] + 1
                 continue
             if ch == "`":
                 inner_end = _find_backtick_end(text, index + 1)
@@ -1170,44 +1216,59 @@ def _find_dollar_paren_end(text: str, start: int) -> int | None:
                 in_double = False
             index += 1
             continue
-        if _is_comment_start(text, index, start):
+        if ch == "#" and at_word_start:
             nl = text.find("\n", index)
             index = length if nl == -1 else nl
             continue
         if ch == "\\" and index + 1 < length:
+            if text[index + 1] != "\n":
+                at_word_start = False
             index += 2
             continue
         if ch == "'":
             in_single = True
+            at_word_start = False
             index += 1
             continue
         if ch == '"':
             in_double = True
+            at_word_start = False
             index += 1
             continue
         if text.startswith("$(", index):
-            inner_end = _find_dollar_paren_end(text, index + 2)
-            if inner_end is None:
+            scanned = _scan_dollar_expansion(text, index)
+            if scanned is None:
                 return None
-            index = inner_end + 1
+            at_word_start = False
+            index = scanned[1] + 1
             continue
+        if at_word_start and text.startswith("((", index):
+            arith_end = _find_arith_end(text, index + 2)
+            if arith_end is not None:
+                at_word_start = False
+                index = arith_end + 1
+                continue
         if ch == "(":
             depth += 1
+            at_word_start = True
             index += 1
             continue
         if ch == ")":
             depth -= 1
             if depth == 0:
                 return None if pending_queue else index
+            at_word_start = True
             index += 1
             continue
         if ch == "`":
             inner_end = _find_backtick_end(text, index + 1)
             if inner_end is None:
                 return None
+            at_word_start = False
             index = inner_end + 1
             continue
         if text.startswith("<<", index):
+            at_word_start = False
             if text.startswith("<<<", index):
                 index += 3
                 continue
@@ -1220,9 +1281,11 @@ def _find_dollar_paren_end(text: str, start: int) -> int | None:
         if ch == "\n" and depth == 1 and pending_queue:
             index, _, closed = _consume_heredocs(text, index + 1, pending_queue)
             pending_queue.clear()
+            at_word_start = True
             if not closed:
                 return None
             continue
+        at_word_start = ch in _WORD_BREAKS
         index += 1
     return None
 
@@ -1239,6 +1302,7 @@ def _extract_heredocs(command: str) -> tuple[str, list[tuple[str, bool]]] | None
     length = len(command)
     in_single = False
     in_double = False
+    at_word_start = True
     while index < length:
         ch = command[index]
         if in_single:
@@ -1253,9 +1317,10 @@ def _extract_heredocs(command: str) -> tuple[str, list[tuple[str, bool]]] | None
                 index += 2
                 continue
             if command.startswith("$(", index):
-                end = _find_dollar_paren_end(command, index + 2)
-                if end is None:
+                scanned = _scan_dollar_expansion(command, index)
+                if scanned is None:
                     return None
+                end = scanned[1]
                 kept.append(command[index:end + 1])
                 index = end + 1
                 continue
@@ -1271,41 +1336,56 @@ def _extract_heredocs(command: str) -> tuple[str, list[tuple[str, bool]]] | None
             kept.append(ch)
             index += 1
             continue
-        if _is_comment_start(command, index):
+        if ch == "#" and at_word_start:
             nl = command.find("\n", index)
             stop = length if nl == -1 else nl
             kept.append(command[index:stop])
             index = stop
             continue
         if ch == "\\" and index + 1 < length:
+            if command[index + 1] != "\n":
+                at_word_start = False
             kept.append(command[index:index + 2])
             index += 2
             continue
         if ch == "'":
             in_single = True
+            at_word_start = False
             kept.append(ch)
             index += 1
             continue
         if ch == '"':
             in_double = True
+            at_word_start = False
             kept.append(ch)
             index += 1
             continue
         if command.startswith("$(", index):
-            end = _find_dollar_paren_end(command, index + 2)
-            if end is None:
+            scanned = _scan_dollar_expansion(command, index)
+            if scanned is None:
                 return None
+            end = scanned[1]
+            at_word_start = False
             kept.append(command[index:end + 1])
             index = end + 1
             continue
+        if at_word_start and command.startswith("((", index):
+            arith_end = _find_arith_end(command, index + 2)
+            if arith_end is not None:
+                at_word_start = False
+                kept.append(command[index:arith_end + 1])
+                index = arith_end + 1
+                continue
         if ch == "`":
             end = _find_backtick_end(command, index + 1)
             if end is None:
                 return None
+            at_word_start = False
             kept.append(command[index:end + 1])
             index = end + 1
             continue
         if command.startswith("<<", index):
+            at_word_start = False
             if command.startswith("<<<", index):
                 kept.append("<<<")
                 index += 3
@@ -1321,6 +1401,7 @@ def _extract_heredocs(command: str) -> tuple[str, list[tuple[str, bool]]] | None
         if ch == "\n" and pending_queue:
             next_index, consumed, closed = _consume_heredocs(command, index + 1, pending_queue)
             pending_queue.clear()
+            at_word_start = True
             if not closed:
                 return None
             bodies.extend(consumed)
@@ -1328,6 +1409,7 @@ def _extract_heredocs(command: str) -> tuple[str, list[tuple[str, bool]]] | None
                 kept.append("\n")
             index = next_index
             continue
+        at_word_start = ch in _WORD_BREAKS
         kept.append(ch)
         index += 1
     if pending_queue:

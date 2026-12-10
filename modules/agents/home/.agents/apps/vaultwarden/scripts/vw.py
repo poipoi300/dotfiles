@@ -34,12 +34,11 @@ class _SilentArgumentParser(argparse.ArgumentParser):
 
 
 def _run_rbw_unlocked(*, timeout: int = DEFAULT_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:
-    # Leave the process environment untouched: rbw-agent stores every request's forwarded
-    # environment as last_environment for SSH prompts (doy/rbw 1.15.0 agent.rs).
+    # Leave stdin and the process environment untouched: rbw unlocked never reads stdin or prompts,
+    # and rbw-agent stores ttyname(stdin) plus forwarded env as last_environment for SSH prompts.
     try:
         return subprocess.run(
             ["rbw", "unlocked"],
-            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",

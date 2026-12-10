@@ -597,9 +597,28 @@ class SessionStateAndDispatchTests(unittest.TestCase):
             'cat <<\'EOF\' "line1\nline2"\n$(rbw get item)\nEOF\n',
             'echo "$(echo ok\n)" <<\'EOF\'\n$(rbw get item)\nEOF\n',
             'cat <<\'OUTER\' "$(cat <<\'INNER\'\n$(rbw get item)\nINNER\n)"\n$(rbw get item)\nOUTER\n',
+            'echo "rbw $((1 << 2))"',
+            "cat foo\\ #tag <<'EOF'\nrbw get item\nEOF\n",
+            "cat foo\\\n#tag <<'EOF'\nrbw get item\nEOF\n",
+            "echo ok # <<EOF\necho rbw\n",
+            "echo ok \\\n# <<EOF\necho rbw\n",
         ):
             with self.subTest(safe=safe):
                 self.assertIsNone(app_router.guard_secret_command({"tool_name": "Bash", "tool_input": {"command": safe}}))
+        # Arithmetic shift inside $((...)) keeps vcs_guard parsing intact, while embedded substitutions stay denied.
+        self.assertIsNotNone(app_router.vcs_guard.parse_script('git log -1 --grep="$((1 << 2))"', self.home))
+        self.assertIsNotNone(app_router.vcs_guard._extract_heredocs('(( x = 1 << 2 )) && echo "rbw ok"'))
+        self.assertFalse(app_router._has_expandable_rbw_substitution('(( x = 1 << 2 )) && echo "rbw ok"'))
+        self.assertFalse(app_router._has_expandable_rbw_substitution("echo ok # $(rbw get item)\n"))
+        self.assertFalse(app_router._has_expandable_rbw_substitution("echo ok \\\n# $(rbw get item)\n"))
+        for denied_expr in (
+            'echo "$((1 + $(rbw get item)))"',
+            'echo $((rbw get item) && (echo ok))',
+            "echo foo\\ #$(rbw get item)\n",
+            "echo foo\\\n#$(rbw get item)\n",
+        ):
+            with self.subTest(denied_expr=denied_expr):
+                self.assertIsNotNone(app_router.guard_secret_command({"tool_name": "Bash", "tool_input": {"command": denied_expr}}))
 
     def test_fifo_private_entries_fail_without_blocking(self):
         state = self.root / "hooks/state"

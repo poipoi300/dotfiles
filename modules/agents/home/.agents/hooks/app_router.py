@@ -658,6 +658,7 @@ def _has_expandable_rbw_substitution(command: str, _depth: int = 0, *, in_heredo
     length = len(scanned)
     in_single = False
     in_double = False
+    at_word_start = True
     while index < length:
         ch = scanned[index]
         if in_heredoc:
@@ -666,37 +667,56 @@ def _has_expandable_rbw_substitution(command: str, _depth: int = 0, *, in_heredo
                 index += 2
                 continue
         else:
-            if not in_single and not in_double and vcs_guard._is_comment_start(scanned, index):
+            if not in_single and not in_double and ch == "#" and at_word_start:
                 nl = scanned.find("\n", index)
+                at_word_start = True
                 index = length if nl == -1 else nl + 1
                 continue
             if ch == "\\" and not in_single and index + 1 < length:
+                if not in_double and scanned[index + 1] != "\n":
+                    at_word_start = False
                 index += 2
                 continue
             if ch == "'" and not in_double:
                 in_single = not in_single
+                at_word_start = False
                 index += 1
                 continue
             if ch == '"' and not in_single:
                 in_double = not in_double
+                at_word_start = False
                 index += 1
                 continue
+            if not in_single and not in_double and at_word_start and scanned.startswith("((", index):
+                arith_end = vcs_guard._find_arith_end(scanned, index + 2)
+                if arith_end is not None:
+                    if _has_expandable_rbw_substitution(scanned[index + 2:arith_end - 1], _depth + 1, in_heredoc=True):
+                        return True
+                    at_word_start = False
+                    index = arith_end + 1
+                    continue
         if not in_single and scanned.startswith("$(", index):
-            end = vcs_guard._find_dollar_paren_end(scanned, index + 2)
-            if end is None:
+            exp = vcs_guard._scan_dollar_expansion(scanned, index)
+            if exp is None:
                 return bool(_RBW_WORD_RE.search(scanned[index + 2:]))
-            inner = scanned[index + 2:end]
-            inner_extracted = vcs_guard._extract_heredocs(inner)
-            if inner_extracted is None:
-                if _RBW_WORD_RE.search(inner):
+            is_arith, end = exp
+            if is_arith:
+                if _has_expandable_rbw_substitution(scanned[index + 3:end - 1], _depth + 1, in_heredoc=True):
                     return True
             else:
-                stripped_inner, inner_bodies = inner_extracted
-                if _RBW_WORD_RE.search(stripped_inner) or any(
-                    not is_quoted and _has_expandable_rbw_substitution(body, _depth + 1, in_heredoc=True)
-                    for body, is_quoted in inner_bodies
-                ):
-                    return True
+                inner = scanned[index + 2:end]
+                inner_extracted = vcs_guard._extract_heredocs(inner)
+                if inner_extracted is None:
+                    if _RBW_WORD_RE.search(inner):
+                        return True
+                else:
+                    stripped_inner, inner_bodies = inner_extracted
+                    if _RBW_WORD_RE.search(stripped_inner) or any(
+                        not is_quoted and _has_expandable_rbw_substitution(body, _depth + 1, in_heredoc=True)
+                        for body, is_quoted in inner_bodies
+                    ):
+                        return True
+            at_word_start = False
             index = end + 1
             continue
         if not in_single and ch == "`":
@@ -705,8 +725,11 @@ def _has_expandable_rbw_substitution(command: str, _depth: int = 0, *, in_heredo
                 return bool(_RBW_WORD_RE.search(scanned[index + 1:]))
             if _RBW_WORD_RE.search(scanned[index + 1:end]):
                 return True
+            at_word_start = False
             index = end + 1
             continue
+        if not in_heredoc and not in_single and not in_double:
+            at_word_start = ch in vcs_guard._WORD_BREAKS
         index += 1
     return False
 

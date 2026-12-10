@@ -27,7 +27,7 @@ class VaultwardenHelperTests(unittest.TestCase):
              mock.patch.object(vw.subprocess, "run", return_value=_completed(1)) as run:
             self.assertEqual(vw.status(), {"ok": True, "installed": True, "unlocked": False})
             self.assertEqual(run.call_args.args[0], ["rbw", "unlocked"])
-            self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            self.assertNotIn("stdin", run.call_args.kwargs)
             self.assertNotIn("env", run.call_args.kwargs)
             self.assertNotIn("start_new_session", run.call_args.kwargs)
         with mock.patch.object(vw.shutil, "which", return_value="/usr/bin/rbw"), \
