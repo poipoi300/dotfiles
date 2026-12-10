@@ -1077,6 +1077,34 @@ def _track_gh_repo(raw: list[str], argv: list[str], current: object) -> object:
 _HEREDOC = re.compile(r"<<-?[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|([A-Za-z0-9_]+))")
 
 
+def _match_heredoc_operator(text: str, index: int) -> tuple[tuple[str, bool, bool], int] | None:
+    """Match a ``<<`` or ``<<-`` heredoc delimiter at ``index``."""
+    match = _HEREDOC.match(text, index)
+    if match is None:
+        return None
+    is_quoted = match.group(1) is not None or match.group(2) is not None
+    word = match.group(1) or match.group(2) or match.group(3)
+    return (word, text.startswith("<<-", index), is_quoted), match.end()
+
+
+def _find_backtick_end(text: str, start: int) -> int | None:
+    """Given ``start`` just after an opening backtick, return the matching backtick index or None."""
+    index = start
+    length = len(text)
+    while index < length:
+        if text[index] == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if text[index] == "`":
+            return index
+        index += 1
+    return None
+
+
+def _is_comment_start(text: str, index: int, boundary: int = 0) -> bool:
+    return text[index] == "#" and (index == boundary or text[index - 1] in " \t;|&(\n")
+
+
 def _consume_heredocs(
     text: str, index: int, queue: list[tuple[str, bool, bool]],
 ) -> tuple[int, list[tuple[str, bool]], bool]:
@@ -1107,90 +1135,210 @@ def _consume_heredocs(
     return index, bodies, True
 
 
+def _find_dollar_paren_end(text: str, start: int) -> int | None:
+    """Given ``start`` just after ``$(``, return the index of its matching ``)`` or None."""
+    depth = 1
+    index = start
+    length = len(text)
+    in_single = False
+    in_double = False
+    pending_queue: list[tuple[str, bool, bool]] = []
+    while index < length:
+        ch = text[index]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            index += 1
+            continue
+        if in_double:
+            if ch == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if text.startswith("$(", index):
+                inner_end = _find_dollar_paren_end(text, index + 2)
+                if inner_end is None:
+                    return None
+                index = inner_end + 1
+                continue
+            if ch == "`":
+                inner_end = _find_backtick_end(text, index + 1)
+                if inner_end is None:
+                    return None
+                index = inner_end + 1
+                continue
+            if ch == '"':
+                in_double = False
+            index += 1
+            continue
+        if _is_comment_start(text, index, start):
+            nl = text.find("\n", index)
+            index = length if nl == -1 else nl
+            continue
+        if ch == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if ch == "'":
+            in_single = True
+            index += 1
+            continue
+        if ch == '"':
+            in_double = True
+            index += 1
+            continue
+        if text.startswith("$(", index):
+            inner_end = _find_dollar_paren_end(text, index + 2)
+            if inner_end is None:
+                return None
+            index = inner_end + 1
+            continue
+        if ch == "(":
+            depth += 1
+            index += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth == 0:
+                return None if pending_queue else index
+            index += 1
+            continue
+        if ch == "`":
+            inner_end = _find_backtick_end(text, index + 1)
+            if inner_end is None:
+                return None
+            index = inner_end + 1
+            continue
+        if text.startswith("<<", index):
+            if text.startswith("<<<", index):
+                index += 3
+                continue
+            matched = _match_heredoc_operator(text, index)
+            if matched is None:
+                return None
+            spec, index = matched
+            pending_queue.append(spec)
+            continue
+        if ch == "\n" and depth == 1 and pending_queue:
+            index, _, closed = _consume_heredocs(text, index + 1, pending_queue)
+            pending_queue.clear()
+            if not closed:
+                return None
+            continue
+        index += 1
+    return None
+
+
 def _extract_heredocs(command: str) -> tuple[str, list[tuple[str, bool]]] | None:
-    """Remove heredoc bodies and return ``(stripped, [(body, is_quoted), ...])`` or None."""
+    """Single-pass scan removing top-level heredoc bodies while preserving pending delimiters across substitutions.
+
+    Returns ``(stripped, [(body, is_quoted), ...])`` or None when a delimiter or substitution cannot be delimited.
+    """
     kept: list[str] = []
     bodies: list[tuple[str, bool]] = []
+    pending_queue: list[tuple[str, bool, bool]] = []
     index = 0
     length = len(command)
-    while index <= length:
-        nl = command.find("\n", index)
-        end = length if nl == -1 else nl
-        line = command[index:end]
-        operators = _heredoc_operators(line)
-        if operators is None:
-            return None
-        kept.append(line)
-        if nl == -1:
-            if operators:
+    in_single = False
+    in_double = False
+    while index < length:
+        ch = command[index]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            kept.append(ch)
+            index += 1
+            continue
+        if in_double:
+            if ch == "\\" and index + 1 < length:
+                kept.append(command[index:index + 2])
+                index += 2
+                continue
+            if command.startswith("$(", index):
+                end = _find_dollar_paren_end(command, index + 2)
+                if end is None:
+                    return None
+                kept.append(command[index:end + 1])
+                index = end + 1
+                continue
+            if ch == "`":
+                end = _find_backtick_end(command, index + 1)
+                if end is None:
+                    return None
+                kept.append(command[index:end + 1])
+                index = end + 1
+                continue
+            if ch == '"':
+                in_double = False
+            kept.append(ch)
+            index += 1
+            continue
+        if _is_comment_start(command, index):
+            nl = command.find("\n", index)
+            stop = length if nl == -1 else nl
+            kept.append(command[index:stop])
+            index = stop
+            continue
+        if ch == "\\" and index + 1 < length:
+            kept.append(command[index:index + 2])
+            index += 2
+            continue
+        if ch == "'":
+            in_single = True
+            kept.append(ch)
+            index += 1
+            continue
+        if ch == '"':
+            in_double = True
+            kept.append(ch)
+            index += 1
+            continue
+        if command.startswith("$(", index):
+            end = _find_dollar_paren_end(command, index + 2)
+            if end is None:
                 return None
-            break
-        index = nl + 1
-        if operators:
-            index, consumed, closed = _consume_heredocs(command, index, operators)
+            kept.append(command[index:end + 1])
+            index = end + 1
+            continue
+        if ch == "`":
+            end = _find_backtick_end(command, index + 1)
+            if end is None:
+                return None
+            kept.append(command[index:end + 1])
+            index = end + 1
+            continue
+        if command.startswith("<<", index):
+            if command.startswith("<<<", index):
+                kept.append("<<<")
+                index += 3
+                continue
+            matched = _match_heredoc_operator(command, index)
+            if matched is None:
+                return None
+            spec, end = matched
+            kept.append(command[index:end])
+            pending_queue.append(spec)
+            index = end
+            continue
+        if ch == "\n" and pending_queue:
+            next_index, consumed, closed = _consume_heredocs(command, index + 1, pending_queue)
+            pending_queue.clear()
             if not closed:
                 return None
             bodies.extend(consumed)
-            if index == length and not command.endswith("\n"):
-                break
-    return "\n".join(kept), bodies
+            if next_index < length or command.endswith("\n"):
+                kept.append("\n")
+            index = next_index
+            continue
+        kept.append(ch)
+        index += 1
+    if pending_queue:
+        return None
+    return "".join(kept), bodies
 
 
 def _strip_heredocs(command: str) -> str | None:
     """Remove heredoc bodies. None when a delimiter never closes, which the guard allows."""
     extracted = _extract_heredocs(command)
     return None if extracted is None else extracted[0]
-
-
-def _heredoc_operators(
-    line: str, *, in_single: bool = False, in_double: bool = False,
-) -> list[tuple[str, bool, bool]] | None:
-    """Heredoc ``(word, strip_tabs, is_quoted)`` tuples on ``line``, outside quotes.
-
-    Returns None when a ``<<`` is not one we can delimit.
-    """
-    operators: list[tuple[str, bool, bool]] = []
-    index = 0
-    while index < len(line):
-        character = line[index]
-        if in_single:
-            if character == "'":
-                in_single = False
-            index += 1
-            continue
-        if in_double:
-            if character == "\\" and index + 1 < len(line):
-                index += 2
-                continue
-            if character == '"':
-                in_double = False
-            index += 1
-            continue
-        if character == "'":
-            in_single = True
-            index += 1
-            continue
-        if character == '"':
-            in_double = True
-            index += 1
-            continue
-        if character == "\\" and index + 1 < len(line):
-            index += 2
-            continue
-        if character == "<" and index + 1 < len(line) and line[index + 1] == "<":
-            if index + 2 < len(line) and line[index + 2] == "<":
-                index += 3
-                continue
-            match = _HEREDOC.match(line, index)
-            if match is None:
-                return None
-            is_quoted = match.group(1) is not None or match.group(2) is not None
-            word = match.group(1) or match.group(2) or match.group(3)
-            operators.append((word, line.startswith("<<-", index), is_quoted))
-            index = match.end()
-            continue
-        index += 1
-    return operators
 
 
 def _normalize(argv: list[str]) -> list[str]:

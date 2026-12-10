@@ -77,9 +77,8 @@ _RBW_PROSE_ALLOW = frozenset({
 
 RBW_DENY_MESSAGE = (
     "Direct rbw command blocked by the cooperative secret-exposure guardrail. "
-    "Use `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py status` or `find` "
-    "for non-secret vault checks. Run `rbw config set`, `rbw login`, `rbw unlock`, "
-    "and `rbw sync` directly in your own terminal."
+    "Use `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py status` to check lock state. "
+    "Run `rbw config set`, `rbw login`, `rbw unlock`, `rbw sync`, and `rbw list` directly in your own terminal."
 )
 RETRY_SUFFIX = "App playbook injected for this session; follow it and retry the call if still needed."
 
@@ -185,19 +184,19 @@ def normalize_url_host(raw: str, *, require_https: bool = False) -> str:
         raw_host = parsed.hostname
         _ = parsed.port
     except ValueError:
-        raise ManifestError(f"Malformed URL: {raw!r}") from None
+        raise ManifestError("Malformed URL") from None
     if username is not None or password is not None:
         raise ManifestError("URL must not include credentials")
     scheme = parsed.scheme.lower()
     if require_https and scheme != "https":
-        raise ManifestError(f"URL must use https: {raw!r}")
+        raise ManifestError("URL must use https")
     if not require_https and scheme not in ("http", "https"):
-        raise ManifestError(f"Unsupported URL scheme: {raw!r}")
+        raise ManifestError("Unsupported URL scheme")
     if not raw_host:
-        raise ManifestError(f"URL is missing a hostname: {raw!r}")
+        raise ManifestError("URL is missing a hostname")
     host = raw_host.lower().rstrip(".")
     if not host:
-        raise ManifestError(f"URL hostname is empty: {raw!r}")
+        raise ManifestError("URL hostname is empty")
     return host
 
 
@@ -638,109 +637,39 @@ def _extract_browser_hosts(payload: dict) -> set[str]:
     return hosts
 
 
-def _find_dollar_paren_end(text: str, start: int) -> int | None:
-    """Given ``start`` just after ``$(``, return the index of its matching ``)`` or None."""
-    depth = 1
-    index = start
-    length = len(text)
-    in_single = False
-    in_double = False
-    line_start = start
-    line_single = False
-    line_double = False
-    pending_queue: list[tuple[str, bool, bool]] = []
-    while index < length:
-        ch = text[index]
-        if ch == "\n":
-            queue = vcs_guard._heredoc_operators(
-                text[line_start:index], in_single=line_single, in_double=line_double,
-            )
-            if queue is None:
-                return None
-            pending_queue.extend(queue)
-            index += 1
-            if not in_single and not in_double and pending_queue:
-                index, _, closed = vcs_guard._consume_heredocs(text, index, pending_queue)
-                pending_queue.clear()
-                if not closed:
-                    return None
-            line_start = index
-            line_single = in_single
-            line_double = in_double
-            continue
-        if ch == "\\" and not in_single and index + 1 < length:
-            index += 2
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            index += 1
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            index += 1
-            continue
-        if not in_single and not in_double:
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    return index
-        elif in_double and text.startswith("$(", index):
-            inner_end = _find_dollar_paren_end(text, index + 2)
-            if inner_end is None:
-                return None
-            crossed_newline = "\n" in text[index + 2:inner_end]
-            index = inner_end + 1
-            if crossed_newline:
-                line_start = index
-                line_single = in_single
-                line_double = in_double
-            continue
-        index += 1
-    return None
-
-
 def _has_expandable_rbw_substitution(command: str, _depth: int = 0, *, in_heredoc: bool = False) -> bool:
     """True when an expandable ``$(...)`` or backtick substitution references ``rbw``."""
     if _depth > 4:
         return bool(_RBW_WORD_RE.search(command))
+    if in_heredoc:
+        scanned = command
+    else:
+        extracted = vcs_guard._extract_heredocs(command)
+        if extracted is None:
+            return bool(_RBW_WORD_RE.search(command))
+        scanned, bodies = extracted
+        if any(
+            not is_quoted and _has_expandable_rbw_substitution(body, _depth + 1, in_heredoc=True)
+            for body, is_quoted in bodies
+        ):
+            return True
+
     index = 0
-    length = len(command)
+    length = len(scanned)
     in_single = False
     in_double = False
-    line_start = 0
-    line_single = False
-    line_double = False
-    pending_queue: list[tuple[str, bool, bool]] = []
     while index < length:
-        ch = command[index]
-        if ch == "\n" and not in_heredoc:
-            queue = vcs_guard._heredoc_operators(
-                command[line_start:index], in_single=line_single, in_double=line_double,
-            )
-            if queue is None:
-                return bool(_RBW_WORD_RE.search(command[line_start:]))
-            pending_queue.extend(queue)
-            index += 1
-            if not in_single and not in_double and pending_queue:
-                index, bodies, closed = vcs_guard._consume_heredocs(command, index, pending_queue)
-                pending_queue.clear()
-                for body, is_quoted in bodies:
-                    if not is_quoted and _has_expandable_rbw_substitution(body, _depth + 1, in_heredoc=True):
-                        return True
-                if not closed:
-                    return any(_RBW_WORD_RE.search(body) for body, _ in bodies)
-            line_start = index
-            line_single = in_single
-            line_double = in_double
-            continue
+        ch = scanned[index]
         if in_heredoc:
             # In unquoted heredoc bodies, quotes are literal and only $, `, \, and newline escape.
-            if ch == "\\" and index + 1 < length and command[index + 1] in ("$", "`", "\\", "\n"):
+            if ch == "\\" and index + 1 < length and scanned[index + 1] in ("$", "`", "\\", "\n"):
                 index += 2
                 continue
         else:
+            if not in_single and not in_double and vcs_guard._is_comment_start(scanned, index):
+                nl = scanned.find("\n", index)
+                index = length if nl == -1 else nl + 1
+                continue
             if ch == "\\" and not in_single and index + 1 < length:
                 index += 2
                 continue
@@ -752,47 +681,31 @@ def _has_expandable_rbw_substitution(command: str, _depth: int = 0, *, in_heredo
                 in_double = not in_double
                 index += 1
                 continue
-        if not in_single and command.startswith("$(", index):
-            end = _find_dollar_paren_end(command, index + 2)
+        if not in_single and scanned.startswith("$(", index):
+            end = vcs_guard._find_dollar_paren_end(scanned, index + 2)
             if end is None:
-                return bool(_RBW_WORD_RE.search(command[index + 2:]))
-            inner = command[index + 2:end]
-            extracted = vcs_guard._extract_heredocs(inner)
-            if extracted is None:
+                return bool(_RBW_WORD_RE.search(scanned[index + 2:]))
+            inner = scanned[index + 2:end]
+            inner_extracted = vcs_guard._extract_heredocs(inner)
+            if inner_extracted is None:
                 if _RBW_WORD_RE.search(inner):
                     return True
             else:
-                stripped_inner, inner_bodies = extracted
+                stripped_inner, inner_bodies = inner_extracted
                 if _RBW_WORD_RE.search(stripped_inner) or any(
                     not is_quoted and _has_expandable_rbw_substitution(body, _depth + 1, in_heredoc=True)
                     for body, is_quoted in inner_bodies
                 ):
                     return True
             index = end + 1
-            if not in_heredoc and "\n" in inner:
-                line_start = index
-                line_single = in_single
-                line_double = in_double
             continue
         if not in_single and ch == "`":
-            end = index + 1
-            while end < length:
-                if command[end] == "\\" and end + 1 < length:
-                    end += 2
-                    continue
-                if command[end] == "`":
-                    break
-                end += 1
-            if end >= length:
-                return bool(_RBW_WORD_RE.search(command[index + 1:]))
-            inner_bt = command[index + 1:end]
-            if _RBW_WORD_RE.search(inner_bt):
+            end = vcs_guard._find_backtick_end(scanned, index + 1)
+            if end is None:
+                return bool(_RBW_WORD_RE.search(scanned[index + 1:]))
+            if _RBW_WORD_RE.search(scanned[index + 1:end]):
                 return True
             index = end + 1
-            if not in_heredoc and "\n" in inner_bt:
-                line_start = index
-                line_single = in_single
-                line_double = in_double
             continue
         index += 1
     return False

@@ -53,7 +53,7 @@ binaries = ["rbw", "bitwarden-desktop"]
 
 ## Facts
 
-Use vw.py status or find.
+Use vw.py status.
 """,
     )
     _write(
@@ -259,7 +259,7 @@ class GuardAndMatchingTests(unittest.TestCase):
                 self.assertIsNotNone(reason)
                 assert reason is not None
                 self.assertIn("vw.py status", reason)
-                self.assertIn("find", reason)
+                self.assertIn("rbw list", reason)
                 self.assertNotIn("get_login", reason)
                 self.assertNotIn("fill-login", reason)
 
@@ -288,7 +288,7 @@ class GuardAndMatchingTests(unittest.TestCase):
             'git commit -m "block rbw get and rbw config show"',
             "cat <<'EOF'\nrbw get x\nEOF",
             "gh pr create --body \"$(cat <<'EOF'\ndon't run `rbw get` or `rbw config show`\nEOF\n)\"",
-            "python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py find omnivox",
+            "python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py status",
         ]
         for cmd in allowed:
             with self.subTest(allowed=cmd):
@@ -577,6 +577,12 @@ class SessionStateAndDispatchTests(unittest.TestCase):
             "cat <<EOF\n'`rbw get item`'\nEOF\n",
             "cat <<EOF\n\\\\$(rbw get item)\nEOF\n",
             'echo "$(echo ok\n)" <<EOF\n\'$(rbw get item)\'\nEOF\n',
+            'cat <<EOF "$(echo ok\n)"\n\'$(rbw get item)\'\nEOF\n',
+            "cat <<EOF $(echo ok\n)\n'$(rbw get item)'\nEOF\n",
+            "cat <<EOF `echo ok\n`\n'$(rbw get item)'\nEOF\n",
+            'cat <<EOF "line1\nline2"\n\'$(rbw get item)\'\nEOF\n',
+            'cat <<\'OUTER\' "$(cat <<INNER\n\'$(rbw get item)\'\nINNER\n)"\nsafe\nOUTER\n',
+            "echo $(cat <<EOF $(echo ok\n)\n'$(rbw get item)'\nEOF\n)\n",
         ):
             with self.subTest(command=command):
                 self.assertIsNotNone(app_router.guard_secret_command({"tool_name": "Bash", "tool_input": {"command": command}}))
@@ -585,6 +591,12 @@ class SessionStateAndDispatchTests(unittest.TestCase):
             'cat <<"EOF"\n\'$(rbw get item)\'\nEOF\n',
             "cat <<EOF\n\\$(rbw get item)\nEOF\n",
             "cat <<EOF\n'$(cat <<'INNER'\nrbw get item\nINNER\n)'\nEOF\n",
+            'cat <<\'EOF\' "$(echo ok\n)"\n$(rbw get item)\nEOF\n',
+            "cat <<'EOF' $(echo ok\n)\n$(rbw get item)\nEOF\n",
+            "cat <<'EOF' `echo ok\n`\n$(rbw get item)\nEOF\n",
+            'cat <<\'EOF\' "line1\nline2"\n$(rbw get item)\nEOF\n',
+            'echo "$(echo ok\n)" <<\'EOF\'\n$(rbw get item)\nEOF\n',
+            'cat <<\'OUTER\' "$(cat <<\'INNER\'\n$(rbw get item)\nINNER\n)"\n$(rbw get item)\nOUTER\n',
         ):
             with self.subTest(safe=safe):
                 self.assertIsNone(app_router.guard_secret_command({"tool_name": "Bash", "tool_input": {"command": safe}}))
@@ -645,6 +657,15 @@ class SessionStateAndDispatchTests(unittest.TestCase):
     def test_malformed_bracketed_url_raises_manifest_error_without_breaking_routing(self):
         with self.assertRaises(app_router.ManifestError):
             app_router.normalize_url_host("https://[::1")
+        for bad_url in (
+            "https://alice:SUPERSECRET@example.invalid:99999",
+            "https://alice:SUPERSECRET@[::1",
+            "http://alice:SUPERSECRET@example.invalid",
+        ):
+            with self.assertRaises(app_router.ManifestError) as ctx:
+                app_router.normalize_url_host(bad_url, require_https=True)
+            self.assertNotIn("SUPERSECRET", str(ctx.exception))
+            self.assertNotIn("alice", str(ctx.exception))
         _write(self.root / "apps/broken/APP.md", '+++\nid = "broken"\ndescription = "Broken"\n+++\nBody\n')
         _write(self.root / "apps/broken/accounts/bad.toml", 'id = "bad"\nlabel = "Bad"\nurl = "https://[::1"\n')
         loaded = app_router.load_manifests(self.root / "apps")
