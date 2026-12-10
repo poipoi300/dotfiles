@@ -272,11 +272,41 @@ class SyncTests(unittest.TestCase):
              mock.patch("sys.stderr", new_callable=StringIO) as stderr:
             launch.sync_generated_adapters(self.home)
         self.assertEqual(stdout.getvalue(), "")
-        self.assertEqual(stderr.getvalue(), "")
+        import hashlib
+        codex_sha = hashlib.sha256((self.home / ".codex/hooks.json").read_bytes()).hexdigest()
+        self.assertIn(f"ack-codex-trust --sha {codex_sha}", stderr.getvalue())
         roles = len(json.loads((MODULE.parent / "roles/catalog.json").read_text())["roles"])
         self.assertEqual(len(list((self.home / ".claude/agents").glob("*.md"))), roles)
         self.assertEqual(len(list((self.home / ".codex/agents").glob("*.toml"))), roles)
-        self.assertIn("SessionStart", json.loads((self.home / ".codex/hooks.json").read_text())["hooks"])
+        codex_hooks = json.loads((self.home / ".codex/hooks.json").read_text())["hooks"]
+        self.assertIn("SessionStart", codex_hooks)
+        self.assertIn("UserPromptSubmit", codex_hooks)
+        reg = launch.load_module("test_reg", self.home / ".agents/hooks/register.py")
+        self.assertTrue(reg.ack_codex_trust(self.home, codex_sha))
+        with mock.patch("sys.stdout", new_callable=StringIO) as stdout2, \
+             mock.patch("sys.stderr", new_callable=StringIO) as stderr2:
+            launch.sync_generated_adapters(self.home)
+        self.assertEqual((stdout2.getvalue(), stderr2.getvalue()), ("", ""))
+
+    def test_startup_hook_sync_succeeds_without_optional_app_router(self):
+        import shutil
+        from io import StringIO
+        for name in ("roles", "hooks"):
+            shutil.copytree(MODULE.parent / name, self.home / ".agents" / name,
+                            ignore=shutil.ignore_patterns("archive", "state", "backups", "*-state.json", "__pycache__"))
+        (self.home / ".agents/hooks/app_router.py").unlink()
+        launch = self.load_launch()
+        with mock.patch.dict(sys.modules), \
+             mock.patch.object(sys, "path", [p for p in sys.path if not p.endswith("/hooks")]), \
+             mock.patch("sys.stdout", new_callable=StringIO) as stdout, \
+             mock.patch("sys.stderr", new_callable=StringIO) as stderr:
+            sys.modules.pop("app_router", None)
+            launch.sync_generated_adapters(self.home)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertNotIn("not refreshed", stderr.getvalue())
+        codex_hooks = json.loads((self.home / ".codex/hooks.json").read_text())["hooks"]
+        self.assertIn("SessionStart", codex_hooks)
+        self.assertNotIn("UserPromptSubmit", codex_hooks)
 
     def test_startup_adapter_failure_is_reported_on_stderr_and_not_fatal(self):
         from io import StringIO

@@ -552,6 +552,7 @@ class RegistrationTests(unittest.TestCase):
             "run_command", "invoke_subagent", "send_message", "mcp_t3-code_delegate_task",
             "mcp_t3-code_t3_thread_launch", "mcp_t3-code_create_threads",
             "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_t3_thread_transfer",
+            "mcp_t3-code_tool_call", "mcp_t3-code_preview_open", "mcp_t3-code_preview_navigate",
         ])
         self.assertTrue(entry["SessionStart"][0]["command"].endswith(" antigravity || true"))
         self.assertTrue(entry["PreInvocation"][0]["command"].endswith(" antigravity || true"))

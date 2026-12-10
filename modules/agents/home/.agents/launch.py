@@ -189,8 +189,14 @@ def sync_generated_adapters(home: Path) -> dict:
         f"common_{renderer}", roles / f"{renderer}.py").synchronize(roles, agents_dir, write=True))
         for renderer, agents_dir in role_renderers(home)]
     problems: dict = {}
-    steps.append(("hook registrations", lambda: load_module(
-        "common_hook_register", home / ".agents/hooks/register.py").synchronize(home, apply=True, problems=problems)))
+    register_holder: list = []
+
+    def sync_hooks():
+        module = load_module("common_hook_register", home / ".agents/hooks/register.py")
+        register_holder.append(module)
+        return module.synchronize(home, apply=True, problems=problems)
+
+    steps.append(("hook registrations", sync_hooks))
     failures: dict = {}
     try:
         with sync_lock(home), redirect_stdout(io.StringIO()):
@@ -204,6 +210,8 @@ def sync_generated_adapters(home: Path) -> dict:
             for provider, error in problems.items():
                 failures[f"hooks:{provider}"] = error
                 print(f"Common provider startup: {provider} hook registration not refreshed ({error}).", file=sys.stderr)
+            if register_holder:
+                register_holder[0].warn_codex_trust(home)
     except (SyncError, OSError) as error:
         failures["lock"] = error
         print(f"Common provider startup: role agents or hooks not refreshed ({error}).", file=sys.stderr)

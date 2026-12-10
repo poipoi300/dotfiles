@@ -24,17 +24,27 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
 import fix_route
 
+
+class _Op(str):
+    """Unquoted shell operator token, distinct from quoted literal words with the same text."""
+
+
+def _is_op(token: str, values: set[str] | None = None) -> bool:
+    return isinstance(token, _Op) and (values is None or token in values)
+
+
 _NOT_A_REPO = object()
 _AMBIGUOUS = object()
 _ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SEPARATORS = {"&&", "||", "|", ";", "\n", "&"}
-_REDIRECTS = {">", ">>", "<", ">|"}
+_REDIRECTS = {">", ">>", "<", "<<", "<<<", ">|"}
+_TWO_CHAR_OPS = {"&&", "||", ">>", ">|", "<<"}
+_SINGLE_CHAR_OPS = set(";&|><()\n`")
 _GIT_VALUES = {"-c", "--exec-path", "--namespace", "--config-env", "--super-prefix", "--list-cmds"}
 _PUSH_VALUES = {"--repo", "--receive-pack", "--exec", "-o", "--push-option"}
 _GH_VALUES = {
@@ -722,7 +732,7 @@ def _parse_script(command: str, base: Path) -> list[tuple[Path | None, list[str]
     if stripped is None:
         return None
     tokens = _tokenize(stripped)
-    if tokens is None or any(token in {"(", ")", "`"} for token in tokens):
+    if tokens is None or any(_is_op(token, {"(", ")", "`"}) for token in tokens):
         return None
     commands: list[tuple[Path | None, list[str], object]] = []
     cwd: Path | None = base
@@ -931,25 +941,79 @@ def _gh_short_group(argv: list[str], index: int) -> tuple[str | None, str | None
 
 
 def _tokenize(command: str) -> list[str] | None:
-    lexer = shlex.shlex(command, posix=True)
-    lexer.whitespace = " \t\r"
-    lexer.commenters = ""
-    # Keep refspecs, assignments, and paths in one token. Operators stay outside wordchars.
-    lexer.wordchars += "-./:@+=~^,*?{}"
-    try:
-        raw = list(lexer)
-    except ValueError:
-        return None
+    """POSIX-style quote-preserving tokenizer; only unquoted shell operators are ``_Op`` instances."""
     tokens: list[str] = []
-    for token in raw:
-        if token == "&" and tokens and tokens[-1] == "&":
-            tokens[-1] = "&&"
-        elif token == "|" and tokens and tokens[-1] == "|":
-            tokens[-1] = "||"
-        elif token == ">" and tokens and tokens[-1] == ">":
-            tokens[-1] = ">>"
-        else:
-            tokens.append(token)
+    buf: list[str] = []
+    in_word = False
+    index = 0
+    length = len(command)
+
+    def flush() -> None:
+        nonlocal in_word
+        if in_word:
+            tokens.append("".join(buf))
+            buf.clear()
+            in_word = False
+
+    while index < length:
+        ch = command[index]
+        if ch in " \t\r":
+            flush()
+            index += 1
+            continue
+        if ch == "'":
+            in_word = True
+            end = command.find("'", index + 1)
+            if end == -1:
+                return None
+            buf.append(command[index + 1:end])
+            index = end + 1
+            continue
+        if ch == '"':
+            in_word = True
+            index += 1
+            while index < length and command[index] != '"':
+                if command[index] == "\\" and index + 1 < length:
+                    nxt = command[index + 1]
+                    if nxt == "\n":
+                        index += 2
+                        continue
+                    if nxt in {'"', "\\", "$", "`"}:
+                        buf.append(nxt)
+                        index += 2
+                        continue
+                buf.append(command[index])
+                index += 1
+            if index >= length:
+                return None
+            index += 1
+            continue
+        if ch == "\\":
+            if index + 1 >= length:
+                return None
+            nxt = command[index + 1]
+            index += 2
+            if nxt == "\n":
+                continue
+            in_word = True
+            buf.append(nxt)
+            continue
+        if ch in _SINGLE_CHAR_OPS:
+            flush()
+            if command.startswith(("<<<", "<<-"), index):
+                tokens.append(_Op("<<<" if command[index + 2] == "<" else "<<"))
+                index += 3
+            elif command[index:index + 2] in _TWO_CHAR_OPS:
+                tokens.append(_Op(command[index:index + 2]))
+                index += 2
+            else:
+                tokens.append(_Op(ch))
+                index += 1
+            continue
+        in_word = True
+        buf.append(ch)
+        index += 1
+    flush()
     return tokens
 
 
@@ -957,18 +1021,18 @@ def _read_command(tokens: list[str], index: int) -> tuple[list[str], str | None,
     argv: list[str] = []
     while index < len(tokens):
         token = tokens[index]
-        if token.isdigit() and index + 1 < len(tokens) and tokens[index + 1] in {">", ">>", "<"}:
+        if not isinstance(token, _Op) and token.isdigit() and index + 1 < len(tokens) and _is_op(tokens[index + 1], {">", ">>", "<"}):
             index += 1
             continue
-        if token in _REDIRECTS:
+        if _is_op(token, _REDIRECTS):
             index += 1
-            if index < len(tokens) and tokens[index] == "&":
+            if index < len(tokens) and _is_op(tokens[index], {"&"}):
                 index += 1
-            if index < len(tokens) and tokens[index] not in _SEPARATORS and tokens[index] not in _REDIRECTS:
+            if index < len(tokens) and not _is_op(tokens[index], _SEPARATORS | _REDIRECTS):
                 index += 1
             continue
-        if token in _SEPARATORS:
-            return argv, token, index + 1
+        if _is_op(token, _SEPARATORS):
+            return argv, str(token), index + 1
         argv.append(token)
         index += 1
     return argv, None, index
@@ -1013,76 +1077,369 @@ def _track_gh_repo(raw: list[str], argv: list[str], current: object) -> object:
 _HEREDOC = re.compile(r"<<-?[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|([A-Za-z0-9_]+))")
 
 
-def _strip_heredocs(command: str) -> str | None:
-    """Remove heredoc bodies. None when a delimiter never closes, which the guard allows."""
-    lines = command.split("\n")
-    kept: list[str] = []
-    index = 0
-    while index < len(lines):
-        operators = _heredoc_operators(lines[index])
-        if operators is None:
-            return None
-        kept.append(lines[index])
+def _match_heredoc_operator(text: str, index: int) -> tuple[tuple[str, bool, bool], int] | None:
+    """Match a ``<<`` or ``<<-`` heredoc delimiter at ``index``."""
+    match = _HEREDOC.match(text, index)
+    if match is None:
+        return None
+    is_quoted = match.group(1) is not None or match.group(2) is not None
+    word = match.group(1) or match.group(2) or match.group(3)
+    return (word, text.startswith("<<-", index), is_quoted), match.end()
+
+
+_WORD_BREAKS = frozenset(" \t\n;|&()")
+
+
+def _find_backtick_end(text: str, start: int, memo: dict[tuple[str, int], object]) -> int | None:
+    """Given ``start`` just after an opening backtick, return the matching backtick index or None."""
+    key = ("bt", start)
+    if key in memo:
+        return memo[key]  # type: ignore[return-value]
+    index = start
+    length = len(text)
+    result: int | None = None
+    while index < length:
+        if text[index] == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if text[index] == "`":
+            result = index
+            break
         index += 1
-        for word, strip_tabs in operators:
-            closed = False
-            while index < len(lines):
-                body = lines[index]
-                index += 1
-                candidate = body.lstrip("\t") if strip_tabs else body
-                if candidate == word:
-                    closed = True
-                    break
-            if not closed:
-                return None
-    return "\n".join(kept)
+    memo[key] = result
+    return result
 
 
-def _heredoc_operators(line: str) -> list[tuple[str, bool]] | None:
-    """Heredoc words on ``line``, outside quotes. None when a ``<<`` is not one we can delimit."""
-    operators: list[tuple[str, bool]] = []
-    index = 0
+def _find_arith_end(text: str, start: int, memo: dict[tuple[str, int], object]) -> int | None:
+    """Given ``start`` just after ``$((`` or ``((``, return the closing second ``)`` index or None."""
+    key = ("arith", start)
+    if key in memo:
+        return memo[key]  # type: ignore[return-value]
+    paren_depth = 0
     in_single = False
     in_double = False
-    while index < len(line):
-        character = line[index]
+    index = start
+    length = len(text)
+    while index < length:
+        ch = text[index]
         if in_single:
-            if character == "'":
+            if ch == "'":
                 in_single = False
             index += 1
             continue
+        if ch == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if text.startswith("$(", index):
+            scanned = _scan_dollar_expansion(text, index, memo)
+            if scanned is None:
+                memo[key] = None
+                return None
+            index = scanned[1] + 1
+            continue
+        if ch == "`":
+            end = _find_backtick_end(text, index + 1, memo)
+            if end is None:
+                memo[key] = None
+                return None
+            index = end + 1
+            continue
         if in_double:
-            if character == "\\" and index + 1 < len(line):
-                index += 2
-                continue
-            if character == '"':
+            if ch == '"':
                 in_double = False
             index += 1
             continue
-        if character == "'":
+        if ch == "'":
             in_single = True
             index += 1
             continue
-        if character == '"':
+        if ch == '"':
             in_double = True
             index += 1
             continue
-        if character == "\\" and index + 1 < len(line):
-            index += 2
+        if ch == "(":
+            paren_depth += 1
+            index += 1
             continue
-        if character == "<" and index + 1 < len(line) and line[index + 1] == "<":
-            if index + 2 < len(line) and line[index + 2] == "<":
-                index += 3
-                continue
-            match = _HEREDOC.match(line, index)
-            if match is None:
-                return None
-            word = match.group(1) or match.group(2) or match.group(3)
-            operators.append((word, line.startswith("<<-", index)))
-            index = match.end()
+        if ch == ")":
+            if paren_depth == 0:
+                result = index + 1 if index + 1 < length and text[index + 1] == ")" else None
+                memo[key] = result
+                return result
+            paren_depth -= 1
+            index += 1
             continue
         index += 1
-    return operators
+    memo[key] = None
+    return None
+
+
+def _scan_dollar_expansion(
+    text: str, index: int, memo: dict[tuple[str, int], object],
+) -> tuple[bool, int] | None:
+    """Scan ``$((...))`` or ``$(...)`` starting at ``$``; return ``(is_arith, end_index)`` or None."""
+    key = ("dollar", index)
+    if key in memo:
+        return memo[key]  # type: ignore[return-value]
+    result: tuple[bool, int] | None = None
+    if text.startswith("$((", index):
+        arith_end = _find_arith_end(text, index + 3, memo)
+        if arith_end is not None:
+            result = (True, arith_end)
+    if result is None:
+        sub = _scan_shell_inner(text, index + 2, stop_on_rparen=True, memo=memo)
+        if sub is not None:
+            result = (False, sub[3])
+    memo[key] = result
+    return result
+
+
+def _consume_heredocs(
+    text: str, index: int, queue: list[tuple[str, bool, bool]],
+) -> tuple[int, list[tuple[str, bool]], bool]:
+    """Advance ``index`` past queued heredoc bodies starting after a newline."""
+    length = len(text)
+    bodies: list[tuple[str, bool]] = []
+    for word, strip_tabs, is_quoted in queue:
+        body_start = index
+        closed = False
+        while index <= length:
+            nl = text.find("\n", index)
+            end = length if nl == -1 else nl
+            body_line = text[index:end]
+            candidate = body_line.lstrip("\t") if strip_tabs else body_line
+            next_index = length if nl == -1 else nl + 1
+            if candidate == word:
+                bodies.append((text[body_start:index], is_quoted))
+                index = next_index
+                closed = True
+                break
+            if nl == -1:
+                bodies.append((text[body_start:length], is_quoted))
+                return length, bodies, False
+            index = next_index
+        if not closed:
+            bodies.append((text[body_start:length], is_quoted))
+            return length, bodies, False
+    return index, bodies, True
+
+
+def _scan_shell(
+    text: str,
+    start: int = 0,
+    *,
+    stop_on_rparen: bool = False,
+) -> tuple[str, list[tuple[str, bool]], list[tuple[str, str]], int] | None:
+    """Single quote- and word-boundary-aware shell scanner for heredocs and expansions.
+
+    Returns ``(stripped, bodies, substitutions, end_index)`` or None when a delimiter or
+    expansion cannot be closed (or exceeds Python's call stack on synthetic nesting).
+    """
+    try:
+        return _scan_shell_inner(text, start, stop_on_rparen=stop_on_rparen, memo={})
+    except RecursionError:
+        return None
+
+
+def _scan_shell_inner(
+    text: str,
+    start: int,
+    *,
+    stop_on_rparen: bool,
+    memo: dict[tuple[str, int], object],
+) -> tuple[str, list[tuple[str, bool]], list[tuple[str, str]], int] | None:
+    sub_key = ("sub", start)
+    if stop_on_rparen and sub_key in memo:
+        cached_end = memo[sub_key]
+        return None if cached_end is None else ("", [], [], cached_end)  # type: ignore[arg-type]
+
+    collect = not stop_on_rparen
+    kept: list[str] = []
+    bodies: list[tuple[str, bool]] = []
+    substitutions: list[tuple[str, str]] = []
+    pending_queue: list[tuple[str, bool, bool]] = []
+    paren_depth = 1
+    index = start
+    length = len(text)
+    in_single = False
+    in_double = False
+    at_word_start = True
+
+    def fail() -> None:
+        if stop_on_rparen:
+            memo[sub_key] = None
+
+    while index < length:
+        ch = text[index]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            if collect:
+                kept.append(ch)
+            index += 1
+            continue
+        if in_double:
+            if ch == "\\" and index + 1 < length:
+                if collect:
+                    kept.append(text[index:index + 2])
+                index += 2
+                continue
+            if text.startswith("$(", index):
+                scanned = _scan_dollar_expansion(text, index, memo)
+                if scanned is None:
+                    fail()
+                    return None
+                is_arith, end = scanned
+                if collect:
+                    kept.append(text[index:end + 1])
+                    substitutions.append(("arith", text[index + 3:end - 1]) if is_arith else ("sub", text[index + 2:end]))
+                index = end + 1
+                continue
+            if ch == "`":
+                end = _find_backtick_end(text, index + 1, memo)
+                if end is None:
+                    fail()
+                    return None
+                if collect:
+                    kept.append(text[index:end + 1])
+                    substitutions.append(("bt", text[index + 1:end]))
+                index = end + 1
+                continue
+            if ch == '"':
+                in_double = False
+            if collect:
+                kept.append(ch)
+            index += 1
+            continue
+        if ch == "#" and at_word_start:
+            nl = text.find("\n", index)
+            stop = length if nl == -1 else nl
+            if collect:
+                kept.append(text[index:stop])
+            index = stop
+            continue
+        if ch == "\\" and index + 1 < length:
+            if text[index + 1] != "\n":
+                at_word_start = False
+            if collect:
+                kept.append(text[index:index + 2])
+            index += 2
+            continue
+        if ch == "'":
+            in_single = True
+            at_word_start = False
+            if collect:
+                kept.append(ch)
+            index += 1
+            continue
+        if ch == '"':
+            in_double = True
+            at_word_start = False
+            if collect:
+                kept.append(ch)
+            index += 1
+            continue
+        if text.startswith("$(", index):
+            scanned = _scan_dollar_expansion(text, index, memo)
+            if scanned is None:
+                fail()
+                return None
+            is_arith, end = scanned
+            at_word_start = False
+            if collect:
+                kept.append(text[index:end + 1])
+                substitutions.append(("arith", text[index + 3:end - 1]) if is_arith else ("sub", text[index + 2:end]))
+            index = end + 1
+            continue
+        if at_word_start and text.startswith("((", index):
+            arith_end = _find_arith_end(text, index + 2, memo)
+            if arith_end is not None:
+                # Standalone `(( ... ))` is a compound command terminated by operator `))`,
+                # so an immediately following `#` begins a comment in Bash.
+                at_word_start = True
+                if collect:
+                    kept.append(text[index:arith_end + 1])
+                    substitutions.append(("arith", text[index + 2:arith_end - 1]))
+                index = arith_end + 1
+                continue
+        if stop_on_rparen and ch == "(":
+            paren_depth += 1
+            at_word_start = True
+            index += 1
+            continue
+        if stop_on_rparen and ch == ")":
+            paren_depth -= 1
+            if paren_depth == 0:
+                if pending_queue:
+                    fail()
+                    return None
+                memo[sub_key] = index
+                return "", [], [], index
+            at_word_start = True
+            index += 1
+            continue
+        if ch == "`":
+            end = _find_backtick_end(text, index + 1, memo)
+            if end is None:
+                fail()
+                return None
+            at_word_start = False
+            if collect:
+                kept.append(text[index:end + 1])
+                substitutions.append(("bt", text[index + 1:end]))
+            index = end + 1
+            continue
+        if text.startswith("<<", index):
+            at_word_start = False
+            if text.startswith("<<<", index):
+                if collect:
+                    kept.append("<<<")
+                index += 3
+                continue
+            matched = _match_heredoc_operator(text, index)
+            if matched is None:
+                fail()
+                return None
+            spec, end = matched
+            if collect:
+                kept.append(text[index:end])
+            pending_queue.append(spec)
+            index = end
+            continue
+        if ch == "\n" and (not stop_on_rparen or paren_depth == 1) and pending_queue:
+            next_index, consumed, closed = _consume_heredocs(text, index + 1, pending_queue)
+            pending_queue.clear()
+            at_word_start = True
+            if not closed:
+                fail()
+                return None
+            if collect:
+                bodies.extend(consumed)
+                if next_index < length or text.endswith("\n"):
+                    kept.append("\n")
+            index = next_index
+            continue
+        at_word_start = ch in _WORD_BREAKS
+        if collect:
+            kept.append(ch)
+        index += 1
+
+    if stop_on_rparen or pending_queue:
+        fail()
+        return None
+    return "".join(kept), bodies, substitutions, length
+
+
+def _extract_heredocs(command: str) -> tuple[str, list[tuple[str, bool]]] | None:
+    """Remove top-level heredoc bodies and return ``(stripped, [(body, is_quoted), ...])`` or None."""
+    scanned = _scan_shell(command)
+    return None if scanned is None else (scanned[0], scanned[1])
+
+
+def _strip_heredocs(command: str) -> str | None:
+    """Remove heredoc bodies. None when a delimiter never closes, which the guard allows."""
+    extracted = _extract_heredocs(command)
+    return None if extracted is None else extracted[0]
 
 
 def _normalize(argv: list[str]) -> list[str]:

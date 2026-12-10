@@ -1,0 +1,14 @@
+id = "cegep-rimouski"
+label = "Collège de Rimouski"
+url = "https://cegep-rimouski.omnivox.ca"
+vault_item = "omnivox-cegep-rimouski"
+
+[triggers]
+exact = [
+    "rimouski",
+    "cegep-rimouski",
+    "cegep rimouski",
+    "college-de-rimouski",
+    "college de rimouski",
+]
+repos = []

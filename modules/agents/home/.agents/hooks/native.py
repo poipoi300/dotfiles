@@ -30,6 +30,12 @@ import tmp_guard
 import vcs_guard
 
 try:
+    import app_router
+except Exception:
+    # A broken app router must never disable model_guard or vcs_guard.
+    app_router = None
+
+try:
     import budget  # usage/budget.py ships in the private module; the hooks work without it
 except ImportError:
     budget = None
@@ -56,6 +62,7 @@ ANTIGRAVITY_TOOLS = {
     "mcp_t3-code_t3_thread_send": "mcp__t3-code__t3_thread_send",
     "mcp_t3-code_t3_thread_configure": "mcp__t3-code__t3_thread_configure",
     "mcp_t3-code_t3_thread_transfer": "mcp__t3-code__t3_thread_transfer",
+    **(app_router.ANTIGRAVITY_BROWSER_TOOL_MAP if app_router is not None else {}),
 }
 GROK_TRUNCATED = ("This shell command is too large for the hook to read whole, so it was not run. "
                   "Write long content to a file with the edit tools first, then run a shorter command.")
@@ -92,6 +99,7 @@ def canonical(provider: str, payload: dict) -> dict:
     arguments = call.get("args") if isinstance(call.get("args"), dict) else {}
     tool = ANTIGRAVITY_TOOLS.get(call.get("name"), call.get("name"))
     result = {"hook_event_name": payload.get("hookEventName"), "cwd": payload.get("cwd"),
+              "workspacePaths": payload.get("workspacePaths"),
               "session_id": payload.get("conversationId"), "model_name": payload.get("modelName"),
               "transcript_path": payload.get("transcriptPath"),
               "tool_use_id": call.get("id"),
@@ -270,6 +278,49 @@ def _mid_session_budget(provider: str, payload: dict, *, require_delegation: boo
         lock.unlink(missing_ok=True)
 
 
+def _deny_reply(provider: str, reason: str) -> dict:
+    if provider == "antigravity":
+        return {"decision": "deny", "reason": reason}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
+
+
+def _safe_rbw_guard(shaped: dict) -> str | None:
+    if app_router is None:
+        return None
+    try:
+        return app_router.guard_secret_command(shaped)
+    except Exception:
+        return None
+
+
+def _safe_route_prompt(provider: str, shaped: dict) -> str:
+    if app_router is None:
+        return ""
+    try:
+        return app_router.route_prompt(provider, shaped, ROOT)
+    except Exception:
+        return ""
+
+
+def _safe_route_tool(provider: str, shaped: dict):
+    if app_router is None:
+        return None
+    try:
+        return app_router.route_tool(provider, shaped, ROOT)
+    except Exception:
+        return None
+
+
+def _append_additional_context(result: dict, event: str, *chunks: str | None) -> None:
+    items = [chunk for chunk in chunks if chunk]
+    if not items:
+        return
+    specific = result.setdefault("hookSpecificOutput", {"hookEventName": event})
+    existing = specific.get("additionalContext")
+    specific["additionalContext"] = "\n".join(filter(None, [existing, *items]))
+
+
 def dispatch_grok(payload: dict) -> dict:
     """Route and model guards, RTK for the shell, one-shot usage context, and post-PR reminder."""
     shaped = canonical("grok", payload)
@@ -282,14 +333,16 @@ def dispatch_grok(payload: dict) -> dict:
         if shaped.get("tool_name") == "Bash" and payload.get("toolInputTruncated") is True:
             # Grok cuts the long strings of a large input but runs the whole command, so the
             # route guard cannot see the end of it.
-            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                           "permissionDecisionReason": GROK_TRUNCATED}}
+            return _deny_reply("grok", GROK_TRUNCATED)
         try:
             denied = vcs_guard.guard(shaped)
         except Exception:
             denied = None
         if denied:
             return denied
+        rbw_denied = _safe_rbw_guard(shaped)
+        if rbw_denied:
+            return _deny_reply("grok", rbw_denied)
         # Rewrite only an input Grok reports as whole.
         result = behavior.rewrite_shell(shaped) if payload.get("toolInputTruncated") is False else {}
         context = _grok_session_usage(payload)
@@ -297,9 +350,7 @@ def dispatch_grok(payload: dict) -> dict:
             _record_session_budget_seen("grok", payload)
         else:
             context = _mid_session_budget("grok", shaped)
-        if context:
-            specific = result.setdefault("hookSpecificOutput", {"hookEventName": "PreToolUse"})
-            specific["additionalContext"] = "\n".join(filter(None, [specific.get("additionalContext"), context]))
+        _append_additional_context(result, "PreToolUse", context)
         return result
     if event == "PostToolUse" and shaped.get("tool_name") == "Bash":
         return vcs_guard.remind(shaped) or {}
@@ -307,7 +358,7 @@ def dispatch_grok(payload: dict) -> dict:
 
 
 def dispatch_antigravity(payload: dict) -> dict:
-    """Route and model guards, and usage context at session start, in Antigravity's reply format."""
+    """Route and model guards, app routing, and usage context in Antigravity's reply format."""
     shaped = canonical("antigravity", payload)
     event = shaped.get("hook_event_name")
     if event == "PreToolUse":
@@ -319,7 +370,13 @@ def dispatch_antigravity(payload: dict) -> dict:
                 denied = None
         if denied:
             reason = denied["hookSpecificOutput"].get("permissionDecisionReason", "Denied by ~/.agents hooks.")
-            return {"decision": "deny", "reason": reason}
+            return _deny_reply("antigravity", reason)
+        rbw_denied = _safe_rbw_guard(shaped)
+        if rbw_denied:
+            return _deny_reply("antigravity", rbw_denied)
+        routed = _safe_route_tool("antigravity", shaped)
+        if routed is not None and routed.should_deny and routed.context:
+            return _deny_reply("antigravity", routed.context)
         return {}
     if event == "SessionStart" and budget is not None and not os.environ.get("WPO_SESSION"):
         try:
@@ -331,9 +388,18 @@ def dispatch_antigravity(payload: dict) -> dict:
         if context:
             return {"injectSteps": [{"systemMessage": {"systemMessage": context}}]}
     if event == "PreInvocation":
-        context = _mid_session_budget("antigravity", shaped, require_delegation=False)
-        if context:
-            return {"injectSteps": [{"systemMessage": {"systemMessage": context}}]}
+        messages: list[str] = []
+        try:
+            budget_ctx = _mid_session_budget("antigravity", shaped, require_delegation=False)
+        except Exception:
+            budget_ctx = None
+        if budget_ctx:
+            messages.append(budget_ctx)
+        router_ctx = _safe_route_prompt("antigravity", shaped)
+        if router_ctx:
+            messages.append(router_ctx)
+        if messages:
+            return {"injectSteps": [{"systemMessage": {"systemMessage": msg}} for msg in messages]}
     return {}
 
 
@@ -348,6 +414,11 @@ def dispatch(provider: str, payload: dict) -> dict:
     if from_grok(payload):
         return {}
     event = payload.get("hook_event_name")
+    if event == "UserPromptSubmit":
+        router_ctx = _safe_route_prompt(provider, payload)
+        if not router_ctx:
+            return {}
+        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": router_ctx}}
     if event == "PreToolUse":
         denied = model_guard.guard(payload)
         if denied:
@@ -359,14 +430,25 @@ def dispatch(provider: str, payload: dict) -> dict:
             denied = None
         if denied:
             return denied
+        rbw_denied = _safe_rbw_guard(payload)
+        if rbw_denied:
+            return _deny_reply(provider, rbw_denied)
         result = behavior.rewrite_shell(payload) if provider == "codex" else {}
+        routed = _safe_route_tool(provider, payload)
+        if routed is not None and routed.should_deny and routed.context:
+            # Never carry RTK updatedInput on a denied tool call.
+            return _deny_reply(provider, routed.context)
+        non_blocking_router = routed.context if (routed is not None and routed.context and not routed.should_deny) else None
         context = _mid_session_budget(provider, payload)
-        if context:
-            specific = result.setdefault("hookSpecificOutput", {"hookEventName": "PreToolUse"})
-            specific["additionalContext"] = "\n".join(filter(None, [specific.get("additionalContext"), context]))
+        _append_additional_context(result, "PreToolUse", non_blocking_router, context)
         return result
     if event not in ("SessionStart", "PostToolUse", "Stop"):
         return {}
+    if event == "SessionStart" and payload.get("source") in ("compact", "clear") and app_router is not None:
+        try:
+            app_router.reset_session(provider, payload, ROOT)
+        except Exception:
+            pass
     if event == "PostToolUse" and payload.get("tool_name") == "Bash":
         # Bash is registered only for the route reminder; design feedback is for file edits.
         return vcs_guard.remind(payload) or {}

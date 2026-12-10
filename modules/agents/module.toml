@@ -9,8 +9,8 @@ links = { ".claude/CLAUDE.md" = ".agents/AGENTS.md", ".claude/RTK.md" = ".agents
 # python: sync.py, hooks and tests (3.11+); python-yaml: the test suite only; python-tomlkit:
 # sync.py's edits to Grok's config.toml, which Grok itself rewrites.
 # nodejs/npm: `npx -y <pkg>` MCP servers; uv: `uvx` MCP servers; graphviz: lays out the
-# statechart skill's charts.
-pacman = ["python", "python-yaml", "python-tomlkit", "nodejs", "npm", "uv", "graphviz"]
+# statechart skill's charts; rbw: unofficial Bitwarden/Vaultwarden CLI (Arch extra; omitted from apt).
+pacman = ["python", "python-yaml", "python-tomlkit", "nodejs", "npm", "uv", "graphviz", "rbw"]
 apt    = ["python3", "python3-yaml", "python3-tomlkit", "nodejs", "npm", "graphviz"]
 # openai-codex-bin comes from the dev module; Claude Code is its native install (dev README);
 # agy (antigravity-cli) and grok (grok-build) come from the ai module.
