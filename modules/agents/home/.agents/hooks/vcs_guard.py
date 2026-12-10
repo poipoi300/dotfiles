@@ -24,17 +24,27 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
 import fix_route
 
+
+class _Op(str):
+    """Unquoted shell operator token, distinct from quoted literal words with the same text."""
+
+
+def _is_op(token: str, values: set[str] | None = None) -> bool:
+    return isinstance(token, _Op) and (values is None or token in values)
+
+
 _NOT_A_REPO = object()
 _AMBIGUOUS = object()
 _ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SEPARATORS = {"&&", "||", "|", ";", "\n", "&"}
-_REDIRECTS = {">", ">>", "<", ">|"}
+_REDIRECTS = {">", ">>", "<", "<<", "<<<", ">|"}
+_TWO_CHAR_OPS = {"&&", "||", ">>", ">|", "<<"}
+_SINGLE_CHAR_OPS = set(";&|><()\n`")
 _GIT_VALUES = {"-c", "--exec-path", "--namespace", "--config-env", "--super-prefix", "--list-cmds"}
 _PUSH_VALUES = {"--repo", "--receive-pack", "--exec", "-o", "--push-option"}
 _GH_VALUES = {
@@ -722,7 +732,7 @@ def _parse_script(command: str, base: Path) -> list[tuple[Path | None, list[str]
     if stripped is None:
         return None
     tokens = _tokenize(stripped)
-    if tokens is None or any(token in {"(", ")", "`"} for token in tokens):
+    if tokens is None or any(_is_op(token, {"(", ")", "`"}) for token in tokens):
         return None
     commands: list[tuple[Path | None, list[str], object]] = []
     cwd: Path | None = base
@@ -931,25 +941,79 @@ def _gh_short_group(argv: list[str], index: int) -> tuple[str | None, str | None
 
 
 def _tokenize(command: str) -> list[str] | None:
-    lexer = shlex.shlex(command, posix=True)
-    lexer.whitespace = " \t\r"
-    lexer.commenters = ""
-    # Keep refspecs, assignments, and paths in one token. Operators stay outside wordchars.
-    lexer.wordchars += "-./:@+=~^,*?{}"
-    try:
-        raw = list(lexer)
-    except ValueError:
-        return None
+    """POSIX-style quote-preserving tokenizer; only unquoted shell operators are ``_Op`` instances."""
     tokens: list[str] = []
-    for token in raw:
-        if token == "&" and tokens and tokens[-1] == "&":
-            tokens[-1] = "&&"
-        elif token == "|" and tokens and tokens[-1] == "|":
-            tokens[-1] = "||"
-        elif token == ">" and tokens and tokens[-1] == ">":
-            tokens[-1] = ">>"
-        else:
-            tokens.append(token)
+    buf: list[str] = []
+    in_word = False
+    index = 0
+    length = len(command)
+
+    def flush() -> None:
+        nonlocal in_word
+        if in_word:
+            tokens.append("".join(buf))
+            buf.clear()
+            in_word = False
+
+    while index < length:
+        ch = command[index]
+        if ch in " \t\r":
+            flush()
+            index += 1
+            continue
+        if ch == "'":
+            in_word = True
+            end = command.find("'", index + 1)
+            if end == -1:
+                return None
+            buf.append(command[index + 1:end])
+            index = end + 1
+            continue
+        if ch == '"':
+            in_word = True
+            index += 1
+            while index < length and command[index] != '"':
+                if command[index] == "\\" and index + 1 < length:
+                    nxt = command[index + 1]
+                    if nxt == "\n":
+                        index += 2
+                        continue
+                    if nxt in {'"', "\\", "$", "`"}:
+                        buf.append(nxt)
+                        index += 2
+                        continue
+                buf.append(command[index])
+                index += 1
+            if index >= length:
+                return None
+            index += 1
+            continue
+        if ch == "\\":
+            if index + 1 >= length:
+                return None
+            nxt = command[index + 1]
+            index += 2
+            if nxt == "\n":
+                continue
+            in_word = True
+            buf.append(nxt)
+            continue
+        if ch in _SINGLE_CHAR_OPS:
+            flush()
+            if command.startswith(("<<<", "<<-"), index):
+                tokens.append(_Op("<<<" if command[index + 2] == "<" else "<<"))
+                index += 3
+            elif command[index:index + 2] in _TWO_CHAR_OPS:
+                tokens.append(_Op(command[index:index + 2]))
+                index += 2
+            else:
+                tokens.append(_Op(ch))
+                index += 1
+            continue
+        in_word = True
+        buf.append(ch)
+        index += 1
+    flush()
     return tokens
 
 
@@ -957,18 +1021,18 @@ def _read_command(tokens: list[str], index: int) -> tuple[list[str], str | None,
     argv: list[str] = []
     while index < len(tokens):
         token = tokens[index]
-        if token.isdigit() and index + 1 < len(tokens) and tokens[index + 1] in {">", ">>", "<"}:
+        if not isinstance(token, _Op) and token.isdigit() and index + 1 < len(tokens) and _is_op(tokens[index + 1], {">", ">>", "<"}):
             index += 1
             continue
-        if token in _REDIRECTS:
+        if _is_op(token, _REDIRECTS):
             index += 1
-            if index < len(tokens) and tokens[index] == "&":
+            if index < len(tokens) and _is_op(tokens[index], {"&"}):
                 index += 1
-            if index < len(tokens) and tokens[index] not in _SEPARATORS and tokens[index] not in _REDIRECTS:
+            if index < len(tokens) and not _is_op(tokens[index], _SEPARATORS | _REDIRECTS):
                 index += 1
             continue
-        if token in _SEPARATORS:
-            return argv, token, index + 1
+        if _is_op(token, _SEPARATORS):
+            return argv, str(token), index + 1
         argv.append(token)
         index += 1
     return argv, None, index

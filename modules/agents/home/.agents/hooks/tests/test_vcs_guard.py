@@ -773,6 +773,19 @@ class GuardTests(test_fix_route.RepoFixture, unittest.TestCase):
         self.git("-C", str(fork), "config", "agents.route", "upstream")
         self.assertIsNone(vcs_guard.remind(self.post(created, fork, upper)))
 
+    def test_quoted_and_escaped_operators_stay_literal_words(self):
+        base = Path("/tmp")
+        self.assertEqual(vcs_guard.parse_script("echo ';' rbw get secret", base),
+                         [(base, ["echo", ";", "rbw", "get", "secret"])])
+        self.assertEqual(vcs_guard.parse_script('echo ";" rbw get secret', base),
+                         [(base, ["echo", ";", "rbw", "get", "secret"])])
+        self.assertEqual(vcs_guard.parse_script(r"echo \; rbw get secret", base),
+                         [(base, ["echo", ";", "rbw", "get", "secret"])])
+        self.assertEqual(vcs_guard.parse_script('echo "&&" "||" "|" ">"', base),
+                         [(base, ["echo", "&&", "||", "|", ">"])])
+        self.assertEqual(vcs_guard.parse_script('echo "" && git status', base),
+                         [(base, ["echo", ""]), (base, ["git", "status"])])
+
 
 if __name__ == "__main__":
     unittest.main()
