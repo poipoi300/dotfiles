@@ -1,6 +1,6 @@
 ---
 name: orchestration
-description: Use when delegating multiple implementation tasks, working through a list or milestone of issues in parallel, or running a multi-PR wave across worktrees. Also use when asked to orchestrate worker agents, manage parallel builders and merge order, or supervise a long batch.
+description: Use when delegating multiple implementation tasks, working through a list or milestone of issues in parallel, or running a multi-PR wave across worktrees. Also use when asked to orchestrate worker agents, manage parallel builders and merge order, or supervise a long batch. Not for merge-loop, issue-loop, or batch-loop runs (use merge-loop, issue-loop, or batch-loop).
 ---
 
 # Orchestration
@@ -115,7 +115,7 @@ cache TTL:
 ## 4. Coordinator-owned cross-family review loop
 
 Run **one** cross-family review loop per PR, owned by the coordinator — never
-double-review by letting builders run same-family review subagents first.
+double-review by letting builders run same-family review subagents first. (Per-item autonomous workers under `batch-loop` run their own single review or Panel `council` pass when instructed; the coordinator does not run a second loop on top.)
 
 1. Pick a reviewer from a **different model family** than the builder (e.g.,
    GPT or Gemini reviewing Claude builds; Claude or Gemini reviewing GPT builds)
