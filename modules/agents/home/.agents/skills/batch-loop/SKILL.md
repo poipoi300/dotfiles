@@ -56,6 +56,18 @@ Reuse existing sibling skills instead of duplicating their rules:
 - **Chained (`issue loop then merge loop`):** Carry forward still-valid check and benchmark results from the produced PR; rerun only what new commits or overlapping base changes actually invalidate.
 - **Custom batches:** Apply Sections 1–4 using the user's requested per-item task (triage, audit, backport, dependency updates, etc.).
 
-## 6. Wrap up
+## 6. Clean up safely
 
-Once `check` exits `0` and no item needs follow-up, report each item's outcome with PR, issue, and thread links, note any skipped items, conflicts, or follow-ups, and delete the scratch check-in directory.
+Reclaim worktrees, branches, and disposable artifacts both **after each finished item** and **at wrap-up**, using live process, thread, and git checks rather than blind deletion:
+
+- **Pre-removal safety gates (apply to every checkout):** confirm no live process, detached job, or active/waiting/snoozed thread references the path (cwd, open files, command line, or bound workspace); confirm `git status --porcelain` is clean in every nested repository; and confirm commits are safe (`git merge-base --is-ancestor` against the target branch, or merge-free with zero `+` lines in `git cherry` against it—or an explicitly closed/discarded PR with no unexported work).
+- **After each item:**
+  - When an item is merged or closed and passes the safety gates, remove its registered git worktree(s) without `--force`, drop any multi-repo wrapper directory by unlinking symlinks and removing empty directories (never recursing across symlinks into shared workspace data), safe-delete ancestry-merged local branches (`git branch -d`; leave rebased/cherry-picked local refs rather than forcing `-D` when unsure), and prune worktree metadata.
+  - When an item stays open (needs changes, awaiting review, or pending follow-up), keep its checkout and branch; if disk headroom is tight, remove only reproducible build caches or temp artifacts inside it.
+  - Remove per-item scratch files outside the repo (staging dirs, temporary binaries, disposable logs) once required evidence is committed or posted.
+  - Never delete or truncate a shared cache, fixture, or database mid-run or while held open. When a step grows a shared cache unexpectedly or leaves disk headroom low, stop launching further heavy steps until space is checked—defer clearing locked caches behind the relevant lock until active jobs exit.
+- **At wrap-up (end of loop):** sweep all remaining batch-created state across workspace repos—retired staging worktrees once promoted or dropped, any worker worktrees that became safe after later merges, stray scratch directories, and leftover one-shot timers or waiter processes. Check free disk space and `git worktree list`, handle any deferred cache cleanup whose lock is now free (or report/schedule it if still locked), and settle finished disposable worker threads that hold no unresolved failure or open user question. Leave dirty, unmerged, or active worktrees intact.
+
+## 7. Wrap up
+
+Once `check` exits `0` and no item needs follow-up, run the end-of-loop sweep from Section 6, delete the scratch check-in directory, and report each item's outcome with PR, issue, and thread links—noting any skipped items, conflicts, follow-ups, cleanup performed (with space reclaimed when material), and anything intentionally kept or deferred.
