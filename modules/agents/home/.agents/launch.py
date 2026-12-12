@@ -28,6 +28,7 @@ from sync import SyncError, apply, provider_enabled, read_json, sync_lock
 # Executable name -> the provider key sync.py and hooks/register.py use.
 PROVIDERS = {"claude": "claude", "codex": "codex", "agy": "antigravity", "grok": "grok"}
 WRAPPERS = ("agent-claude", "agent-codex", "agy", "agent-grok")
+AGY_PROBE_ARGS = frozenset({"usage", "--version", "-V", "--help", "-h"})
 STARTUP_ERRORS = (SyncError, ValueError, OSError, KeyError, TypeError, AttributeError)
 ANTIGRAVITY_PROFILE_ITEMS = (
     ("AGENTS.md", False),
@@ -218,12 +219,22 @@ def sync_generated_adapters(home: Path) -> dict:
     return failures
 
 
+def _agents_home(home: Path) -> Path:
+    """Home directory containing `.agents/`, falling back to `HERE.parent` when HOME is overridden."""
+    if (home / ".agents").is_dir():
+        return home
+    if HERE.name == ".agents":
+        return HERE.parent
+    return home
+
+
 def provider_executable(home: Path, provider: str) -> Path:
-    wrapper_dir = os.path.abspath(home / ".agents/bin")
+    agents_home = _agents_home(home)
+    wrapper_dir = os.path.abspath(agents_home / ".agents/bin")
     # The wrappers resolve into the dotfiles checkout; a link to one elsewhere on PATH (such as
     # ~/.local/bin/agy) is the wrapper too and would exec itself forever.
     wrappers = {(Path(wrapper_dir) / name).resolve() for name in WRAPPERS if os.path.lexists(Path(wrapper_dir) / name)}
-    configured = read_json(home / ".agents/machine.json").get("providers", {}).get(provider)
+    configured = read_json(agents_home / ".agents/machine.json").get("providers", {}).get(provider)
     if configured:
         executable = Path(configured).expanduser().resolve()
     else:
@@ -250,6 +261,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     provider, forwarded = arguments[0], arguments[1:]
     home = Path.home()
+    if provider == "agy" and forwarded and forwarded[0] in AGY_PROBE_ARGS:
+        try:
+            executable = provider_executable(home, provider)
+        except STARTUP_ERRORS as error:
+            detail = str(error) if isinstance(error, SyncError) else type(error).__name__
+            print(f"Common provider startup refused: {detail}. Run ~/.agents/sync.py check locally.", file=sys.stderr)
+            return 2
+        os.execv(str(executable), [str(executable), *forwarded])
+        return 0
     # `sync` refuses on any provider's conflict; a provider start refuses only on its own, so a
     # conflict in Grok's files never keeps Claude from starting.
     problems = None if provider == "sync" else {}

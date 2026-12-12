@@ -1,2 +1,2 @@
 #!/bin/sh
-exec python3 -I -B "$HOME/.agents/launch.py" codex "$@"
+exec python3 -I -B "$(dirname -- "$0")/../launch.py" codex "$@"

@@ -548,10 +548,35 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(names(), ["sync_claude", "sync_codex", "sync_antigravity", "sync_grok"])
 
     def test_wrappers_exec_the_launcher_for_their_provider(self):
-        for wrapper, provider in (("agy", "agy"), ("agent-grok", "grok")):
+        for wrapper, provider in (("agent-claude", "claude"), ("agent-codex", "codex"),
+                                  ("agy", "agy"), ("agent-grok", "grok")):
             text = (AGENTS / "bin" / wrapper).read_text()
-            self.assertIn(f'"$HOME/.agents/launch.py" {provider} "$@"', text)
+            self.assertIn(f'"$(dirname -- "$0")/../launch.py" {provider} "$@"', text)
             self.assertTrue(os.access(AGENTS / "bin" / wrapper, os.X_OK))
+
+    def test_agy_probe_skips_sync_and_works_with_overridden_home(self):
+        real_bin = self.home / "real-bin"
+        real_bin.mkdir()
+        real_agy = real_bin / "agy"
+        real_agy.write_text("#!/bin/sh\n")
+        real_agy.chmod(0o755)
+        (self.home / ".agents/machine.json").write_text(json.dumps({"providers": {"agy": str(real_agy)}}))
+        override_home = self.home / "usage-home"
+        override_home.mkdir()
+        with mock.patch.object(self.launch.Path, "home", return_value=override_home), \
+             mock.patch.object(self.launch, "HERE", self.home / ".agents"), \
+             mock.patch.object(self.launch, "apply") as apply_mock, \
+             mock.patch.object(self.launch, "sync_generated_adapters") as sync_mock, \
+             mock.patch.object(self.launch.os, "execv") as execv, \
+             mock.patch("sys.stderr", new_callable=StringIO) as stderr:
+            for args in (["agy", "usage", "--json"], ["agy", "--version"], ["agy", "-V"],
+                         ["agy", "--help"], ["agy", "-h"]):
+                execv.reset_mock()
+                self.launch.main(args)
+                execv.assert_called_once_with(str(real_agy.resolve()), [str(real_agy.resolve()), *args[1:]])
+        apply_mock.assert_not_called()
+        sync_mock.assert_not_called()
+        self.assertEqual(stderr.getvalue(), "")
 
     def test_antigravity_gemini_dir_parses_both_flag_spellings(self):
         self.assertEqual(self.launch.antigravity_gemini_dir(["acp", "--gemini-dir", "/tmp/p"]), Path("/tmp/p"))
