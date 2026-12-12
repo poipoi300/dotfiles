@@ -1,4 +1,4 @@
-description = "Sync and networking: Syncthing, KDE Connect, WireGuard, RustDesk"
+description = "Sync and networking: Syncthing, KDE Connect, WireGuard, RustDesk, local DNS cache (systemd-resolved)"
 category    = "apps"
 
 [packages]
@@ -7,4 +7,5 @@ pacman = ["syncthing", "kdeconnect", "wireguard-tools",
 aur    = ["rustdesk-bin"]
 
 [units]
-user = ["syncthing.service"]
+system = ["systemd-resolved.service"]
+user   = ["syncthing.service"]
