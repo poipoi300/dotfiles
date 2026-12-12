@@ -1,6 +1,6 @@
 ---
 name: batch-loop
-description: Use when asked to run a "batch loop", chain "issue loop then merge loop" (or another multi-stage queue), or run a named custom batch loop (such as triage, audit, backport, or dependency updates) over a set of repository items. Not for single-PR merges, single-issue delivery (use full-stop), recurring timed intervals, metric hillclimbing (use hillclimb), or ad-hoc parallel delegation (use orchestration).
+description: Use when asked to run a "batch loop", chain "issue loop then PR loop" (or another multi-stage queue), or run a named custom batch loop (such as triage, audit, backport, or dependency updates) over a set of repository items. Not for single-PR merges, single-issue delivery (use full-stop), recurring timed intervals, metric hillclimbing (use hillclimb), or ad-hoc parallel delegation (use orchestration).
 ---
 
 # Batch Loop
@@ -9,7 +9,7 @@ Coordinate a queue of repository items (PRs, issues, or a custom batch) using li
 
 ## 1. Scope the batch
 
-- Resolve the item list from the forge (defaults: all open PRs for `merge-loop`, matching open issues for `issue-loop`), applying any inclusions, exclusions, or priority notes.
+- Resolve the item list from the forge (defaults: all open PRs for `pr-loop`, matching open issues for `issue-loop`), applying any inclusions, exclusions, or priority notes.
 - Pin the target branch (respect explicit staging branches; never modify a branch the user asked to leave untouched).
 - Read repository instructions for checks, benchmarks, and shared-resource locks.
 - Access the forge through whatever the harness offers first (native PR tools, else `gh` / `glab` / `tea`, else REST with `git credential fill`).
@@ -51,9 +51,9 @@ python3 -I -B <skill-dir>/scripts/checkin.py check <dir> [--stale-min 30]
 
 Reuse existing sibling skills instead of duplicating their rules:
 
-- **Merge (`merge-loop`):** Inspect the PR diff and existing comments, merge or rebase against the latest target branch (handling or flagging real conflicts through git), run required checks and applicable benchmarks (`benchmark-checklist` when measuring perf), run `council` (Panel mode by default unless the user requests Code council or skips council) with raw evidence attached, post a concise comment summarizing findings (`vcs` skill), and judge usefulness, diff size, risk, and overlap with sibling PRs to **merge**, **leave open (needs changes)**, or **close**. File follow-up issues (`project-management` skill) when appropriate. If landing rejects a non-fast-forward push, pull the new tip and judge whether overlapping changes require rerunning checks or benchmarks. Never force-push the target branch.
+- **PR (`pr-loop`):** Inspect the PR diff and existing comments, merge or rebase against the latest target branch (handling or flagging real conflicts through git), run required checks and applicable benchmarks (`benchmark-checklist` when measuring perf), run `council` (Panel mode by default unless the user requests Code council or skips council) with raw evidence attached, post a concise comment summarizing findings (`vcs` skill), and judge usefulness, diff size, risk, and overlap with sibling PRs to **merge**, **leave open (needs changes)**, or **close**. File follow-up issues (`project-management` skill) when appropriate. If landing rejects a non-fast-forward push, pull the new tip and judge whether overlapping changes require rerunning checks or benchmarks. Never force-push the target branch.
 - **Issue (`issue-loop`):** Deliver the issue using `full-stop` and watch it to a ready PR without merging.
-- **Chained (`issue loop then merge loop`):** Carry forward still-valid check and benchmark results from the produced PR; rerun only what new commits or overlapping base changes actually invalidate.
+- **Chained (`issue loop then PR loop`):** Carry forward still-valid check and benchmark results from the produced PR; rerun only what new commits or overlapping base changes actually invalidate.
 - **Custom batches:** Apply Sections 1–4 using the user's requested per-item task (triage, audit, backport, dependency updates, etc.).
 
 ## 6. Clean up safely

@@ -134,7 +134,7 @@ class InstalledContentTests(unittest.TestCase):
             "reverse-engineer-anything", "sillytavern-local", "skill-creator", "sol-loop",
             "systematic-debugging", "system-changes", "vcs", "council", "correct", "bro",
             "benchmark-checklist", "hillclimb", "statechart", "create-verification-skill",
-            "maintain-verification-skill", "thanos-snap", "batch-loop", "merge-loop", "issue-loop",
+            "maintain-verification-skill", "thanos-snap", "batch-loop", "pr-loop", "issue-loop",
         )
         for name in names:
             if not (SKILLS / name).is_dir():
@@ -157,7 +157,7 @@ class InstalledContentTests(unittest.TestCase):
                  SKILLS / "impeccable/reference/animate.md", SKILLS / "impeccable/reference/live.md",
                  *list((SKILLS / "impeccable/reference/degraded").glob("*.md")),
                  SKILLS / "batch-loop/SKILL.md",
-                 SKILLS / "merge-loop/SKILL.md", SKILLS / "issue-loop/SKILL.md"]
+                 SKILLS / "pr-loop/SKILL.md", SKILLS / "issue-loop/SKILL.md"]
         for path in files:
             text = path.read_text(encoding="utf-8")
             for target in re.findall(r"\]\(([^)]+)\)", text):

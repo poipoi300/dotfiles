@@ -1,16 +1,16 @@
 ---
 name: council
-description: Use only when the user mentions council, asks to interrogate or adversarially review a change or design or stress-test it by trying to break it, during a merge-loop batch, or when a hillclimb result cannot be verified with hard tests. Ordinary implementation and feature reviews use the relevant reviewer subagent, not council.
+description: Use only when the user mentions council, asks to interrogate or adversarially review a change or design or stress-test it by trying to break it, during a pr-loop batch, or when a hillclimb result cannot be verified with hard tests. Ordinary implementation and feature reviews use the relevant reviewer subagent, not council.
 ---
 
 # Council
 
 Gather independent agents' judgments about the same artifact and turn them into
 a verdict. Council evaluates; the caller decides and implements changes. It runs
-when the user asks for it, when triggered by a `merge-loop` batch (Panel mode by default unless requested otherwise or skipped), or to judge a [Hillclimb](../hillclimb/SKILL.md)
+when the user asks for it, when triggered by a `pr-loop` batch (Panel mode by default unless requested otherwise or skipped), or to judge a [Hillclimb](../hillclimb/SKILL.md)
 candidate that hard tests cannot verify. There are two modes:
 
-- **[Code council](#code-council)**, the default whenever the candidate is code (Panel mode by default during a `merge-loop` batch unless requested otherwise or skipped).
+- **[Code council](#code-council)**, the default whenever the candidate is code (Panel mode by default during a `pr-loop` batch unless requested otherwise or skipped).
   Ten specialist seats file claims. A claim can block only when it carries a
   witness: a command that passes on correct code. `scripts/witness.py` runs every
   witness on the candidate, and on the base when the candidate fails, then
