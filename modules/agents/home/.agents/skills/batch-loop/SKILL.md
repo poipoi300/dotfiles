@@ -56,7 +56,16 @@ Reuse existing sibling skills instead of duplicating their rules:
 - **Chained (`issue loop then PR loop`):** Carry forward still-valid check and benchmark results from the produced PR; rerun only what new commits or overlapping base changes actually invalidate.
 - **Custom batches:** Apply Sections 1–4 using the user's requested per-item task (triage, audit, backport, dependency updates, etc.).
 
-## 6. Clean up safely
+## 6. Midpoint code trim
+
+For code-landing batches with multiple items (such as `pr-loop` or chained `issue-loop` → `pr-loop`), pause once roughly half the planned items have landed on the target branch and run a dedicated trim pass before continuing the second half:
+
+- Target a ~10% structural reduction across the batch's accumulated code (or touched subsystems / custom fork delta), using `thanos-snap` discipline: collapse duplication, dead paths, and accumulated glue structurally rather than minifying formatting, dropping safety checks, or weakening tests, and audit self-hashed or cache-key files before touching them.
+- Preserve behavior and measurements—no behavioral regressions and no metric regressions (performance or memory improvements are welcome).
+- Prove parity with the repository's required checks, tests, and applicable benchmarks (`benchmark-checklist`), run the batch's review/council gate on the trim PR, and land it cleanly on the target branch before resuming the remaining queue.
+- Skip this pass for tiny batches (fewer than ~4 code-landing items) or non-code batches (pure triage, docs, or audits).
+
+## 7. Clean up safely
 
 Reclaim worktrees, branches, and disposable artifacts both **after each finished item** and **at wrap-up**, using live process, thread, and git checks rather than blind deletion:
 
@@ -68,6 +77,6 @@ Reclaim worktrees, branches, and disposable artifacts both **after each finished
   - Never delete or truncate a shared cache, fixture, or database mid-run or while held open. When a step grows a shared cache unexpectedly or leaves disk headroom low, stop launching further heavy steps until space is checked—defer clearing locked caches behind the relevant lock until active jobs exit.
 - **At wrap-up (end of loop):** sweep all remaining batch-created state across workspace repos—retired staging worktrees once promoted or dropped, any worker worktrees that became safe after later merges, stray scratch directories, and leftover one-shot timers or waiter processes. Check free disk space and `git worktree list`, handle any deferred cache cleanup whose lock is now free (or report/schedule it if still locked), and settle finished disposable worker threads that hold no unresolved failure or open user question. Leave dirty, unmerged, or active worktrees intact.
 
-## 7. Wrap up
+## 8. Wrap up
 
-Once `check` exits `0` and no item needs follow-up, run the end-of-loop sweep from Section 6, delete the scratch check-in directory, and report each item's outcome with PR, issue, and thread links—noting any skipped items, conflicts, follow-ups, cleanup performed (with space reclaimed when material), and anything intentionally kept or deferred.
+Once `check` exits `0` and no item needs follow-up, run the end-of-loop sweep from Section 7, delete the scratch check-in directory, and report each item's outcome with PR, issue, and thread links—noting any skipped items, conflicts, follow-ups, cleanup performed (with space reclaimed when material), and anything intentionally kept or deferred.
