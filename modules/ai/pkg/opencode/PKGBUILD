@@ -1,0 +1,26 @@
+# OpenCode CLI (`opencode`), official prebuilt binary from GitHub releases.
+# Bump: check https://github.com/anomalyco/opencode/releases/latest and copy the
+# `opencode-linux-x64.tar.gz` digest from the release's `SHA256SUMS` into sha256sums.
+pkgname=opencode
+pkgver=2.5.1
+pkgrel=1
+pkgdesc="The AI coding agent built for the terminal"
+arch=(x86_64)
+url="https://github.com/anomalyco/opencode"
+license=(MIT)
+depends=(glibc ripgrep)
+provides=(opencode-bin)
+conflicts=(opencode-bin)
+options=(!strip !debug)
+source=("opencode-linux-x64-$pkgver.tar.gz::https://github.com/anomalyco/opencode/releases/download/v$pkgver/opencode-linux-x64.tar.gz")
+sha256sums=('44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def')
+noextract=("opencode-linux-x64-$pkgver.tar.gz")
+
+prepare() {
+  mkdir -p bin
+  bsdtar -xf "opencode-linux-x64-$pkgver.tar.gz" -C bin opencode
+}
+
+package() {
+  install -Dm755 bin/opencode "$pkgdir/usr/bin/opencode"
+}
