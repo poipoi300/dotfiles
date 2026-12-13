@@ -1113,6 +1113,35 @@ class ModelGuardTests(unittest.TestCase):
             ),
             {},
         )
+        # Finding labels listed after a reference word (`for R1 to R8`) are not a round 8 declaration...
+        for summary in (
+            "Re-check fixes for R1 to R8",
+            "Re-check fixes for R1-R8",
+            "Re-check fixes for R6, R7 and R8",
+            "Re-check fixes for R6, R7, and R8",
+        ):
+            with self.subTest(summary=summary):
+                self.assertEqual(
+                    self.decide(
+                        "SendMessage",
+                        {"to": "ag_rev_55", "summary": summary, "message": "Verify each fix."},
+                        transcript_path=str(claude_tr),
+                        tool_use_id="tu_5",
+                    ),
+                    {},
+                )
+        # ...while a round declared after such a reference still hits the cap.
+        for summary in ("Re-check fixes for R1 to R4, Round 6", "Re-review after R5 R6"):
+            with self.subTest(summary=summary):
+                self.assertEqual(
+                    self.decide(
+                        "SendMessage",
+                        {"to": "ag_rev_55", "summary": summary, "message": "Verify each fix."},
+                        transcript_path=str(claude_tr),
+                        tool_use_id="tu_5",
+                    ).get("permissionDecision"),
+                    "deny",
+                )
         # Once tu_5 completes (5 turns done), 6th turn via SendMessage OR Agent(resume=...) is denied!
         claude_entries.append({"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": "tu_5", "content": "ok"}

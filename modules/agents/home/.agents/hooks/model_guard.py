@@ -195,6 +195,8 @@ ROUND_NOUN_FOLLOW_RE = re.compile(
     re.IGNORECASE,
 )
 DECLARED_ROUND_RE = re.compile(r"\b(?:round\s*#?\s*(\d+)|r(\d+)[a-z]?)\b", re.IGNORECASE)
+# What joins the labels of one list or range (`R1 to R8`, `R6, R7 and R8`).
+LABEL_JOIN_RE = re.compile(r"\s*(?:,\s*(?:and|or|&)?|to|through|and|or|[&/–—-])\s*", re.IGNORECASE)
 BODY_ROUND_DECLARATION_RE = re.compile(
     r"^(?:"
     r"(?:(?:delta|final)\s+)?round\s*#?\s*(\d+)\s*(?:[:—–-]|$|\(|(?:delta\s+|final\s+)?(?:re-?)?(?:review|adversar\w*|audit|council)\b)|"
@@ -1391,10 +1393,17 @@ def _is_review_or_adversary_thread(slug: str, title: str) -> bool:
 
 
 def _extract_declared_round_from_segment(segment: str) -> int | None:
+    label_end: int | None = None  # End of the last bare `R<N>` label that followed a reference word.
     for match in DECLARED_ROUND_RE.finditer(segment):
         prefix = segment[: match.start()]
         suffix = segment[match.end() :]
-        if HISTORICAL_ROUND_PREFIX_RE.search(prefix):
+        is_label = match.group(2) is not None
+        # A reference word covers the whole list or range it introduces: `for R1 to R8` declares no round 8.
+        continues_labels = (
+            is_label and label_end is not None and LABEL_JOIN_RE.fullmatch(segment, label_end, match.start())
+        )
+        if continues_labels or HISTORICAL_ROUND_PREFIX_RE.search(prefix):
+            label_end = match.end() if is_label else None
             continue
         if ROUND_NOUN_FOLLOW_RE.search(suffix):
             continue
