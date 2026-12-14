@@ -26,6 +26,32 @@ Honor a request to work directly or without further subagents.
 | Leased live copy edits | `~/.agents/roles/impeccable-manual-edit-applier.md` |
 | Captured motion review | `~/.agents/roles/impeccable-motion-reviewer.md` |
 
+## What each brief carries
+
+- **Builders and ordinary reviewers:** quote the user's requirements verbatim,
+  marked as the user's words and separate from your own summary and scope.
+- **Adversarial and blind reviewers:** do not pass the user's intent or
+  requirements, in the brief or through the ledger. Give them the scope, the
+  base, the checks and how to run the code, and let them infer the intent from
+  the change. For a veto that rests on the user's instructions, their ledger
+  says only `vetoed: intent`. Council seats follow the council skill instead.
+
+## Visual-consistency check
+
+A UI change gets this check in addition to its code review. Delegate it fresh to
+a model that can view images, and give it no diff, source, or author
+explanation: only screenshots of every changed screen and of the closest
+existing native pages from the project's gallery (project-setup skill), rendered
+at the same size, scale, and theme. Without a gallery, capture both sets under
+AGENTS.md "GUI testing".
+
+Ask it to compare each changed screen side by side with the native pages and
+report every visible difference in layout, spacing, typography, color, controls,
+states, and wording that makes the screen look foreign to the app, naming both
+images. Label its findings with the reviewer's severities. Any difference the
+user asked for is closed as `vetoed: intent`. A re-check gets fresh screenshots
+and its own open findings, never the diff or the code review's ledger.
+
 ## Review loops
 
 When you fix a code change and re-review it, these rules apply. Council and
@@ -54,6 +80,12 @@ reply format are defined in `~/.agents/roles/reviewer.md`.
   block shipping, the reviewer does not re-raise it, and any real work it
   describes becomes a follow-up issue. List every vetoed `blocker` and
   `should` in the final report.
+- **The user's instructions outrank an inferred intent.** A blind or adversarial
+  reviewer does not know what the user asked for. When its finding contradicts
+  an explicit user instruction, you must ignore that contradiction: veto it as
+  `intent`, quote the instruction in the final report, and do not change the
+  behavior. Still fix every real bug, regression, or objective defect the same
+  review proves, in a way that keeps what the user asked for.
 - **Scope is fixed:** the round-1 brief sets the intent and scope, and a
   reviewer cannot change them. Veto findings that expand them (new features,
   hardening beyond the stated threat model, problems in code the change does
@@ -76,10 +108,10 @@ reply format are defined in `~/.agents/roles/reviewer.md`.
   instead of statically emulating it. Make the redesign yourself when it stays
   within the intent and scope; when it changes the intent, the scope, or an
   architecture the user chose, put it to the user with the trade-off first.
-- Each round gets the round-1 task brief, the ledger, the same base diff, and
-  the change since the last round. A re-review is a new delegated task when
-  the launch used `delegate_task`. Otherwise follow up the same native
-  reviewer.
+- Each code-review round gets the round-1 task brief, the ledger (without the
+  user's intent for a blind or adversarial reviewer), the same base diff, and
+  the change since the last round. A re-review is a new delegated task when the launch used
+  `delegate_task`. Otherwise follow up the same native reviewer.
 - Findings from a reviewer whose brief has no severity labels (for example
   `ml-reviewer`) are labelled by the loop owner using
   `~/.agents/roles/reviewer.md`. Its "sound" report counts as APPROVE. An

@@ -17,8 +17,9 @@ for the budget, the ledger, how to answer findings, and when to stop.
 Severities and the reply format are in `~/.agents/roles/reviewer.md`.
 
 Be careful of scope creep and don't be scared to push back. One general
-reviewer only. full-send may add `ml-reviewer` alongside. Reviewers must
-not start subagents or reviewers.
+reviewer only. full-send may add `ml-reviewer` alongside, and a UI change also
+gets the visual-consistency check from `agent-roles`. Reviewers must not start
+subagents or reviewers.
 
 ## 1. Scope
 
@@ -75,6 +76,7 @@ absolute path of `~/.agents/roles/reviewer.md` for severities and format:
 ```
 Review only. Do not edit, commit, push, comment on PRs, or start subagents.
 Repo: <abs path> Base: <sha> Intent: <intent> Out of scope: <scope> Checks: <results>
+User's requirements, verbatim: <quote>
 See: git diff <base> [-- <paths>]; git status --short (read untracked).
 Read surrounding code. Find bugs, broken callers, mismatch with intent.
 Skip style unless it hides a bug. Hold to the smallest change. Flag code,

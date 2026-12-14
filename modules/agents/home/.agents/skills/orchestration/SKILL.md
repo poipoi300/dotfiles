@@ -27,6 +27,10 @@ Helper scripts live in `S = ~/.agents/skills/orchestration/scripts`.
 - **Partition by file ownership.** Group parallel waves so active worktrees do
   not edit the same hot files (`Cargo.lock`, workspace `Cargo.toml`, shared
   registries, or top-level UI wiring) at the same time.
+- **Give UI its own brief.** Never bundle a screen into a backend, protocol or
+  multi-subsystem brief, where it gets the leftover attention. Land the contract
+  the UI consumes first, then brief the UI separately, routed for design taste,
+  with the existing native pages it must match.
 - **Parallelize disjoint work off `origin/<default>`.** Do not stack unrelated
   work on another PR's branch.
 - **Speculative stacking rule:** Stack dependent PR B on PR A **only after A's
@@ -101,6 +105,12 @@ repo is not yet registered on the target worker (`t3_project_list` with
 cross environments—push a branch first or move the thread with
 `t3_thread_handoff`.
 
+Quote the user's requirements for that slice verbatim in the brief, marked as the
+user's words and separate from your own plan: a paraphrase drops the constraints
+that decide whether the result is accepted. Reviewer briefs follow
+[agent-roles](../agent-roles/SKILL.md) "What each brief carries", which withholds
+them from blind and adversarial reviewers.
+
 Split fast inner loops from slow full-repo gates around the ~5-minute prompt
 cache TTL:
 
@@ -140,10 +150,14 @@ double-review by letting builders run same-family review subagents first. (Per-i
 2. Add an `adversary` seat (`~/.agents/roles/adversary.md`) alongside `reviewer`
    **only** when the PR touches security boundaries, auth, sandboxing, untrusted
    input/parsers, or data-loss paths (or when the user asks for `council`).
-3. Every review round is a **fresh `delegate_task`** (`role: "review"`,
+   When the PR changes UI, also run the code-free visual-consistency check from
+   `agent-roles` on the changed screens.
+3. Every code-review round is a **fresh `delegate_task`** (`role: "review"`,
    `mode: "async"`, new `clientRequestId`), passing the Round 1 brief, the
    finding ledger (`id`, severity, outcome), the same base diff, and the delta
-   since the previous round. Never use `t3_thread_send` for reviews.
+   since the previous round. An adversarial or blind reviewer's brief and ledger
+   leave out the user's intent (`agent-roles`). Never use `t3_thread_send` for
+   reviews.
 4. Fix tiny findings (a few obvious lines) directly yourself. For larger fixes,
    dispatch the agreed `R1..RN` findings to the builder (via `t3_thread_send`
    if still warm/small on the same issue, or a fresh worktree fix delegate with
