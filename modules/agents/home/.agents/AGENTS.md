@@ -122,6 +122,18 @@ Avoid avoidable context and turn waste:
   builders single-level (no nested subagents) and run one coordinator-owned
   cross-family review loop per PR via `sol-loop` and `agent-roles`, rather than
   custom "recheck until APPROVE" clauses or hardcoding ultra-tier models.
+- When T3 has reachable linked worker environments (`t3_environment_links`),
+  compare load with `t3_environment_read` and offload heavy builds, parallel
+  work, or overflow tasks to idle workers when the repo is remote-backed and
+  doesn't need local hardware/GPU/GUI or uncommitted local edits (push a branch
+  or use `t3_thread_handoff` to move dirty state). Ensure the repo is registered
+  there (`t3_project_list`, else `t3_project_clone` + `t3_project_create` with
+  that `environmentId`). Remote `delegate_task` rejects `isolation: "worktree"`,
+  so use `delegate_task` without `isolation` for read-only reviews or
+  single-checkout remote tasks; use `t3_thread_launch` (`environmentId`,
+  `projectId`, worktree `workspaceStrategy`) for parallel isolated builders on a
+  linked worker only when top-level worker threads are explicitly requested or
+  authorized (otherwise keep isolated `delegate_task` worktrees local).
 
 ## Preferred stack
 

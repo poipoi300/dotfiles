@@ -678,6 +678,219 @@ class ModelGuardTests(unittest.TestCase):
             self.assertEqual(out.get("permissionDecision"), "deny", (tool, snippet))
             self.assertIn(snippet, out.get("permissionDecisionReason", ""))
 
+    def test_remote_environment_launches_skip_local_host_caps_only(self):
+        cargo_dir = self.home / "remote-cargo-ws"
+        cargo_dir.mkdir()
+        (cargo_dir / "Cargo.toml").write_text("[package]\nname = 'r'\n", encoding="utf-8")
+        local_env = "aaaaaaaa-1111-4111-8111-abcdef123456"
+        dev_env = "cccccccc-3333-4333-8333-fedcba123456"
+        custom_cli_env = "eeeeeeee-5555-4555-8555-123456fedcba"
+        worker_env = "bbbbbbbb-2222-4222-8222-fedcba654321"
+        loopback_peer = "ffffffff-6666-4666-8666-abcdef654321"
+        localhost_dot_peer = "12121212-8888-4888-8888-abcdef654321"
+        mapped_loopback_peer = "34343434-9999-4999-8999-abcdef654321"
+        malformed_url_peer = "56565656-aaaa-4aaa-8aaa-abcdef654321"
+        expired_peer = "99999999-7777-4777-8777-abcdef012345"
+
+        def seed_state_dir(
+            state_dir: Path,
+            env_id: str,
+            *,
+            port: int = 3773,
+            thread_ids: tuple[str, ...] = ("thread-active-1",),
+            peers: tuple[tuple[str, list[str], int, str], ...] = (
+                (worker_env, ["https://worker.example.invalid"], 1, "2099-01-01T00:00:00Z"),
+                (loopback_peer, ["http://127.0.0.1:4567"], 1, "2099-01-01T00:00:00Z"),
+                (localhost_dot_peer, ["http://localhost.:4567"], 1, "2099-01-01T00:00:00Z"),
+                (mapped_loopback_peer, ["http://[::ffff:127.0.0.1]:4567"], 1, "2099-01-01T00:00:00Z"),
+                (malformed_url_peer, ["http://[bad-ipv6"], 1, "2099-01-01T00:00:00Z"),
+                (expired_peer, ["https://old.example.invalid"], 1, "2020-01-01T00:00:00Z"),
+            ),
+        ) -> Path:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            env_file = state_dir / "environment-id"
+            env_file.write_text(env_id + "\n", encoding="utf-8")
+            (state_dir / "server-runtime.json").write_text(json.dumps({"port": port}), encoding="utf-8")
+            db = state_dir / "statev2.sqlite"
+            conn = sqlite3.connect(db)
+            conn.executescript(
+                "CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY);"
+                "CREATE TABLE IF NOT EXISTS peer_environment_links ("
+                "  environment_id TEXT PRIMARY KEY, urls_json TEXT, fenced INTEGER, expires_at TEXT"
+                ");"
+            )
+            conn.execute("DELETE FROM orchestration_v2_projection_threads")
+            conn.execute("DELETE FROM peer_environment_links")
+            for tid in thread_ids:
+                conn.execute("INSERT INTO orchestration_v2_projection_threads (thread_id) VALUES (?)", (tid,))
+            for pid, urls, fenced, exp in peers:
+                conn.execute(
+                    "INSERT INTO peer_environment_links (environment_id, urls_json, fenced, expires_at) VALUES (?, ?, ?, ?)",
+                    (pid, json.dumps(urls), fenced, exp),
+                )
+            conn.commit()
+            conn.close()
+            return env_file
+
+        env_id_file = seed_state_dir(self.home / ".t3/userdata", local_env, port=3773)
+
+        critical_res = {
+            "mem_avail_gib": 1.5,
+            "root_free_gib": 2.0,
+            "target_free_gib": 2.0,
+            "shm_free_gib": 1.0,
+            "shm_total_gib": 46.0,
+        }
+        healthy_res = {
+            "mem_avail_gib": 40.0,
+            "root_free_gib": 100.0,
+            "target_free_gib": 100.0,
+            "shm_free_gib": 40.0,
+            "shm_total_gib": 46.0,
+        }
+        clean_env = {
+            "T3CODE_HOME": "",
+            "T3CODE_STATE_DIR": "",
+            "VITE_DEV_SERVER_URL": "",
+            "T3_ACP_MCP_ENDPOINT": "",
+            "T3CODE_THREAD_ID": "",
+        }
+
+        def run(
+            tool: str,
+            inp: dict,
+            *,
+            res: dict = critical_res,
+            active: int = 4,
+            extra_env: dict[str, str] | None = None,
+        ) -> dict:
+            payload = {"hook_event_name": "PreToolUse", "cwd": str(cargo_dir), "tool_name": tool, "tool_input": inp}
+            env_overrides = {**clean_env, **(extra_env or {})}
+            with patch.dict(os.environ, env_overrides), \
+                 patch.object(Path, "home", return_value=self.home), \
+                 patch.object(model_guard, "routing", None), \
+                 patch.object(model_guard, "_active_builder_count", return_value=active), \
+                 patch.object(model_guard, "_host_resources", return_value=res):
+                return native.dispatch("claude", payload).get("hookSpecificOutput", {})
+
+        # Verified linked remote peer on delegate_task and t3_thread_launch bypasses local host caps.
+        self.assertEqual(run("mcp__t3-code__delegate_task", {
+            "task": "Implement #10 on worker",
+            "role": "implementation",
+            "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"},
+        }, extra_env={"T3_ACP_MCP_ENDPOINT": "http://127.0.0.1:3773/mcp", "T3CODE_THREAD_ID": "thread-active-1"}), {})
+        self.assertEqual(run("mcp__t3-code__t3_thread_launch", {
+            "environmentId": worker_env,
+            "title": "Build #11",
+            "workspaceStrategy": {"type": "worktree", "baseRef": "origin/main", "startFromOrigin": True},
+            "message": "Implement #11",
+            "modelSelection": {"model": "claude-sonnet-5-5"},
+        }), {})
+
+        # Unlinked UUID (e.g. a `--base-dir` local CLI instance), loopback variants, malformed URL, and expired peer MUST deny.
+        for target_id, desc in (
+            (custom_cli_env, "unlinked --base-dir instance"),
+            (loopback_peer, "loopback same-host peer"),
+            (localhost_dot_peer, "localhost. trailing-dot loopback peer"),
+            (mapped_loopback_peer, "IPv4-mapped IPv6 loopback peer"),
+            (malformed_url_peer, "malformed peer URL"),
+            (expired_peer, "expired peer link"),
+            (local_env.upper(), "explicit local UUID (uppercase hex)"),
+        ):
+            self.assertEqual(run("mcp__t3-code__delegate_task", {
+                "task": f"Must deny: {desc}",
+                "target": {"environmentId": target_id, "model": "claude-sonnet-5-5"},
+            }).get("permissionDecision"), "deny", desc)
+
+        # Mismatched T3_ACP_MCP_ENDPOINT port or foreign T3CODE_THREAD_ID (e.g. --base-dir server) fails closed.
+        self.assertEqual(run("mcp__t3-code__delegate_task", {
+            "task": "Different server port via --base-dir",
+            "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"},
+        }, extra_env={"T3_ACP_MCP_ENDPOINT": "http://127.0.0.1:4567/mcp"}).get("permissionDecision"), "deny")
+        self.assertEqual(run("mcp__t3-code__delegate_task", {
+            "task": "Foreign thread id not owned by ~/.t3/userdata",
+            "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"},
+        }, extra_env={"T3CODE_THREAD_ID": "thread-from-other-base-dir"}).get("permissionDecision"), "deny")
+
+        # create_threads always executes locally in the caller's checkout, so peer environmentId is never exempted.
+        self.assertEqual(run("mcp__t3-code__create_threads", {
+            "threads": [
+                {"prompt": "Build #12", "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"}},
+                {"prompt": "Build #13", "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"}},
+            ],
+        }).get("permissionDecision"), "deny")
+        out_create_cap = run("mcp__t3-code__create_threads", {
+            "threads": [
+                {"prompt": "Build #12", "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"}},
+                {"prompt": "Build #13", "target": {"model": "claude-sonnet-5-5"}},
+            ],
+        }, res=healthy_res, active=3)
+        self.assertEqual(out_create_cap.get("permissionDecision"), "deny")
+        self.assertIn("cap 4", out_create_cap.get("permissionDecisionReason", ""))
+
+        # Misplaced top-level environmentId on delegate_task runs locally and must deny.
+        self.assertEqual(run("mcp__t3-code__delegate_task", {
+            "environmentId": worker_env,
+            "task": "Misplaced top-level env id runs locally",
+            "target": {"model": "claude-sonnet-5-5"},
+        }).get("permissionDecision"), "deny")
+
+        # VITE_DEV_SERVER_URL resolves ~/.t3/dev, and sibling local dev/prod IDs stay local.
+        dev_env_file = seed_state_dir(self.home / ".t3/dev", dev_env, port=3774)
+        self.assertEqual(run("mcp__t3-code__delegate_task", {
+            "task": "Targets active dev server under VITE_DEV_SERVER_URL",
+            "target": {"environmentId": dev_env, "model": "claude-sonnet-5-5"},
+        }, extra_env={"VITE_DEV_SERVER_URL": "http://localhost:5173"}).get("permissionDecision"), "deny")
+        self.assertEqual(run("mcp__t3-code__delegate_task", {
+            "task": "Targets remote worker from active dev server",
+            "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"},
+        }, extra_env={"VITE_DEV_SERVER_URL": "http://localhost:5173"}), {})
+        dev_env_file.unlink()
+        self.assertEqual(run("mcp__t3-code__delegate_task", {
+            "task": "Missing active dev environment-id fails closed",
+            "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"},
+        }, extra_env={"VITE_DEV_SERVER_URL": "http://localhost:5173"}).get("permissionDecision"), "deny")
+
+        # T3CODE_HOME resolves the active server's own state dir and peer links.
+        alt_home = self.home / "alt-t3-home"
+        alt_env = "dddddddd-4444-4444-8444-123456abcdef"
+        alt_env_file = seed_state_dir(alt_home / "userdata", alt_env, port=3775)
+        self.assertEqual(run("mcp__t3-code__delegate_task", {
+            "task": "Targets active T3CODE_HOME instance",
+            "target": {"environmentId": alt_env, "model": "claude-sonnet-5-5"},
+        }, extra_env={"T3CODE_HOME": str(alt_home)}).get("permissionDecision"), "deny")
+        self.assertEqual(run("mcp__t3-code__delegate_task", {
+            "task": "Targets remote worker from T3CODE_HOME instance",
+            "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"},
+        }, extra_env={"T3CODE_HOME": str(alt_home)}), {})
+        alt_env_file.unlink()
+        self.assertEqual(run("mcp__t3-code__delegate_task", {
+            "task": "Unreadable T3CODE_HOME environment-id fails closed",
+            "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"},
+        }, extra_env={"T3CODE_HOME": str(alt_home)}).get("permissionDecision"), "deny")
+
+        # Non-host guards (e.g. Claude max effort) still apply on remote targets.
+        out_effort = run("mcp__t3-code__delegate_task", {
+            "task": "Implement #14",
+            "target": {"environmentId": worker_env, "model": "claude-opus-5-5", "options": {"effort": "max"}},
+        })
+        self.assertEqual(out_effort.get("permissionDecision"), "deny")
+        self.assertIn("max", out_effort.get("permissionDecisionReason", "").lower())
+
+        # Invalid UTF-8 in environment-id fails closed (must deny cleanly, never escape as UnicodeDecodeError).
+        env_id_file.write_bytes(b"\xff\xfe\x00invalid")
+        self.assertEqual(run("mcp__t3-code__delegate_task", {
+            "task": "Corrupt environment-id must deny",
+            "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"},
+        }).get("permissionDecision"), "deny")
+
+        # Missing environment-id file fails closed rather than bypassing local headroom guard.
+        env_id_file.unlink()
+        self.assertEqual(run("mcp__t3-code__delegate_task", {
+            "task": "Implement #15",
+            "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"},
+        }).get("permissionDecision"), "deny")
+
     def test_review_round_cap_blocks_excess_rounds_while_allowing_lanes_retries_waves_and_opt_in(self):
         ts = "2026-11-28T12:00:00Z"
         rows = [

@@ -18,6 +18,7 @@ Enforces model-agnostic checks without hardcoding model version slugs:
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -2042,14 +2044,173 @@ def _requested_builder_count(tool_name: str, tool_input: dict) -> int:
     return 0
 
 
+def _read_environment_id_file(path: Path) -> str | None:
+    try:
+        raw = path.read_text(encoding="utf-8").strip().lower()
+    except (OSError, UnicodeError):
+        return None
+    return raw or None
+
+
+def _is_valid_remote_http_url(url: object) -> bool:
+    """True iff ``url`` is a valid HTTP(S) URL whose host is not loopback or unspecified."""
+    if not isinstance(url, str):
+        return False
+    raw = url.strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    if ip.is_loopback or ip.is_unspecified:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return not (mapped is not None and (mapped.is_loopback or mapped.is_unspecified))
+
+
+def _active_t3_state_dir(home: Path) -> Path:
+    state_dir_env = os.environ.get("T3CODE_STATE_DIR", "").strip()
+    t3_home_env = os.environ.get("T3CODE_HOME", "").strip()
+    dev_url_env = os.environ.get("VITE_DEV_SERVER_URL", "").strip()
+    if state_dir_env:
+        return Path(state_dir_env).expanduser()
+    if t3_home_env:
+        return Path(t3_home_env).expanduser() / "userdata"
+    if dev_url_env:
+        return home / ".t3/dev"
+    return home / ".t3/userdata"
+
+
+def _is_verified_remote_peer(target_env_id: str | None, home: Path, now_ts: float | None = None) -> bool:
+    """True iff ``target_env_id`` is a live, fenced, non-loopback linked peer of the active T3 server.
+
+    Uses a positive allowlist from the calling server's own `peer_environment_links` table rather
+    than treating arbitrary unknown UUIDs (such as a `--base-dir` local instance) as remote.
+    """
+    if not target_env_id:
+        return False
+    state_dir = _active_t3_state_dir(home)
+    active_id = _read_environment_id_file(state_dir / "environment-id")
+    if active_id is None:
+        return False
+
+    local_ids = {active_id}
+    for sibling_dir in (home / ".t3/userdata", home / ".t3/dev"):
+        sibling_id = _read_environment_id_file(sibling_dir / "environment-id")
+        if sibling_id is not None:
+            local_ids.add(sibling_id)
+    if target_env_id in local_ids:
+        return False
+
+    endpoint = os.environ.get("T3_ACP_MCP_ENDPOINT", "").strip()
+    if endpoint:
+        try:
+            endpoint_port = urllib.parse.urlsplit(endpoint).port
+        except ValueError:
+            return False
+        if endpoint_port is None:
+            return False
+        try:
+            runtime = json.loads((state_dir / "server-runtime.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return False
+        if not isinstance(runtime, dict) or runtime.get("port") != endpoint_port:
+            return False
+
+    db_path = state_dir / "statev2.sqlite"
+    if not db_path.is_file():
+        return False
+
+    now = time.time() if now_ts is None else now_ts
+    caller_thread = os.environ.get("T3CODE_THREAD_ID", "").strip()
+    try:
+        conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.5)
+        try:
+            if caller_thread:
+                has_threads = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'orchestration_v2_projection_threads'"
+                ).fetchone()
+                if not has_threads:
+                    return False
+                owns_thread = conn.execute(
+                    "SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ? LIMIT 1",
+                    (caller_thread,),
+                ).fetchone()
+                if not owns_thread:
+                    return False
+
+            has_links = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peer_environment_links'"
+            ).fetchone()
+            if not has_links:
+                return False
+            row = conn.execute(
+                "SELECT urls_json, fenced, expires_at FROM peer_environment_links "
+                "WHERE lower(environment_id) = ? LIMIT 1",
+                (target_env_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+    if not row:
+        return False
+    urls_json, fenced, expires_at = row
+    if fenced != 1:
+        return False
+    expires_ts = _parse_iso_ts(expires_at)
+    if expires_ts is None or expires_ts <= now:
+        return False
+    try:
+        urls = json.loads(urls_json) if isinstance(urls_json, str) else None
+    except ValueError:
+        return False
+    return isinstance(urls, list) and bool(urls) and all(_is_valid_remote_http_url(url) for url in urls)
+
+
+def _target_environment_id(tool_name: str, item: dict) -> str | None:
+    """Return the schema-honored remote-routing environmentId for a T3 launch tool.
+
+    `create_threads` always runs in the caller's local checkout and ignores per-item
+    `target.environmentId` for routing, so only `delegate_task` and `t3_thread_launch`
+    can target a linked remote environment.
+    """
+    if tool_name in ("mcp__t3-code__t3_thread_launch", "mcp__t3_code__t3_thread_launch"):
+        raw = item.get("environmentId")
+    elif tool_name in ("mcp__t3-code__delegate_task", "mcp__t3_code__delegate_task"):
+        target = item.get("target")
+        raw = target.get("environmentId") if isinstance(target, dict) else None
+    else:
+        return None
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip().lower()
+    return None
+
+
 def _check_concurrency_and_resources(payload: dict, home: Path | None = None) -> dict | None:
     tool_name = payload.get("tool_name")
     tool_input = _unwrap_input(payload)
     is_native_worktree = tool_name in ("Agent", "Task") and tool_input.get("isolation") == "worktree"
     if tool_name not in T3_LAUNCH_TOOLS and not is_native_worktree:
         return None
-    requested = _requested_builder_count(str(tool_name), tool_input)
     root_home = Path.home() if home is None else home
+    if tool_name in T3_LAUNCH_TOOLS:
+        if _is_verified_remote_peer(_target_environment_id(str(tool_name), tool_input), root_home):
+            return None
+    requested = _requested_builder_count(str(tool_name), tool_input)
     target_paths = tuple(_target_workspace_paths(tool_input, payload.get("cwd")))
 
     res = _host_resources(target_paths)

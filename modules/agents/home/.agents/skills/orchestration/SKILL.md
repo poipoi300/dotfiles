@@ -49,7 +49,9 @@ calls across Claude, Codex, Grok, and Antigravity:
   delegates do not consume builder slots.
 - **Host headroom:** blocks builders below `8 GiB` `MemAvailable`, `6 GiB` free
   on `/` or the target workspace mount, or `4 GiB` free on `/dev/shm` (and
-  blocks all launches below `3 GiB` `MemAvailable`).
+  blocks all launches below `3 GiB` `MemAvailable`). Both host headroom and the
+  builder cap apply to the local host only—launches targeting a different linked
+  `environmentId` are not blocked by local saturation.
 - **Claude effort:** blocks `effort="max"` and `"ultrathink"` unless explicitly
   requested with `[max-effort: <reason>]`. Use `xhigh` for hard architecture or
   tricky bugs, and `high` for routine implementation.
@@ -70,20 +72,34 @@ Before launching the first wave:
 
 1. Refresh routing once (`python3 -I -B ~/.agents/usage/budget.py --refresh`)
    and call `orchestrator_capabilities` once per thread.
-2. Check host headroom and active/stalled children:
+2. Check host headroom, active/stalled children, and reachable linked workers
+   (`t3_environment_links` + `t3_environment_read` on each peer):
    ```sh
    python3 -I -B ~/.agents/skills/orchestration/scripts/resource_watch.py snapshot --path <repo>
    ```
+   When a linked worker is idle and the repo has a Git remote (no local GPU,
+   hardware, GUI, or uncommitted-edit dependency), prefer spilling builders or
+   heavy compiled builds onto it rather than saturating the local host.
 3. In compiled repositories, keep heavy parallel builds off `/dev/shm` unless
    you clean finished target dirs between waves, and avoid launching concurrent
    full-workspace `llvm-cov` runs on the same wave.
 
 ## 3. Builder briefs and slow-gate handoff (>5 min cache TTL)
 
-Give each builder its own isolated worktree (`isolation: "worktree"`), an
-explicit provider/model/effort, exact scope and out-of-scope boundaries,
-expected tests, and a clear reminder to work directly without spawning subagents
-or running its own review loop.
+Give each builder its own isolated worktree (`isolation: "worktree"` locally; on
+a linked worker, remote `delegate_task` rejects `isolation: "worktree"` and is
+for read-only reviews or single-checkout tasks—only use `t3_thread_launch` with
+`environmentId`, remote `projectId`, and
+`workspaceStrategy: { type: "worktree", baseRef: "origin/<default>", startFromOrigin: true }`
+when top-level worker threads are explicitly requested or authorized, otherwise
+keep isolated `delegate_task` worktrees local), an explicit provider/model/effort,
+exact scope and out-of-scope boundaries, expected tests, and a clear reminder to
+work directly without spawning subagents or running its own review loop. If the
+repo is not yet registered on the target worker (`t3_project_list` with
+`environmentId`), clone and register it once with `t3_project_clone` +
+`t3_project_create` using that `environmentId`. Uncommitted local edits do not
+cross environments—push a branch first or move the thread with
+`t3_thread_handoff`.
 
 Split fast inner loops from slow full-repo gates around the ~5-minute prompt
 cache TTL:
