@@ -79,6 +79,7 @@ class RepoFixture:
         if fork:
             self.git("-C", str(work), "remote", "add", "upstream", str(upstream))
             self.git("-C", str(work), "fetch", "upstream")
+            self.git("-C", str(work), "remote", "set-head", "upstream", "-a")
         if ahead:
             (work / "README").write_text("carry\n", encoding="utf-8")
             self.git("-C", str(work), "commit", "-am", "carry")
