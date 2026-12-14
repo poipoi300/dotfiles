@@ -82,6 +82,12 @@ applies. Do not wait idle, and do not change the candidate until every reviewer
 has finished. Council sets each reviewer's output contract; the roles' default
 report formats do not apply.
 
+When a code candidate changes UI, run the visual-consistency check from the
+`agent-roles` skill alongside the reviewers, in either mode. It is not a seat:
+it gets screenshots only, and its findings go under their own heading in the
+report without changing the gate or the panel's verdict. Say so in the report
+when it could not run.
+
 ## Code council
 
 `S` below is `~/.agents/skills/council/scripts`. `C` is one scratch directory
