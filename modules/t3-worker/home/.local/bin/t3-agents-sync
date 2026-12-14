@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Unattended user-space sync for T3 worker hosts (zero sudo).
+
+1. Fast-forward pulls `~/.config/arcus` when it is a git clone.
+2. Runs `arcus apply -n -json` and, iff every planned step is user-scoped
+   (`root == false`) and non-interactive, applies it with `-non-interactive -plan-hash`.
+   Root steps are never run unattended; they log a notice for manual `arcus apply`.
+3. Runs `python3 -I -B ~/.agents/launch.py sync` to refresh provider adapters and hooks.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+GRACEFUL_TERM_TIMEOUT_SECONDS = 15.0
+KILL_WAIT_TIMEOUT_SECONDS = 5.0
+
+
+def _find_arcus(home: Path) -> str | None:
+    found = shutil.which("arcus")
+    if found:
+        return found
+    for candidate in (home / ".local" / "bin" / "arcus", Path("/usr/local/bin/arcus")):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _signal_process_group(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        return
+
+
+def _stat_state_and_pgrp(stat_path: Path) -> tuple[str, int] | None:
+    try:
+        stat_text = stat_path.read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    rparen = stat_text.rfind(")")
+    if rparen < 0:
+        return None
+    fields = stat_text[rparen + 2 :].split()
+    if len(fields) < 3 or not fields[2].isdigit():
+        return None
+    return fields[0], int(fields[2])
+
+
+def _thread_group_has_live_thread(proc_entry: Path) -> bool:
+    task_dir = proc_entry / "task"
+    try:
+        tasks = list(task_dir.iterdir())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    for tid_entry in tasks:
+        parsed = _stat_state_and_pgrp(tid_entry / "stat")
+        if parsed is not None and parsed[0] not in ("Z", "X"):
+            return True
+    return False
+
+
+def _process_group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return True
+    # A zombie waiting for an outer subreaper keeps killpg(pgid, 0) succeeding;
+    # inspect /proc/<pid>/task so a zombie leader with live sibling threads still counts as live.
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        parsed = _stat_state_and_pgrp(entry / "stat")
+        if parsed is None or parsed[1] != pgid:
+            continue
+        if parsed[0] not in ("Z", "X"):
+            return True
+        if _thread_group_has_live_thread(entry):
+            return True
+    return False
+
+
+def _wait_process_group_exit(proc: subprocess.Popen[bytes], pgid: int, timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for the leader and all members of ``pgid`` to exit."""
+    deadline = time.monotonic() + timeout
+    while True:
+        proc.poll()
+        if not _process_group_alive(pgid):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.05, remaining))
+
+
+def _read_temp_text(handle: tempfile._TemporaryFileWrapper[bytes] | Any | None) -> str:
+    if handle is None:
+        return ""
+    handle.seek(0)
+    return handle.read().decode("utf-8", errors="replace")
+
+
+def _run_with_graceful_timeout(
+    cmd: list[str],
+    *,
+    timeout: float,
+    grace: float = GRACEFUL_TERM_TIMEOUT_SECONDS,
+    capture_output: bool = True,
+) -> tuple[int, str, str, bool]:
+    """Run ``cmd`` in its own process group with bounded teardown and lossy UTF-8 decoding.
+
+    Using file-backed stdout/stderr rather than pipes prevents descendants that inherit
+    FDs from blocking teardown, and waiting/signaling on the entire process group ensures
+    no child tree outlives the deadline even if the leader exits immediately on SIGTERM.
+    Returns ``(returncode, stdout, stderr, timed_out)``.
+    """
+    out_file = tempfile.TemporaryFile() if capture_output else None
+    err_file = tempfile.TemporaryFile() if capture_output else None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=out_file,
+            stderr=err_file,
+            start_new_session=True,
+        )
+        pgid = proc.pid
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _signal_process_group(pgid, signal.SIGTERM)
+            if not _wait_process_group_exit(proc, pgid, grace):
+                _signal_process_group(pgid, signal.SIGKILL)
+                _wait_process_group_exit(proc, pgid, KILL_WAIT_TIMEOUT_SECONDS)
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+        rc = proc.returncode if proc.returncode is not None else 124
+        return rc, _read_temp_text(out_file), _read_temp_text(err_file), timed_out
+    finally:
+        if out_file is not None:
+            out_file.close()
+        if err_file is not None:
+            err_file.close()
+
+
+def _pull_dotfiles(arcus_dir: Path) -> None:
+    if not (arcus_dir / ".git").exists():
+        return
+    try:
+        rc, out, err, timed_out = _run_with_graceful_timeout(
+            ["git", "-C", str(arcus_dir), "pull", "--ff-only"],
+            timeout=60,
+        )
+    except OSError as exc:
+        print(f"t3-agents-sync: git pull skipped ({exc})", file=sys.stderr)
+        return
+    if timed_out:
+        print("t3-agents-sync: git pull timed out after 60s; continuing", file=sys.stderr)
+    elif rc != 0:
+        detail = (err or out).strip().splitlines()
+        msg = detail[-1] if detail else f"exit {rc}"
+        print(f"t3-agents-sync: git pull skipped ({msg})", file=sys.stderr)
+
+
+def _apply_user_only_plan(arcus_bin: str) -> bool:
+    """Apply pending user-only arcus steps safely. Returns False only on apply/plan failure."""
+    try:
+        rc, out, err, timed_out = _run_with_graceful_timeout(
+            [arcus_bin, "apply", "-n", "-json"],
+            timeout=60,
+        )
+    except OSError as exc:
+        print(f"t3-agents-sync: arcus plan failed ({exc}); skipping arcus apply", file=sys.stderr)
+        return False
+
+    if timed_out:
+        print("t3-agents-sync: arcus plan timed out after 60s; skipping arcus apply", file=sys.stderr)
+        return False
+    if rc != 0:
+        detail = (err or out).strip().splitlines()
+        msg = detail[-1] if detail else f"exit {rc}"
+        print(f"t3-agents-sync: arcus plan failed ({msg}); skipping arcus apply", file=sys.stderr)
+        return False
+
+    try:
+        plan: Any = json.loads(out)
+    except json.JSONDecodeError as exc:
+        print(f"t3-agents-sync: invalid JSON from arcus plan ({exc}); skipping arcus apply", file=sys.stderr)
+        return False
+
+    if not isinstance(plan, dict):
+        print("t3-agents-sync: unexpected arcus plan payload; skipping arcus apply", file=sys.stderr)
+        return False
+
+    steps = plan.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return True
+
+    if plan.get("requires_interactive") is True:
+        print("t3-agents-sync: arcus plan requires interactive confirmation; run `arcus apply` manually", file=sys.stderr)
+        return True
+
+    non_user_steps = [step for step in steps if not isinstance(step, dict) or step.get("root") is not False]
+    if non_user_steps:
+        print(
+            f"t3-agents-sync: skipping {len(non_user_steps)} root/non-user arcus step(s); run `arcus apply` manually",
+            file=sys.stderr,
+        )
+        return True
+
+    plan_hash = plan.get("plan_hash")
+    if not isinstance(plan_hash, str) or not plan_hash.strip():
+        print("t3-agents-sync: arcus plan missing plan_hash; skipping arcus apply", file=sys.stderr)
+        return False
+
+    try:
+        apply_rc, apply_out, apply_err, apply_timed_out = _run_with_graceful_timeout(
+            [arcus_bin, "apply", "-non-interactive", "-plan-hash", plan_hash.strip()],
+            timeout=120,
+        )
+    except OSError as exc:
+        print(f"t3-agents-sync: arcus apply failed ({exc})", file=sys.stderr)
+        return False
+
+    if apply_timed_out:
+        print("t3-agents-sync: arcus apply timed out after 120s (sent SIGTERM)", file=sys.stderr)
+        return False
+    if apply_rc != 0:
+        detail = (apply_err or apply_out).strip().splitlines()
+        msg = detail[-1] if detail else f"exit {apply_rc}"
+        print(f"t3-agents-sync: arcus apply failed ({msg})", file=sys.stderr)
+        return False
+    return True
+
+
+def run_sync(home: Path | None = None) -> int:
+    root_home = Path.home() if home is None else home
+    arcus_dir = root_home / ".config" / "arcus"
+    _pull_dotfiles(arcus_dir)
+
+    apply_ok = True
+    arcus_bin = _find_arcus(root_home)
+    if arcus_bin is not None:
+        apply_ok = _apply_user_only_plan(arcus_bin)
+    elif arcus_dir.is_dir():
+        print("t3-agents-sync: arcus executable not found; skipping arcus apply", file=sys.stderr)
+        apply_ok = False
+
+    launch_script = root_home / ".agents" / "launch.py"
+    if not launch_script.is_file():
+        print(f"t3-agents-sync: missing {launch_script}", file=sys.stderr)
+        return 1
+
+    try:
+        launch_rc, _, _, launch_timed_out = _run_with_graceful_timeout(
+            [sys.executable, "-I", "-B", str(launch_script), "sync"],
+            timeout=120,
+            capture_output=False,
+        )
+    except OSError as exc:
+        print(f"t3-agents-sync: launch.py sync failed ({exc})", file=sys.stderr)
+        return 1
+    if launch_timed_out:
+        print("t3-agents-sync: launch.py sync timed out after 120s", file=sys.stderr)
+        return 1
+    if launch_rc != 0:
+        return launch_rc
+    return 0 if apply_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_sync())

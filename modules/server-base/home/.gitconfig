@@ -1,0 +1,22 @@
+[include]
+	# Name and email live in a machine-local file (~/.config/git/identity), never in public dotfiles.
+	path = ~/.config/git/identity
+[init]
+	defaultBranch = main
+[core]
+	autocrlf = input
+	pager = delta
+[interactive]
+	diffFilter = delta --color-only
+[delta]
+	navigate = true
+[merge]
+	conflictStyle = zdiff3
+[pull]
+	rebase = false
+[credential "https://github.com"]
+	helper =
+	helper = !/usr/bin/gh auth git-credential
+[credential "https://gist.github.com"]
+	helper =
+	helper = !/usr/bin/gh auth git-credential
