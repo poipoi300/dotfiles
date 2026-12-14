@@ -45,6 +45,15 @@ independently; weak ones ("make it work") invite unnecessary clarification.
 - **Delivery:** note alternative/superior approaches and tradeoffs concisely before (or alongside) implementing, then proceed with one best implementation unless the choice is costly to redo (`AGENTS.md`).
 - **Libraries:** standard library by default; adopt a specialized library when it has genuinely solved the hard problems (see Opinionated Tech Picks). Cross-platform rules and stack choice are the project-setup skill.
 
+## Shared systems ship with their enforcement
+A shared system (theme tokens, shared widgets, input bindings, an HTTP client pool, the set of UI screens) that nothing enforces gets bypassed by the next feature. The change that introduces one also makes bypassing it fail, at the highest level that works:
+
+1. **Compile time:** an exhaustive enum or registration macro, so an unregistered screen or binding does not build.
+2. **Lint:** ban the raw call or type (clippy `disallowed-methods`, Ruff `banned-api`, Biome `noRestrictedImports`) with an error that names the canonical system to use instead.
+3. **Source-audit test:** where no lint can express it, count the remaining bypasses per file against a committed baseline. Fail when a count rises, and also when it falls without the baseline being lowered, so counts only shrink.
+
+Plant a bypass and watch the check fail before relying on it. The change that retires a shared system also removes its checks, baselines, and registrations, and points any ban that named it at the replacement. Then confirm a gate runs the check (`forge` skill, "One registry").
+
 ## Opinionated Tech Picks
 Pick the tool that already solved the hard problem; keep it reactive and compact:
 

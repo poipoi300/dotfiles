@@ -93,10 +93,19 @@ uv run --project ~/src/forge-dashboard forge-dashboard manifest validate <repo>
     second copy. Set each check's `argv` to run its hook
     (`uv run --locked pre-commit run <id> --hook-stage <stage> --all-files`)
     and its `stage` to match, so the command lives only in the hook.
-- **Gates only tighten.** Never lower a threshold, add an exclusion or
-  blanket-suppress a lint to land a change. This is the first entry in
-  forge's `AGENTS.md` "The ways to hurt yourself". That section is rewritten
-  per project, so keep the rule there when you rewrite it.
+- **A check no gate runs enforces nothing.** When a change adds a lint, an
+  audit test or a suite that enforces a shared system (coding skill), trace it
+  to a hook id in the registry and to the CI step that runs that hook's stage.
+  A new test target, crate, package or feature flag is easily outside the
+  existing command's scope. Prove the wiring: plant a violation in a tracked
+  file (`--all-files` skips untracked ones), run
+  `uv run --locked pre-commit run <id> --hook-stage <stage> --all-files`, and
+  see it fail. When the system is retired, drop any gate that existed only for
+  it from the registry, the hooks and CI in the same change; shared gates stay.
+- **Gates only tighten.** Never lower a threshold, add an exclusion, raise a
+  ratchet baseline or blanket-suppress a lint to land a change. This is the
+  first entry in forge's `AGENTS.md` "The ways to hurt yourself". That section
+  is rewritten per project, so keep the rule there when you rewrite it.
 
 ## CI comes from forge
 
