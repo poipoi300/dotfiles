@@ -1,0 +1,14 @@
+[Unit]
+Description=Turn off LocalSearch (Tracker) indexing in GSettings
+ConditionPathExists=/usr/share/glib-2.0/schemas/org.freedesktop.Tracker3.Miner.Files.gschema.xml
+
+[Service]
+Type=oneshot
+# Keep arguments quote-free: test/localsearch-disabled.sh replays these lines through sh.
+ExecStart=/usr/bin/gsettings set org.freedesktop.Tracker3.Miner.Files index-recursive-directories []
+ExecStart=/usr/bin/gsettings set org.freedesktop.Tracker3.Miner.Files index-single-directories []
+ExecStart=/usr/bin/gsettings set org.freedesktop.Tracker3.Miner.Files enable-monitors false
+ExecStart=/usr/bin/gsettings set org.freedesktop.Tracker3.Miner.Files crawling-interval -2
+
+[Install]
+WantedBy=default.target

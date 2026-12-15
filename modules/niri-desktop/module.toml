@@ -11,4 +11,7 @@ local  = ["niri-poipoi"]   # niri + hide-cursor/show-cursor actions (autoscroll)
 
 [units]
 system = ["NetworkManager.service", "NetworkManager-dispatcher.service"]
-user   = ["dms.service"]
+# localsearch (a nautilus dependency, which xdg-desktop-portal-gnome needs) indexes all of $HOME.
+# The empty localsearch-*.service files in home/ mask its D-Bus-activated units (systemd treats a
+# zero-byte unit as masked); localsearch-settings clears the indexed folders, which Nautilus reads too.
+user   = ["dms.service", "localsearch-settings.service"]
