@@ -1,0 +1,77 @@
+# Personal fork of LizardByte Sunshine (game stream host for Moonlight) with VoidLink USB wired
+# streaming through usbmuxd (poipoi300/Sunshine#4) and pen barrel roll (poipoi300/Sunshine#1).
+# Replaces the AUR sunshine, which ignores `usb_wired_streaming_enabled`.
+# Follows upstream's packaging/linux/Arch/PKGBUILD and .install at the pinned commit, without its
+# test and CI switches. Submodules are pinned by that commit; CPM dependencies, fetched while
+# building, are fixed by the fork's package-lock.cmake (commits or release tags).
+# To update: sync the fork with upstream, then bump `_commit` and `pkgver` (`git describe --tags`).
+pkgname=sunshine-poipoi
+_pkgname=Sunshine
+_commit=09c38c5a2608aaedbac806249cbcfc35aecf7271
+_base=2026.1205.172947
+pkgver=2026.1205.172947.r2.g09c38c5a
+pkgrel=1
+pkgdesc="Self-hosted game stream host for Moonlight (personal fork with VoidLink USB streaming and pen barrel roll)"
+arch=(x86_64)
+url="https://github.com/poipoi300/Sunshine"
+license=(GPL-3.0-only)
+depends=(avahi curl gcc-libs gtk3 hicolor-icon-theme libayatana-appindicator libcap libdrm libevdev
+         libmfx libpipewire libpulse libva libx11 libxcb libxfixes libxrandr libxtst miniupnpc
+         numactl openssl opus qt6-base qt6-svg udev vulkan-icd-loader which)
+makedepends=(appstream boost boost-libs cmake cuda desktop-file-utils git github-cli make nodejs npm
+             python-jinja shaderc)
+optdepends=('cuda: Nvidia GPU encoding support'
+            'libva-mesa-driver: AMD GPU encoding support'
+            'usbmuxd: VoidLink USB wired streaming')
+provides=("sunshine=$_base")
+conflicts=(sunshine)
+options=(!debug)
+install=sunshine-poipoi.install
+source=("$_pkgname::git+$url.git#commit=$_commit")
+sha256sums=('SKIP')   # the commit hash pins the source
+
+prepare() {
+  cd "$_pkgname"
+  git submodule update --init --recursive --depth 1
+}
+
+build() {
+  # Reported as Sunshine's own version; unset, it calls itself 0.0.0.
+  export BRANCH=master BUILD_VERSION="$_base" COMMIT="$_commit"
+  export CFLAGS="${CFLAGS/-Werror=format-security/}"
+  export CXXFLAGS="${CXXFLAGS/-Werror=format-security/}"
+  # CPM clones poipoi300/moonlight-common-c-local, a private repository, and makepkg hides the
+  # user's git config: pass the GitHub CLI's credential helper (needs `gh auth login` once).
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.https://github.com.helper
+  export GIT_CONFIG_VALUE_0='!/usr/bin/gh auth git-credential'
+  export CUDA_PATH=/opt/cuda NVCC_CCBIN=/usr/bin/g++
+  # As upstream: when cuda pins an older gcc, nvcc must use that one.
+  local _cuda_gcc
+  _cuda_gcc="$(LC_ALL=C pacman -Si cuda | grep -Pom1 '^Depends On\s*:.*\bgcc\K[0-9]+\b' || true)"
+  [[ -n $_cuda_gcc ]] && export NVCC_CCBIN="/usr/bin/g++-$_cuda_gcc"
+  export MAKEFLAGS="${MAKEFLAGS:--j$(nproc)}"
+  cmake -S "$_pkgname" -B build -Wno-dev \
+    -D CMAKE_BUILD_TYPE=Release \
+    -D BUILD_DOCS=OFF \
+    -D BUILD_TESTS=OFF \
+    -D CMAKE_INSTALL_PREFIX=/usr \
+    -D SUNSHINE_EXECUTABLE_PATH=/usr/bin/sunshine \
+    -D SUNSHINE_ASSETS_DIR=share/sunshine \
+    -D SUNSHINE_PUBLISHER_NAME=poipoi300 \
+    -D SUNSHINE_PUBLISHER_WEBSITE="$url" \
+    -D SUNSHINE_PUBLISHER_ISSUE_URL="$url/issues"
+  cmake --build build
+}
+
+check() {
+  appstreamcli validate --no-net build/dev.lizardbyte.app.Sunshine.metainfo.xml
+  desktop-file-validate build/dev.lizardbyte.app.Sunshine.desktop
+  desktop-file-validate build/dev.lizardbyte.app.Sunshine.terminal.desktop
+  ./build/sunshine --version
+  # The reason this fork exists: fail if a build ever loses it.
+  grep -aq usb_wired_streaming_enabled build/sunshine
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+}

@@ -2,13 +2,14 @@ description = "Gaming: Steam, MangoHud and GOverlay, Proton tools"
 category    = "games"
 
 [packages]
-local  = ["cosmos-cheathappens"]   # closed source, runs as root via sudo (user accepted)
+local  = ["cosmos-cheathappens",   # closed source, runs as root via sudo (user accepted)
+          "sunshine-poipoi"]       # own fork: VoidLink USB streaming, pen barrel roll
 pacman = ["steam", "mangohud", "goverlay", "lutris", "prismlauncher",
           "flite",          # Minecraft's narrator loads libflite on Linux
           "protontricks",   # winetricks for Proton games
           "avahi",          # Sunshine advertises itself to Moonlight/VoidLink clients over mDNS
           "usbmuxd"]        # Apple USB multiplexer: Sunshine's VoidLink USB tunnel reaches the iPad through it
-aur    = ["heroic-games-launcher-bin", "r2modman-bin", "osu-lazer-bin", "sunshine",
+aur    = ["heroic-games-launcher-bin", "r2modman-bin", "osu-lazer-bin",
           "protonplus"]   # GE-Proton and other compatibility tools
 
 [units]
