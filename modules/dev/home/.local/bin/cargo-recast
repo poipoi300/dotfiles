@@ -1,0 +1,9 @@
+#!/bin/sh
+# Use the local, reviewed release build. Never build a tool inside an app edit.
+set -eu
+bin="$HOME/src/cargo-recast/target/release/cargo-recast"
+if [ ! -x "$bin" ]; then
+    printf '%s\n' 'Recast is not built. See the dev module README for setup.' >&2
+    exit 127
+fi
+exec "$bin" "$@"

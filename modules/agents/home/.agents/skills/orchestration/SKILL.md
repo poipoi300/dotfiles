@@ -21,6 +21,10 @@ Helper scripts live in `S = ~/.agents/skills/orchestration/scripts`.
 
 ## 1. Decompose, size, and sequence before spawning
 
+- For live Rust app work, use the [Rust edit loop](../project-setup/SKILL.md#rust-edit-loop).
+  One thread owns the running app and records observations on the default
+  branch. Assign each worker its own checkout, a feature and a verification
+  target. Keep workers on that machine so they can reach the same session.
 - **Target small PRs (~1–3k LOC).** Split larger epics into cohesive slices
   before delegating. Monolith PRs inflate rebase churn and force multi-round
   rework.

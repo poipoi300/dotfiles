@@ -17,6 +17,10 @@ user owns follow `AGENTS.md` "Fixing what you find broken"):
   data leaking into training targets).
 - Hardcoded paths or magic numbers that should be config parameters.
 
+For Rust app edits, check for a live session first with the
+[Rust edit loop](../project-setup/SKILL.md#rust-edit-loop). A project-specific
+live runner takes precedence.
+
 ## Goal-driven execution
 
 Turn tasks into verifiable goals:

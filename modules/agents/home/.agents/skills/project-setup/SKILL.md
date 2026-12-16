@@ -161,6 +161,9 @@ The global instructions' "Preferred stack" lists the defaults. Choose by job:
   (`split-debuginfo = "unpacked"`, `-fuse-ld=...`, `RUSTC_BOOTSTRAP`, `-Z`)
   in a repository's `Cargo.toml` or `.cargo/config.toml`: `unpacked` breaks
   Windows MSVC, and global linker flags break `wasm32` and cross-targets.
+- **Live app development** follows [the Rust edit loop](#rust-edit-loop).
+  When setting up a native binary, include its launch command in the
+  project's run instructions and exercise an edit before handing it over.
 - **Keep one Cargo target scope during edit loops:** alternating between
   `--workspace` and `-p <subset>` changes Cargo's unified feature set across
   shared dependencies (including dev-dependencies), invalidating compiled
@@ -198,6 +201,41 @@ The global instructions' "Preferred stack" lists the defaults. Choose by job:
   automation belongs to forge, like the rest of CI. If forge has no release
   workflow, raise that in forge. Never let a packaging tool generate a
   workflow into the project.
+
+### Rust edit loop
+
+Use the project's live runner when it has one. For trusted native Cargo
+binaries, run Recast commands inside the Git checkout or worktree. Check
+`cargo recast status --json` before an edit. Read the JSON even on nonzero
+exit. A rejection means the last good revision is still running. A missing
+launcher, exit 127 or `unavailable` means there is no usable session here.
+Use scoped Cargo checks for those cases, libraries and unsupported targets.
+
+- **Setup.** Give recurring updates named functions or inherent methods.
+  Keep durable state in the host. Use stable keys for changeable fields and
+  menus. Define the default, fallback or migration when a key disappears
+  or changes type. The owner runs `cargo recast init` once during setup and commits the
+  instructions it appends to the project's `AGENTS.md` before sharing.
+- **Session owner.** Reuse the current session. When starting a live test,
+  run `cargo recast --locked --bin NAME` for saves or add `--follow main`
+  in a clean checkout of that branch to follow completed merges. Substitute
+  the actual default branch for `main`. Keep the
+  session alive while the user tests. Follow GUI and audio isolation rules.
+- **Workers.** Run `cargo recast check --json` in your worktree. It checks
+  the diff against the accepted version without invoking Cargo or activating
+  code. Use `cargo recast preview -- ARGS` for a private run, adding
+  `--from-live` before `--` when the app exports a checkpoint via
+  `recast_state::Session::offer`.
+  Preview processes share external services and files by default. Use
+  disposable saves and isolated outputs. Keep the project's required gates.
+- **On failure.** Read the attempted and running revisions, error and hint.
+  Fix the source and recheck. For a rebuild boundary, keep the live app
+  running and report which change needs migration or an explicit relaunch.
+  Let the session owner decide when to restart.
+- **After each merge.** Verify the accepted commit and relevant behavior in
+  the same process. Record the action, observed state and any issue with
+  its fixing revision. Keep the latest result or a bounded log. Clean up
+  only sessions and temporary data you created.
 
 ## Python
 

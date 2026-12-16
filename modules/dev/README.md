@@ -7,6 +7,12 @@ Python environments are per project: uv, or pixi when conda packages are needed 
 
 Rust comes from rustup (`rustup default stable`).
 
+The `cargo recast` launcher runs a local release of
+[Cargo Recast](https://github.com/poipoi300/cargo-recast) for live edits.
+Check out a trusted revision at `~/src/cargo-recast` and run
+`cargo build --release --locked --bin cargo-recast` in that checkout.
+The launcher forwards arguments and never starts a build itself.
+
 Claude Code is the vendor's native install, not a package: `~/.local/bin/claude` links into
 `~/.local/share/claude/versions/`. It gets releases before the AUR package does, and it updates
 itself (`claude update`; background updates are off via `autoUpdates: false`). This
