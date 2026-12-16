@@ -450,6 +450,7 @@ class StaleSkillLink:
     path: Path
     target: Path
     provider: str = "claude"
+    live: bool = False  # a working link in a retired folder, removed although its target exists
 
 
 def skill_link_roots(home: Path) -> dict[str, Path]:
@@ -458,13 +459,18 @@ def skill_link_roots(home: Path) -> dict[str, Path]:
     Grok scans ~/.agents/skills itself (including per-file symlinks). Codex also scans
     ~/.agents/skills, but ignores symlinked SKILL.md files (such as arcus's per-file
     links), so those are linked as directory symlinks into ~/.codex/skills pointing at
-    the real skill directory where SKILL.md is a regular file.
+    the real skill directory where SKILL.md is a regular file. Antigravity scans ~/.agents/skills
+    itself; see retired_skill_link_roots."""
+    return {"claude": home / ".claude/skills", "codex": home / ".codex/skills"}
 
-    Antigravity's global skills folder is also the one T3 links into its Antigravity profile."""
-    roots = {"claude": home / ".claude/skills", "codex": home / ".codex/skills"}
-    if provider_enabled(home, "antigravity"):
-        roots["antigravity"] = home / ".gemini/config/skills"
-    return roots
+
+def retired_skill_link_roots(home: Path) -> dict[str, Path]:
+    """Folders shared skills used to be linked into; links there to shared skills are removed.
+
+    Antigravity 1.5.30 denies read_file through links in its config/skills folder ("Matches
+    hardcoded system protection boundary rule"), so every skill it listed from there was unreadable.
+    It reads the same skills through ~/.agents/skills, which it scans by default."""
+    return {"antigravity": home / ".gemini/config/skills"} if provider_enabled(home, "antigravity") else {}
 
 
 def _codex_symlink_skill_target(skill: Path) -> Path | None:
@@ -524,18 +530,22 @@ def plan_stale_skill_links(
     claimed_paths: set[Path] | None = None,
 ) -> list[StaleSkillLink]:
     """Dangling symlinks in provider skill folders whose target sits directly inside ~/.agents/skills
-    or one of its resolved per-file-symlink skill roots."""
+    or one of its resolved per-file-symlink skill roots, and links in retired folders to shared skills."""
     source = home / ".agents/skills"
     if not source.is_dir():
         return []
     allowed_parents = {Path(os.path.normpath(source)), source.resolve()}
+    shared_skills: dict[str, Path] = {}  # name -> the folder plan_skill_links linked it to
     for skill in source.iterdir():
         if skill.is_dir():
+            shared_skills[skill.name] = skill.resolve()
             codex_target = _codex_symlink_skill_target(skill)
             if codex_target is not None:
                 allowed_parents.add(codex_target.parent)
     stale: list[StaleSkillLink] = []
-    for provider, root in skill_link_roots(home).items():
+    roots = [(provider, root, False) for provider, root in skill_link_roots(home).items()]
+    roots += [(provider, root, True) for provider, root in retired_skill_link_roots(home).items()]
+    for provider, root, retired in roots:
         if problems is not None and provider in problems:
             continue
         if not root.is_dir():
@@ -544,11 +554,15 @@ def plan_stale_skill_links(
         for entry in sorted(root.iterdir()):
             if claimed_paths and entry in claimed_paths:
                 continue
-            if not entry.is_symlink() or entry.exists():
+            if not entry.is_symlink():
                 continue
             try:
                 raw_target = os.readlink(entry)
             except OSError:
+                continue
+            if entry.exists():
+                if retired and shared_skills.get(entry.name) == entry.resolve():
+                    stale.append(StaleSkillLink(entry, Path(raw_target), provider, live=True))
                 continue
             cand_raw = Path(os.path.normpath(entry.parent / raw_target))
             cand_res = Path(os.path.normpath(resolved_parent / raw_target))
@@ -973,7 +987,10 @@ def apply(home: Path, registry_path: Path, problems: dict | None = None) -> list
                     create_skill_link(link)  # a read-only skills folder fails here
                     done_links.append(link)
                 for stale in (link for link in stale_links if link.provider == provider):
-                    if stale.path.is_symlink() and not stale.path.exists():
+                    # Recheck: the link must still be the one planned (dangling, or unchanged if live).
+                    if stale.path.is_symlink() and (
+                        os.readlink(stale.path) == str(stale.target) if stale.live else not stale.path.exists()
+                    ):
                         stale.path.unlink()
                         done_removed.append(stale)
             except (SyncError, ValueError, OSError) as error:
@@ -1019,7 +1036,8 @@ def main(argv: list[str] | None = None) -> int:
             changes = apply(home, registry)
         for change in changes:
             if isinstance(change, StaleSkillLink):
-                verb = "would remove dangling link" if args.command == "check" or args.dry_run else "removed dangling link"
+                kind = "retired link" if change.live else "dangling link"
+                verb = f"would remove {kind}" if args.command == "check" or args.dry_run else f"removed {kind}"
             else:
                 verb = "would update" if args.command == "check" or args.dry_run else "updated"
             print(f"{verb}: {change.path}")

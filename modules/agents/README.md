@@ -13,9 +13,11 @@ deployed as `~/.agents` and ported from the Windows setup.
 | Tests | `home/.agents/tests/`, `home/.agents/hooks/tests/` |
 | RTK (github.com/rtk-ai/rtk) and the Impeccable engine, pinned and checksummed | `pkg/rtk/`, `pkg/impeccable-engine/` |
 
-Skills sync to Claude (`~/.claude/skills`), Codex (`~/.codex/skills`) and Antigravity
-(`~/.gemini/config/skills`) through `skill_link_roots` in `sync.py`; Grok reads
-`~/.agents/skills` itself. Keep this list updated when adding or removing providers.
+Skills sync to Claude (`~/.claude/skills`) and Codex (`~/.codex/skills`) through
+`skill_link_roots` in `sync.py`; Antigravity and Grok read `~/.agents/skills` themselves.
+Antigravity 1.5.30 refuses to read skills through links in `~/.gemini/config/skills`, so
+`sync.py` removes the links it used to make there (`retired_skill_link_roots`). Keep this list
+updated when adding or removing providers.
 
 Not in this module, on purpose: `settings.json` for Claude and `config.toml`/`hooks.json` for
 Codex (they hold local state), the MCP registry `mcp.json` (see `mcp.example.json`), usage
@@ -71,7 +73,7 @@ state, `config.json`, `projects/`, or `skills`).
 | | Antigravity CLI | Grok Build |
 |---|---|---|
 | Instructions | `~/.gemini/config/AGENTS.md` (global rule, linked into T3 `--gemini-dir` profiles) | `~/.grok/rules/AGENTS.md` (global rule) |
-| Skills | links in `~/.gemini/config/skills/`, the folder T3 also links into its profile | scans `~/.agents/skills` itself |
+| Skills | scans `~/.agents/skills` itself; `~/.gemini/config/skills/` (also linked into T3 profiles) holds no shared-skill links, because reads through them are denied | scans `~/.agents/skills` itself |
 | MCP servers | owned entries in `~/.gemini/config/mcp_config.json` (linked into T3 profiles) | owned `[mcp_servers.<name>]` tables in `~/.grok/config.toml` |
 | Roles | `~/.gemini/config/agents/*.md`: subagents, Claude tool grants mapped to native tools | `~/.grok/agents/*.md`, which win over the same names in `~/.claude/agents` |
 | Hooks | named entry `agents-common` in `~/.gemini/config/hooks.json` | whole file `~/.grok/hooks/agents.json` |
