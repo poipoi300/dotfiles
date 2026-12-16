@@ -1,0 +1,3 @@
+# PreSonus Revelator IO 24 (VID 194f, PID 0422): grant the logged-in seat user
+# access to the vendor-specific USB control interface (Interface 5).
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="194f", ATTR{idProduct}=="0422", TAG+="uaccess"

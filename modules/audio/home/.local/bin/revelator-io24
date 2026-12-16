@@ -1,0 +1,992 @@
+#!/usr/bin/env python3
+"""PreSonus Revelator IO 24 (194f:0422) Linux preamp restore & front-knob sync.
+
+Communicates with USB Interface 5 (vendor-specific XMOS GetP/SetP control
+channel) without interfering with ALSA/PipeWire audio (Interfaces 0..4).
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass, replace
+import errno
+import fcntl
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import struct
+import sys
+import tempfile
+import time
+from typing import Any, Callable, NoReturn, Protocol
+
+VENDOR_ID = 0x194F
+PRODUCT_ID = 0x0422
+CTRL_INTERFACE = 5
+CTRL_ALT_SETTING = 1
+EP_OUT = 0x01
+EP_IN = 0x81
+
+MIN_GAIN_DB = 0.0
+MAX_GAIN_DB = 60.0
+DEFAULT_CH1_GAIN_DB = 36.0
+EXIT_CONFIG_ERROR = 78
+
+JAST_REPLY_LEN = 240
+JAST_TAG = b"tSaJ"
+
+FLAG_CH1_FAT_BYPASS = 1 << 5
+FLAG_CH2_FAT_BYPASS = 1 << 6
+PHANTOM_CH1_MASK = 1 << 0
+PHANTOM_CH2_MASK = 1 << 8
+
+KNOB_EPSILON = 0.005
+GAIN_EPSILON = 0.05
+GAIN_SETTLE_S = 0.3
+POLL_INTERVAL_S = 0.1
+RECONNECT_INTERVAL_S = 2.0
+SAVE_DEBOUNCE_S = 0.5
+SAVE_RETRY_INTERVAL_S = 5.0
+MAX_CONSECUTIVE_FAILURES = 3
+MAX_PROTOCOL_ERRORS = 5
+PROTOCOL_WARN_INTERVAL_S = 30.0
+USB_TIMEOUT_MS = 250
+IPC_MAX_BYTES = 4096
+IPC_CLIENT_TIMEOUT_S = 0.5
+IPC_REQUEST_TIMEOUT_S = 5.0
+
+# Read-only IN control transfers used by Universal Control to wake Interface 5.
+UNLOCK_CTRL_TRANSFERS = (
+    (0xC0, 0xA5, 0x0000, 0x0004, 16),
+    (0xC0, 0xA5, 0x0000, 0x0004, 112),
+    (0xA1, 0x02, 0x0100, 0x0005, 1),
+    (0xA1, 0x01, 0x0100, 0x0005, 4),
+    (0xC1, 0x00, 0x0000, 0x0005, 2),
+    (0xC1, 0x01, 0x0000, 0x0005, 4),
+    (0xC1, 0x01, 0x0100, 0x0005, 4),
+)
+
+LOG = logging.getLogger("revelator-io24")
+
+
+class RevelatorError(RuntimeError):
+    """Base error for Revelator IO 24 communication."""
+
+
+class DeviceNotFoundError(RevelatorError):
+    """Raised when the Revelator IO 24 is not attached on USB."""
+
+
+class TransportError(RevelatorError):
+    """Raised on USB I/O or permission failures."""
+
+
+class ProtocolError(RevelatorError):
+    """Raised on malformed replies from the device."""
+
+
+class DependencyError(RevelatorError):
+    """Raised when a required runtime dependency (python-pyusb) is missing."""
+
+
+class AlreadyRunningError(RevelatorError):
+    """Raised when another daemon instance already holds the runtime lock."""
+
+
+def clamp(value: float, lo: float, hi: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite value: {value!r}")
+    return max(lo, min(hi, float(value)))
+
+
+def gain_to_knob(gain_db: float) -> float:
+    return round(clamp(gain_db, MIN_GAIN_DB, MAX_GAIN_DB) / MAX_GAIN_DB, 4)
+
+
+def knob_to_gain(knob: float) -> float:
+    return round(clamp(knob, 0.0, 1.0) * MAX_GAIN_DB, 1)
+
+
+@dataclass(frozen=True)
+class HardwareSnapshot:
+    flags: int
+    monitor_blend: float
+    phones_vol: float
+    main_vol: float
+    ch1_gain_db: float
+    ch2_gain_db: float
+    phantom_mask: int
+
+    @property
+    def ch1_phantom(self) -> bool:
+        return bool(self.phantom_mask & PHANTOM_CH1_MASK)
+
+    @property
+    def ch2_phantom(self) -> bool:
+        return bool(self.phantom_mask & PHANTOM_CH2_MASK)
+
+    @property
+    def ch1_fat_bypass(self) -> bool:
+        return bool(self.flags & FLAG_CH1_FAT_BYPASS)
+
+    @property
+    def ch2_fat_bypass(self) -> bool:
+        return bool(self.flags & FLAG_CH2_FAT_BYPASS)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ch1_gain_db": round(self.ch1_gain_db, 1),
+            "ch2_gain_db": round(self.ch2_gain_db, 1),
+            "ch1_phantom": self.ch1_phantom,
+            "ch2_phantom": self.ch2_phantom,
+            "ch1_fat_bypass": self.ch1_fat_bypass,
+            "ch2_fat_bypass": self.ch2_fat_bypass,
+            "main_vol": round(self.main_vol, 4),
+            "phones_vol": round(self.phones_vol, 4),
+            "monitor_blend": round(self.monitor_blend, 4),
+            "flags": f"0x{self.flags:04x}",
+            "phantom_mask": f"0x{self.phantom_mask:04x}",
+        }
+
+
+@dataclass
+class DeviceState:
+    ch1_gain_db: float = DEFAULT_CH1_GAIN_DB
+    ch1_phantom: bool = True
+    ch1_fat_bypass: bool = True
+    ch2_gain_db: float = 0.0
+    ch2_phantom: bool = False
+    ch2_fat_bypass: bool = True
+
+    def normalized(self) -> DeviceState:
+        return DeviceState(
+            ch1_gain_db=round(clamp(self.ch1_gain_db, MIN_GAIN_DB, MAX_GAIN_DB), 1),
+            ch1_phantom=bool(self.ch1_phantom),
+            ch1_fat_bypass=bool(self.ch1_fat_bypass),
+            ch2_gain_db=round(clamp(self.ch2_gain_db, MIN_GAIN_DB, MAX_GAIN_DB), 1),
+            ch2_phantom=bool(self.ch2_phantom),
+            ch2_fat_bypass=bool(self.ch2_fat_bypass),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self.normalized())
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DeviceState:
+        if not isinstance(data, dict):
+            raise ValueError("state JSON must be an object")
+        defaults = cls()
+
+        def read_float(key: str, default: float) -> float:
+            val = data.get(key, default)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"{key} must be a number")
+            return clamp(float(val), MIN_GAIN_DB, MAX_GAIN_DB)
+
+        def read_bool(key: str, default: bool) -> bool:
+            val = data.get(key, default)
+            if not isinstance(val, bool):
+                raise ValueError(f"{key} must be a boolean")
+            return val
+
+        return cls(
+            ch1_gain_db=round(read_float("ch1_gain_db", defaults.ch1_gain_db), 1),
+            ch1_phantom=read_bool("ch1_phantom", defaults.ch1_phantom),
+            ch1_fat_bypass=read_bool("ch1_fat_bypass", defaults.ch1_fat_bypass),
+            ch2_gain_db=round(read_float("ch2_gain_db", defaults.ch2_gain_db), 1),
+            ch2_phantom=read_bool("ch2_phantom", defaults.ch2_phantom),
+            ch2_fat_bypass=read_bool("ch2_fat_bypass", defaults.ch2_fat_bypass),
+        )
+
+
+def frame_packet(seq: int, body: bytes) -> bytes:
+    # The Revelator IO 24 firmware echoes only the low 8-bit sequence byte (offset 4).
+    return struct.pack("<HBBI", 8 + len(body), 0x01, 0x01, seq & 0xFF) + body
+
+
+def build_jast_query() -> bytes:
+    return b"PteG" + b"lppA" + struct.pack("<I", 0) + JAST_TAG + struct.pack("<I", 0xDC) + (b"\x00" * 212)
+
+
+def parse_jast_reply(resp: bytes) -> HardwareSnapshot:
+    if len(resp) < JAST_REPLY_LEN or resp[20:24] != JAST_TAG:
+        raise ProtocolError(f"unexpected JaSt reply: len={len(resp)}, tag={resp[20:24]!r}")
+
+    def u32(slot: int) -> int:
+        return struct.unpack_from("<I", resp, 28 + 4 * slot)[0]
+
+    def f32(slot: int, name: str) -> float:
+        val = struct.unpack_from("<f", resp, 28 + 4 * slot)[0]
+        if not math.isfinite(val):
+            raise ProtocolError(f"non-finite JaSt {name} at slot {slot}: {val!r}")
+        return val
+
+    return HardwareSnapshot(
+        flags=u32(44),
+        monitor_blend=f32(45, "monitor_blend"),
+        phones_vol=f32(46, "phones_vol"),
+        main_vol=f32(47, "main_vol"),
+        ch1_gain_db=f32(48, "ch1_gain_db"),
+        ch2_gain_db=f32(49, "ch2_gain_db"),
+        phantom_mask=u32(52),
+    )
+
+
+def build_set_mic_gain(ch: int, gain_db: float) -> bytes:
+    if ch not in (0, 1):
+        raise ValueError(f"invalid mic channel: {ch}")
+    val = clamp(gain_db, MIN_GAIN_DB, MAX_GAIN_DB)
+    return b"PteS" + b"lppA" + struct.pack("<I", 0) + b"araP" + struct.pack("<IIIf", 0x14, ch, 3, val)
+
+
+def build_set_phantom_48v(ch: int, enabled: bool) -> bytes:
+    if ch not in (0, 1):
+        raise ValueError(f"invalid mic channel: {ch}")
+    return b"PteS" + b"lppA" + struct.pack("<I", 0) + b"iraP" + struct.pack("<IIII", 0x14, ch, 0, 1 if enabled else 0)
+
+
+def build_set_fat_bypass(ch: int, bypassed: bool) -> bytes:
+    if ch not in (0, 1):
+        raise ValueError(f"invalid mic channel: {ch}")
+    # Device parameter 4 is master Fat Channel enable (1.0=on, 0.0=bypassed);
+    # toggling it preserves stored on-board Gate/Comp/EQ/Limiter presets.
+    return b"PteS" + b"lppA" + struct.pack("<I", 0) + b"araP" + struct.pack("<IIIf", 0x14, ch, 4, 0.0 if bypassed else 1.0)
+
+
+def build_set_main_vol(ratio: float) -> bytes:
+    val = clamp(ratio, 0.0, 1.0)
+    return b"PteS" + b"lppA" + struct.pack("<I", 0) + b"araP" + struct.pack("<IIIf", 0x14, 0, 10, val)
+
+
+def build_set_phones_vol(ratio: float) -> bytes:
+    val = clamp(ratio, 0.0, 1.0)
+    return b"PteS" + b"lppA" + struct.pack("<I", 0) + b"araP" + struct.pack("<IIIf", 0x14, 0, 2, val)
+
+
+def _import_pyusb() -> tuple[Any, Any]:
+    try:
+        import usb.core
+        import usb.util
+    except ImportError as exc:
+        raise DependencyError("python-pyusb is required (install pacman package 'python-pyusb')") from exc
+    return usb.core, usb.util
+
+
+class RevelatorTransport(Protocol):
+    @property
+    def connected(self) -> bool: ...
+    def open(self) -> None: ...
+    def close(self) -> None: ...
+    def transact(self, body: bytes) -> bytes: ...
+
+
+class UsbRevelatorTransport:
+    def __init__(self) -> None:
+        self._dev: Any = None
+        self._seq = 1
+        self._consecutive_failures = 0
+
+    @property
+    def connected(self) -> bool:
+        return self._dev is not None
+
+    def _next_seq(self) -> int:
+        # Firmware echoes 8-bit sequence IDs (1..255).
+        seq = self._seq
+        self._seq = 1 if self._seq >= 0xFF else self._seq + 1
+        return seq
+
+    def _drain_in(self, usb_core: Any, max_reads: int = 8, timeout_ms: int = 10) -> None:
+        if self._dev is None:
+            return
+        for _ in range(max_reads):
+            try:
+                self._dev.read(EP_IN, 4096, timeout=timeout_ms)
+            except usb_core.USBError:
+                break
+
+    def open(self) -> None:
+        usb_core, usb_util = _import_pyusb()
+
+        self.close()
+        found = usb_core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
+        if not isinstance(found, usb_core.Device):
+            raise DeviceNotFoundError("Revelator IO 24 (194f:0422) not found on USB")
+        dev = found
+        try:
+            if dev.is_kernel_driver_active(CTRL_INTERFACE):
+                dev.detach_kernel_driver(CTRL_INTERFACE)
+            usb_util.claim_interface(dev, CTRL_INTERFACE)
+            dev.set_interface_altsetting(interface=CTRL_INTERFACE, alternate_setting=CTRL_ALT_SETTING)
+        except usb_core.USBError as exc:
+            try:
+                usb_util.dispose_resources(dev)
+            except Exception:
+                pass
+            raise TransportError(f"failed to claim Revelator IO 24 control interface: {exc}") from exc
+
+        self._dev = dev
+        self._seq = 1
+        self._consecutive_failures = 0
+
+        for bm_req, b_req, w_val, w_idx, w_len in UNLOCK_CTRL_TRANSFERS:
+            try:
+                dev.ctrl_transfer(bm_req, b_req, w_val, w_idx, w_len, timeout=USB_TIMEOUT_MS)
+            except usb_core.USBError:
+                pass
+
+        self._drain_in(usb_core, max_reads=8, timeout_ms=20)
+
+    def close(self) -> None:
+        dev = self._dev
+        self._dev = None
+        if dev is None:
+            return
+        try:
+            _, usb_util = _import_pyusb()
+            try:
+                dev.set_interface_altsetting(interface=CTRL_INTERFACE, alternate_setting=0)
+            except Exception:
+                pass
+            try:
+                usb_util.release_interface(dev, CTRL_INTERFACE)
+            except Exception:
+                pass
+            try:
+                usb_util.dispose_resources(dev)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _record_failure(self, reason: str) -> NoReturn:
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+            self.close()
+            raise TransportError(f"USB control channel stalled ({self._consecutive_failures} consecutive failures): {reason}")
+        raise ProtocolError(reason)
+
+    def transact(self, body: bytes) -> bytes:
+        usb_core, _ = _import_pyusb()
+
+        if self._dev is None:
+            raise TransportError("USB transport not connected")
+        if self._consecutive_failures > 0:
+            self._drain_in(usb_core, max_reads=4, timeout_ms=5)
+
+        seq = self._next_seq()
+        pkt = frame_packet(seq, body)
+        try:
+            self._dev.write(EP_OUT, pkt, timeout=USB_TIMEOUT_MS)
+        except usb_core.USBError as exc:
+            self.close()
+            raise TransportError(f"USB write failed: {exc}") from exc
+
+        for _ in range(3):
+            try:
+                resp = bytes(self._dev.read(EP_IN, 4096, timeout=USB_TIMEOUT_MS))
+            except usb_core.USBTimeoutError as exc:
+                self._record_failure(f"USB read timeout: {exc}")
+            except usb_core.USBError as exc:
+                self.close()
+                raise TransportError(f"USB read failed: {exc}") from exc
+
+            if len(resp) >= 8 and resp[4] == seq:
+                self._consecutive_failures = 0
+                return resp
+            LOG.debug("Skipping mismatched USB reply: expected seq=%d, got len=%d hdr=%s", seq, len(resp), resp[:8].hex())
+
+        self._record_failure(f"failed to resync USB reply for seq={seq}")
+
+
+def state_file_path() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "revelator-io24" / "state.json"
+
+
+def socket_path() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime:
+        runtime = f"/run/user/{os.getuid()}"
+    return Path(runtime) / "revelator-io24.sock"
+
+
+def load_saved_state(path: Path) -> DeviceState | None:
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return DeviceState.from_dict(raw)
+    except Exception as exc:
+        LOG.warning("Ignoring invalid state file %s: %s", path, exc)
+        return None
+
+
+def _fsync_dir(directory: Path) -> None:
+    dir_fd = os.open(str(directory), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def save_state_atomic(path: Path, state: DeviceState) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(state.to_dict(), indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".state.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+        _fsync_dir(path.parent)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+class RevelatorController:
+    """Owns hardware protocol commands and knob<->gain synchronization."""
+
+    def __init__(
+        self,
+        transport: RevelatorTransport,
+        state: DeviceState,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.transport = transport
+        self.state = state.normalized()
+        self.clock = clock
+        self.baseline: HardwareSnapshot | None = None
+        self._gain_settle_until = 0.0
+        self._written_gain_db: float | None = None
+
+    def poll_jast(self) -> HardwareSnapshot:
+        return parse_jast_reply(self.transport.transact(build_jast_query()))
+
+    def apply_full_state(self, state: DeviceState | None = None) -> HardwareSnapshot:
+        if state is not None:
+            self.state = state.normalized()
+        st = self.state
+        self.transport.transact(build_set_phantom_48v(0, st.ch1_phantom))
+        self.transport.transact(build_set_phantom_48v(1, st.ch2_phantom))
+        self.transport.transact(build_set_mic_gain(0, st.ch1_gain_db))
+        self.transport.transact(build_set_mic_gain(1, st.ch2_gain_db))
+        self.transport.transact(build_set_fat_bypass(0, st.ch1_fat_bypass))
+        self.transport.transact(build_set_fat_bypass(1, st.ch2_fat_bypass))
+        knob = gain_to_knob(st.ch1_gain_db)
+        self.transport.transact(build_set_main_vol(knob))
+        self.transport.transact(build_set_phones_vol(knob))
+        snap = self.poll_jast()
+        self.baseline = snap
+        self._written_gain_db = st.ch1_gain_db
+        self._gain_settle_until = self.clock() + GAIN_SETTLE_S
+        return snap
+
+    def poll_and_sync(self) -> tuple[HardwareSnapshot, bool]:
+        cur = self.poll_jast()
+        base = self.baseline
+        if base is None:
+            self.baseline = cur
+            return cur, False
+
+        changed = False
+        now = self.clock()
+
+        # Check front-panel Ch1 +48V / Fat Channel toggles first so a toggle in
+        # the same poll as a knob or gain change is never dropped.
+        if cur.ch1_phantom != base.ch1_phantom or cur.ch1_fat_bypass != base.ch1_fat_bypass:
+            self.state.ch1_phantom = cur.ch1_phantom
+            self.state.ch1_fat_bypass = cur.ch1_fat_bypass
+            changed = True
+            LOG.info(
+                "Hardware Ch1 toggle -> +48V=%s, fat_bypass=%s",
+                cur.ch1_phantom,
+                cur.ch1_fat_bypass,
+            )
+
+        # 1. Direct hardware Channel 1 gain turn (user pressed "1" then turned knob).
+        # Ignore small firmware ramping toward our own recent knob->gain write.
+        gain_delta = abs(cur.ch1_gain_db - base.ch1_gain_db)
+        settling_to_written = (
+            now < self._gain_settle_until
+            and self._written_gain_db is not None
+            and abs(cur.ch1_gain_db - self._written_gain_db) <= abs(base.ch1_gain_db - self._written_gain_db) + GAIN_EPSILON
+        )
+        if gain_delta >= GAIN_EPSILON and not settling_to_written:
+            new_gain = round(clamp(cur.ch1_gain_db, MIN_GAIN_DB, MAX_GAIN_DB), 1)
+            self.state.ch1_gain_db = new_gain
+            knob = gain_to_knob(new_gain)
+            self.transport.transact(build_set_main_vol(knob))
+            self.transport.transact(build_set_phones_vol(knob))
+            readback = self.poll_jast()
+            # Preserve the gain value we processed so a mid-turn movement is picked up next tick.
+            self.baseline = replace(readback, ch1_gain_db=cur.ch1_gain_db)
+            self._written_gain_db = None
+            LOG.info("Native Ch1 gain -> %.1f dB (knob %.0f%%)", new_gain, knob * 100.0)
+            return readback, True
+        if settling_to_written and gain_delta >= GAIN_EPSILON:
+            base = replace(base, ch1_gain_db=cur.ch1_gain_db)
+            self.baseline = base
+
+        # 2. Front Home-screen volume knob turn (Main Out or Headphones ring).
+        d_main = abs(cur.main_vol - base.main_vol)
+        d_phones = abs(cur.phones_vol - base.phones_vol)
+        if max(d_main, d_phones) >= KNOB_EPSILON:
+            if d_main >= d_phones:
+                knob = clamp(cur.main_vol, 0.0, 1.0)
+                new_gain = knob_to_gain(knob)
+                self.transport.transact(build_set_mic_gain(0, new_gain))
+                self.transport.transact(build_set_phones_vol(knob))
+                readback = self.poll_jast()
+                self.baseline = replace(readback, main_vol=cur.main_vol)
+                src = "main"
+            else:
+                knob = clamp(cur.phones_vol, 0.0, 1.0)
+                new_gain = knob_to_gain(knob)
+                self.transport.transact(build_set_mic_gain(0, new_gain))
+                self.transport.transact(build_set_main_vol(knob))
+                readback = self.poll_jast()
+                self.baseline = replace(readback, phones_vol=cur.phones_vol)
+                src = "phones"
+            self.state.ch1_gain_db = new_gain
+            self._written_gain_db = new_gain
+            self._gain_settle_until = self.clock() + GAIN_SETTLE_S
+            LOG.info("Front knob (%s %.0f%%) -> Ch1 gain %.1f dB", src, knob * 100.0, new_gain)
+            return readback, True
+
+        if changed:
+            self.baseline = cur
+        return cur, changed
+
+
+def _acquire_daemon_lock(sock_path: Path) -> Any:
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = sock_path.with_suffix(".lock")
+    lock_fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        lock_fh.close()
+        raise AlreadyRunningError(f"another revelator-io24 daemon is already running ({lock_path})") from exc
+    return lock_fh
+
+
+def _bind_ipc_socket(sock_path: Path) -> tuple[socket.socket, Any]:
+    lock_fh = _acquire_daemon_lock(sock_path)
+    try:
+        try:
+            sock_path.unlink()
+        except FileNotFoundError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o077)
+        try:
+            srv.bind(str(sock_path))
+        finally:
+            os.umask(old_umask)
+        os.chmod(sock_path, 0o600)
+        srv.listen(8)
+        srv.setblocking(False)
+        return srv, lock_fh
+    except Exception:
+        lock_fh.close()
+        raise
+
+
+def _ipc_request(sock_path: Path, req: dict[str, Any], timeout_s: float = IPC_REQUEST_TIMEOUT_S) -> dict[str, Any] | None:
+    if not sock_path.exists():
+        return None
+    cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    cli.settimeout(timeout_s)
+    try:
+        cli.connect(str(sock_path))
+        cli.sendall((json.dumps(req) + "\n").encode("utf-8"))
+        chunks: list[bytes] = []
+        total = 0
+        while total < 65536:
+            data = cli.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+            total += len(data)
+            if b"\n" in data:
+                break
+        if not chunks:
+            raise ProtocolError("daemon closed IPC connection without replying")
+        line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8")
+        return json.loads(line)
+    except TimeoutError as exc:
+        raise TransportError(f"timed out waiting for revelator-io24 daemon ({timeout_s:.1f}s)") from exc
+    except json.JSONDecodeError as exc:
+        raise ProtocolError(f"invalid JSON reply from daemon: {exc}") from exc
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ECONNREFUSED):
+            return None
+        raise TransportError(f"IPC error communicating with daemon: {exc}") from exc
+    finally:
+        cli.close()
+
+
+def _apply_updates(state: DeviceState, updates: dict[str, Any]) -> DeviceState:
+    merged = state.to_dict()
+    for key in ("ch1_gain_db", "ch1_phantom", "ch1_fat_bypass", "ch2_gain_db", "ch2_phantom", "ch2_fat_bypass"):
+        if key in updates and updates[key] is not None:
+            merged[key] = updates[key]
+    return DeviceState.from_dict(merged)
+
+
+class RevelatorDaemon:
+    """Testable daemon state machine owning USB reconnect, polling, debounce, and IPC."""
+
+    def __init__(
+        self,
+        transport: RevelatorTransport,
+        st_path: Path,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.transport = transport
+        self.st_path = st_path
+        self.clock = clock
+        saved = load_saved_state(st_path)
+        self.controller = RevelatorController(transport, saved if saved is not None else DeviceState(), clock=clock)
+        self.has_saved_file = saved is not None
+        self.dirty_since: float | None = None
+        self.last_snap: HardwareSnapshot | None = None
+        self.last_connect_attempt = -RECONNECT_INTERVAL_S
+        self.last_connect_error: str | None = None
+        self._last_save_error_at = -SAVE_RETRY_INTERVAL_S
+        self.consecutive_protocol_errors = 0
+        self._last_protocol_warn_at = -PROTOCOL_WARN_INTERVAL_S
+
+    def _try_save(self, force: bool = False) -> bool:
+        now = self.clock()
+        if not force and (now - self._last_save_error_at) < SAVE_RETRY_INTERVAL_S:
+            return False
+        try:
+            save_state_atomic(self.st_path, self.controller.state)
+            self.has_saved_file = True
+            self.dirty_since = None
+            self._last_save_error_at = -SAVE_RETRY_INTERVAL_S
+            return True
+        except OSError as exc:
+            self._last_save_error_at = now
+            LOG.error("Failed to save state to %s (will retry): %s", self.st_path, exc)
+            return False
+
+    def try_connect(self) -> bool:
+        self.last_connect_attempt = self.clock()
+        try:
+            self.transport.open()
+            if not self.has_saved_file:
+                initial = self.controller.poll_jast()
+                seed_gain = round(initial.ch1_gain_db, 1) if initial.ch1_gain_db >= 1.0 else DEFAULT_CH1_GAIN_DB
+                self.controller.state = DeviceState(
+                    ch1_gain_db=clamp(seed_gain, MIN_GAIN_DB, MAX_GAIN_DB),
+                    ch1_phantom=True,
+                    ch1_fat_bypass=True,
+                    ch2_gain_db=0.0,
+                    ch2_phantom=False,
+                    ch2_fat_bypass=True,
+                )
+                if not self._try_save(force=True):
+                    self.dirty_since = self.clock()
+            self.last_snap = self.controller.apply_full_state()
+            self.last_connect_error = None
+            self.consecutive_protocol_errors = 0
+            LOG.info(
+                "Connected Revelator IO 24: Ch1 %.1f dB (+48V=%s, fat_bypass=%s), knob=%.0f%%",
+                self.last_snap.ch1_gain_db,
+                self.last_snap.ch1_phantom,
+                self.last_snap.ch1_fat_bypass,
+                self.last_snap.main_vol * 100.0,
+            )
+            return True
+        except DeviceNotFoundError:
+            self.last_connect_error = None
+            return False
+        except DependencyError:
+            raise
+        except RevelatorError as exc:
+            msg = str(exc)
+            if msg != self.last_connect_error:
+                LOG.warning("Connect failed (will retry silently while unchanged): %s", msg)
+                self.last_connect_error = msg
+            self.transport.close()
+            return False
+
+    def handle_ipc_request(self, req: dict[str, Any]) -> dict[str, Any]:
+        cmd = req.get("cmd")
+        if cmd == "status":
+            return {
+                "ok": True,
+                "connected": self.transport.connected,
+                "state_file": str(self.st_path),
+                "saved": self.controller.state.to_dict(),
+                "live": self.last_snap.to_dict() if (self.transport.connected and self.last_snap is not None) else None,
+            }
+        if cmd == "set":
+            new_state = _apply_updates(self.controller.state, req.get("updates", {}))
+            self.controller.state = new_state
+            if not self._try_save(force=True):
+                self.dirty_since = self.clock()
+            if self.transport.connected:
+                self.last_snap = self.controller.apply_full_state(new_state)
+            return {
+                "ok": True,
+                "connected": self.transport.connected,
+                "saved": self.controller.state.to_dict(),
+                "live": self.last_snap.to_dict() if (self.transport.connected and self.last_snap is not None) else None,
+            }
+        if cmd == "apply":
+            if self.dirty_since is not None:
+                self._try_save(force=True)
+            reloaded = load_saved_state(self.st_path)
+            if reloaded is not None:
+                self.controller.state = reloaded
+            if self.transport.connected:
+                self.last_snap = self.controller.apply_full_state()
+            return {
+                "ok": True,
+                "connected": self.transport.connected,
+                "saved": self.controller.state.to_dict(),
+                "live": self.last_snap.to_dict() if (self.transport.connected and self.last_snap is not None) else None,
+            }
+        return {"ok": False, "error": f"unknown command: {cmd!r}"}
+
+    def handle_ipc_connection(self, conn: socket.socket) -> None:
+        conn.settimeout(IPC_CLIENT_TIMEOUT_S)
+        try:
+            raw = conn.recv(IPC_MAX_BYTES)
+            if not raw:
+                return
+            req = json.loads(raw.split(b"\n", 1)[0].decode("utf-8"))
+            if not isinstance(req, dict):
+                resp: dict[str, Any] = {"ok": False, "error": "request must be a JSON object"}
+            else:
+                resp = self.handle_ipc_request(req)
+            conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+        except Exception as exc:
+            try:
+                conn.sendall((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+        finally:
+            conn.close()
+
+    def step(self) -> None:
+        now = self.clock()
+        if not self.transport.connected:
+            if (now - self.last_connect_attempt) >= RECONNECT_INTERVAL_S:
+                self.try_connect()
+            return
+
+        try:
+            snap, changed = self.controller.poll_and_sync()
+            self.last_snap = snap
+            self.consecutive_protocol_errors = 0
+            if changed:
+                self.dirty_since = now
+        except TransportError as exc:
+            LOG.warning("Revelator IO 24 disconnected (%s); waiting to reconnect", exc)
+            if self.dirty_since is not None:
+                self._try_save(force=True)
+            self.transport.close()
+            self.last_snap = None
+            self.consecutive_protocol_errors = 0
+            return
+        except ProtocolError as exc:
+            self.consecutive_protocol_errors += 1
+            if self.consecutive_protocol_errors >= MAX_PROTOCOL_ERRORS:
+                LOG.warning(
+                    "Closing Revelator IO 24 after %d consecutive protocol errors (%s); will reconnect",
+                    self.consecutive_protocol_errors,
+                    exc,
+                )
+                if self.dirty_since is not None:
+                    self._try_save(force=True)
+                self.transport.close()
+                self.last_snap = None
+                self.consecutive_protocol_errors = 0
+                return
+            if (now - self._last_protocol_warn_at) >= PROTOCOL_WARN_INTERVAL_S:
+                LOG.warning("Transient protocol error: %s", exc)
+                self._last_protocol_warn_at = now
+            return
+
+        if self.dirty_since is not None and (now - self.dirty_since) >= SAVE_DEBOUNCE_S:
+            self._try_save(force=False)
+
+    def flush_and_close(self) -> None:
+        if self.dirty_since is not None:
+            self._try_save(force=True)
+        self.transport.close()
+
+
+def run_daemon(st_path: Path, sock_path: Path) -> int:
+    try:
+        _import_pyusb()
+    except DependencyError as exc:
+        LOG.error("%s", exc)
+        return EXIT_CONFIG_ERROR
+
+    srv, lock_fh = _bind_ipc_socket(sock_path)
+    daemon = RevelatorDaemon(UsbRevelatorTransport(), st_path)
+    stop = False
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        nonlocal stop
+        LOG.info("Received signal %d, shutting down", signum)
+        stop = True
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    try:
+        daemon.try_connect()
+        while not stop:
+            timeout = POLL_INTERVAL_S if daemon.transport.connected else RECONNECT_INTERVAL_S
+            try:
+                readable, _, _ = select.select([srv], [], [], timeout)
+            except InterruptedError:
+                continue
+            if srv in readable:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    conn = None
+                if conn is not None:
+                    daemon.handle_ipc_connection(conn)
+            daemon.step()
+    finally:
+        daemon.flush_and_close()
+        srv.close()
+        try:
+            sock_path.unlink()
+        except FileNotFoundError:
+            pass
+        lock_fh.close()
+    return 0
+
+
+def _parse_on_off(value: str) -> bool:
+    low = value.strip().lower()
+    if low in ("on", "true", "1", "yes"):
+        return True
+    if low in ("off", "false", "0", "no"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected on/off, got {value!r}")
+
+
+def _parse_gain_db(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid gain dB: {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < MIN_GAIN_DB or parsed > MAX_GAIN_DB:
+        raise argparse.ArgumentTypeError(f"gain must be between {MIN_GAIN_DB:.0f} and {MAX_GAIN_DB:.0f} dB, got {value!r}")
+    return round(parsed, 1)
+
+
+def _direct_command(
+    cmd: str,
+    st_path: Path,
+    updates: dict[str, Any] | None = None,
+    transport: RevelatorTransport | None = None,
+) -> dict[str, Any]:
+    saved = load_saved_state(st_path)
+    state = saved if saved is not None else DeviceState()
+    if cmd == "set" and updates:
+        state = _apply_updates(state, updates)
+        save_state_atomic(st_path, state)
+
+    dev_transport = transport if transport is not None else UsbRevelatorTransport()
+    try:
+        dev_transport.open()
+        ctrl = RevelatorController(dev_transport, state)
+        snap = ctrl.poll_jast() if cmd == "status" else ctrl.apply_full_state(state)
+        return {
+            "ok": True,
+            "connected": True,
+            "state_file": str(st_path),
+            "saved": state.to_dict(),
+            "live": snap.to_dict(),
+        }
+    except DeviceNotFoundError:
+        return {
+            "ok": cmd != "apply",
+            "connected": False,
+            "state_file": str(st_path),
+            "saved": state.to_dict(),
+            "live": None,
+            **({"error": "Revelator IO 24 not found on USB"} if cmd == "apply" else {}),
+        }
+    finally:
+        dev_transport.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    parser = argparse.ArgumentParser(prog="revelator-io24", description="PreSonus Revelator IO 24 preamp & knob sync")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("daemon", help="Run background restore & front-knob sync service")
+    sub.add_parser("status", help="Print live hardware and saved state as JSON")
+    sub.add_parser("apply", help="Apply saved state to the Revelator IO 24")
+
+    p_set = sub.add_parser("set", help="Update saved state and apply to hardware")
+    p_set.add_argument("--gain-db", type=_parse_gain_db, dest="ch1_gain_db", help="Channel 1 preamp gain (0..60 dB)")
+    p_set.add_argument("--phantom", type=_parse_on_off, dest="ch1_phantom", help="Channel 1 +48V (on/off)")
+    p_set.add_argument("--fat-bypass", type=_parse_on_off, dest="ch1_fat_bypass", help="Channel 1 Fat Channel bypass (on/off)")
+    p_set.add_argument("--ch2-gain-db", type=_parse_gain_db, dest="ch2_gain_db", help="Channel 2 preamp gain (0..60 dB)")
+    p_set.add_argument("--ch2-phantom", type=_parse_on_off, dest="ch2_phantom", help="Channel 2 +48V (on/off)")
+    p_set.add_argument("--ch2-fat-bypass", type=_parse_on_off, dest="ch2_fat_bypass", help="Channel 2 Fat Channel bypass (on/off)")
+
+    args = parser.parse_args(argv)
+    st_path = state_file_path()
+    sk_path = socket_path()
+
+    if args.command == "daemon":
+        try:
+            return run_daemon(st_path, sk_path)
+        except AlreadyRunningError as exc:
+            LOG.error("%s", exc)
+            return EXIT_CONFIG_ERROR
+        except RevelatorError as exc:
+            LOG.error("%s", exc)
+            return 1
+
+    updates: dict[str, Any] = {}
+    if args.command == "set":
+        for key in ("ch1_gain_db", "ch1_phantom", "ch1_fat_bypass", "ch2_gain_db", "ch2_phantom", "ch2_fat_bypass"):
+            val = getattr(args, key, None)
+            if val is not None:
+                updates[key] = val
+        if not updates:
+            parser.error("set requires at least one option")
+
+    ipc_req: dict[str, Any] = {"cmd": args.command}
+    if updates:
+        ipc_req["updates"] = updates
+
+    try:
+        resp = _ipc_request(sk_path, ipc_req)
+        if resp is None:
+            resp = _direct_command(args.command, st_path, updates)
+    except (RevelatorError, ValueError, OSError, TimeoutError, json.JSONDecodeError) as exc:
+        resp = {"ok": False, "error": str(exc)}
+
+    print(json.dumps(resp, indent=2))
+    return 0 if resp.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

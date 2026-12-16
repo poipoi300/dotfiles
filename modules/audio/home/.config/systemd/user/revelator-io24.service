@@ -1,0 +1,15 @@
+[Unit]
+Description=PreSonus Revelator IO 24 preamp restore and knob sync
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/revelator-io24 daemon
+Restart=on-failure
+RestartSec=3
+RestartPreventExitStatus=78
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

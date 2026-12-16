@@ -2,7 +2,7 @@ description = "PipeWire audio with WirePlumber and the PulseAudio bridge"
 category    = "desktop"
 
 [packages]
-pacman = ["pipewire", "pipewire-pulse", "pipewire-alsa", "wireplumber", "easyeffects", "lsp-plugins-lv2", "jq", "libnotify", "util-linux", "kconfig"]
+pacman = ["pipewire", "pipewire-pulse", "pipewire-alsa", "wireplumber", "easyeffects", "lsp-plugins-lv2", "jq", "libnotify", "util-linux", "kconfig", "python", "python-pyusb"]
 
 [units]
-user = ["pipewire.socket", "pipewire-pulse.socket", "wireplumber.service", "easyeffects.service"]
+user = ["pipewire.socket", "pipewire-pulse.socket", "wireplumber.service", "easyeffects.service", "revelator-io24.service"]

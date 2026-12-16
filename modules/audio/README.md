@@ -61,6 +61,46 @@ IR remote. Reload DMS after updating the plugin; the implementation does not
 restart the live DMS service. The startup/autoload changes take effect on the
 next EasyEffects service start; `audio-eq mic` can explicitly reload Mic.
 
+## Revelator IO 24 hardware restore and knob sync
+
+On Linux, PreSonus Universal Control is unavailable to initialize the Revelator
+IO 24 (`194f:0422`) over its vendor USB control interface (Interface 5, Alt 1,
+`EP 0x01`/`0x81`). After power cycles the device can boot with preamp gains at
+`0 dB`, `+48V` off, or on-board Fat Channel gating active.
+
+`revelator-io24.service` runs `revelator-io24 daemon` using the udev `uaccess`
+rule in `system/etc/udev/rules.d/60-presonus-revelator-io24.rules`. After
+deploying the udev rule for the first time, trigger it once (or replug the
+interface) so the active seat receives device access without rebooting:
+
+```sh
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=194f --attr-match=idProduct=0422
+```
+
+On startup and USB reconnect, the daemon restores the saved preamp state from
+`$XDG_STATE_HOME/revelator-io24/state.json` (default
+`~/.local/state/revelator-io24/state.json`), enables `+48V` on Channel 1,
+bypasses on-board Fat Channel processing (letting EasyEffects own mic
+processing), and keeps Channel 2 at minimum gain (`0 dB`, `+48V` off).
+
+Because speakers and headphones run through the SMSL DAC, the daemon mirrors
+Channel 1 preamp gain (`0–60 dB`) bidirectionally with the Revelator's
+Home-screen volume knob (`Main` and `Headphones` registers, `0–100%`) as well
+as native Channel 1 gain turns (`1` → knob), debouncing state saves to disk.
+Channel 1 front-panel `+48V` and Fat Channel toggles are also persisted;
+Channel 2 is managed from saved state (`revelator-io24 set --ch2-*`) and
+re-applied on `apply` or USB reconnect. Note that mirroring also adjusts the
+Revelator's Main and Headphones output volume rings, so anything plugged into
+the Revelator's own outputs scales with mic gain.
+
+```sh
+revelator-io24 status
+revelator-io24 set --gain-db 36
+revelator-io24 set --phantom on --fat-bypass on
+revelator-io24 apply
+```
+
 ## Paths, routing, and autoload
 
 EasyEffects **8.3.2** uses `$XDG_DATA_HOME/easyeffects/output/` and `input/`
