@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Copy a kritarc into place once, never over an existing one.
+#
+#   install-kritarc            the curated seed beside this script
+#   install-kritarc FILE       FILE instead, e.g. this machine's settings saved before migrating
+#
+# Krita rewrites ~/.config/kritarc with window layout, history and recent files, so the file is
+# local state: arcus does not link it. Run with Krita closed. See modules/apps/README.md.
+set -euo pipefail
+
+die() {
+    printf 'install-kritarc: %s\n' "$1" >&2
+    exit 1
+}
+
+case $# in
+0) src=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/kritarc ;;
+1) src=$1 ;;
+*) die 'usage: install-kritarc [FILE]' ;;
+esac
+# Relative XDG_CONFIG_HOME values are invalid and ignored, as the XDG spec says.
+if [[ ${XDG_CONFIG_HOME:-} == /* ]]; then config=$XDG_CONFIG_HOME; else config=$HOME/.config; fi
+target=$config/kritarc
+
+[[ -f $src && -r $src ]] || die "${src:-''} is not a readable file"
+if [[ -L $target ]]; then
+    die "$target is still a link (into $(readlink -- "$target")); save it, run arcus apply to drop the link, then run this again"
+fi
+if [[ -e $target ]]; then
+    [[ -f $target ]] || die "$target exists and is not a regular file"
+    printf 'install-kritarc: kept existing %s\n' "$target" >&2
+    exit 0
+fi
+
+mkdir -p -- "$config"
+tmp=$(mktemp -- "$config/.kritarc.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+cp -- "$src" "$tmp"
+chmod "$(printf '%o' $((0666 & ~$(umask))))" -- "$tmp" # mktemp makes it 0600
+# A hard link never replaces an existing name, so a file created meanwhile is kept.
+if ! ln -T -- "$tmp" "$target"; then
+    [[ -f $target && ! -L $target ]] || die "could not create $target"
+    printf 'install-kritarc: kept existing %s\n' "$target" >&2
+    exit 0
+fi
+printf 'install-kritarc: installed %s from %s\n' "$target" "$src" >&2

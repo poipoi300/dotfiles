@@ -2,13 +2,9 @@ AlsoSaveAsKra=false
 AntialiasSelectionOutline=false
 ArtColorSel.ColorSpace=0
 ArtColorSel.InversedSaturation=false
-ArtColorSel.Light=0.4900950288312987
 ArtColorSel.LightPieces=11
 ArtColorSel.NumRings=7
 ArtColorSel.RingPieces=12
-ArtColorSel.SelColorH=0
-ArtColorSel.SelColorS=0.9806574392785364
-ArtColorSel.SelColorX=0.4900950288312987
 ArtColorSel.defaultHueSteps=12
 ArtColorSel.defaultSaturationSteps=7
 ArtColorSel.defaultValueScaleSteps=11
@@ -35,7 +31,6 @@ CreateBackupFile=true
 ExportConfiguration-image/jpeg=<!DOCTYPE params>\n<params>\n <param name="baseline" type="internal">true</param>\n <param name="exif" type="internal">true</param>\n <param name="filters" type="string"><![CDATA[]]></param>\n <param name="forceSRGB" type="internal">false</param>\n <param name="iptc" type="internal">true</param>\n <param name="optimize" type="internal">true</param>\n <param name="progressive" type="internal">true</param>\n <param name="quality" type="internal">100</param>\n <param name="saveProfile" type="internal">true</param>\n <param name="smoothing" type="internal">0</param>\n <param name="storeAuthor" type="internal">false</param>\n <param name="storeMetaData" type="internal">false</param>\n <param name="subsampling" type="internal">0</param>\n <param name="transparencyFillcolor" type="color"><![CDATA[<!DOCTYPE color>\n<color>\n <RGB r="1" b="1" g="1" space="sRGB-elle-V2-g10.icc"/>\n</color>\n]]></param>\n <param name="xmp" type="internal">true</param>\n</params>\n
 ExportConfiguration-image/png=<!DOCTYPE params>\n<params>\n <param name="alpha" type="internal">true</param>\n <param name="compression" type="internal">9</param>\n <param name="downsample" type="internal">false</param>\n <param name="forceSRGB" type="internal">true</param>\n <param name="indexed" type="internal">false</param>\n <param name="interlaced" type="internal">false</param>\n <param name="saveAsHDR" type="internal">false</param>\n <param name="saveSRGBProfile" type="internal">false</param>\n <param name="storeAuthor" type="internal">false</param>\n <param name="storeMetaData" type="internal">true</param>\n <param name="transparencyFillcolor" type="color"><![CDATA[<!DOCTYPE color>\n<color>\n <RGB r="1" g="1" space="sRGB-elle-V2-g10.icc" b="1"/>\n</color>\n]]></param>\n</params>\n
 ExportConfiguration-image/webp=<!DOCTYPE params>\n<params>\n <param name="alpha_compression" type="internal">1</param>\n <param name="alpha_filtering" type="internal">1</param>\n <param name="alpha_quality" type="internal">100</param>\n <param name="autofilter" type="internal">false</param>\n <param name="dithering" type="internal">false</param>\n <param name="emulate_jpeg_size" type="internal">false</param>\n <param name="exact" type="internal">false</param>\n <param name="exif" type="internal">true</param>\n <param name="filter_sharpness" type="internal">6</param>\n <param name="filter_strength" type="internal">10</param>\n <param name="filter_type" type="internal">1</param>\n <param name="filters" type="string"><![CDATA[]]></param>\n <param name="haveAnimation" type="internal">true</param>\n <param name="lossless" type="internal">false</param>\n <param name="low_memory" type="internal">false</param>\n <param name="method" type="internal">4</param>\n <param name="near_lossless" type="internal">100</param>\n <param name="partition_limit" type="internal">0</param>\n <param name="partitions" type="internal">0</param>\n <param name="pass" type="internal">1</param>\n <param name="preprocessing" type="internal">0</param>\n <param name="preset" type="internal">3</param>\n <param name="qmax" type="internal">100</param>\n <param name="qmin" type="internal">0</param>\n <param name="quality" type="internal">30</param>\n <param name="segments" type="internal">1</param>\n <param name="show_compressed" type="internal">false</param>\n <param name="sns_strength" type="internal">25</param>\n <param name="storeMetaData" type="internal">false</param>\n <param name="target_PSNR" type="internal">0</param>\n <param name="target_size" type="internal">0</param>\n <param name="thread_level" type="internal">false</param>\n <param name="use_sharp_yuv" type="internal">false</param>\n <param name="xmp" type="internal">true</param>\n</params>\n
-FilterSelector/LastUsedFilter=gaussian blur
 GamutMasks.viewMode=0
 KineticScrollingEnabled=true
 KineticScrollingGesture=2
@@ -50,10 +45,6 @@ Krita/Ocio/OcioConfigPath=
 Krita/Ocio/OcioLockColorVisualRepresentation=false
 Krita/Ocio/OcioLutPath=
 Krita/Ocio/UseOcio=false
-LastBackGroundColor=<!DOCTYPE LastBackGroundColor>\n<LastBackGroundColor>\n <RGB r="0.968627452850342" g="0" space="sRGB-elle-V2-srgbtrc.icc" b="0"/>\n</LastBackGroundColor>\n
-LastForeGroundColor=<!DOCTYPE LastForeGroundColor>\n<LastForeGroundColor>\n <RGB r="0.984313726425171" g="0.0509803928434849" space="sRGB-elle-V2-srgbtrc.icc" b="0.0509803928434849"/>\n</LastForeGroundColor>\n
-LastPreset=b) Airbrush Soft
-LastPreset_-1=b) Airbrush Soft
 LineSmoothingDelayDistance=50
 LineSmoothingDistance=50
 LineSmoothingDistanceKeepAspectRatio=true
@@ -174,8 +165,6 @@ imagesizedlg_ratioLock=true
 imagesizedlg_resunit=Pixels/Inch
 imagesizedlg_sizeunit=cm
 internal_selector_active_color_set=Animation Color Set
-lastBookmarkedFilterConfiguration/colorbalance=1
-lastBookmarkedFilterConfiguration/noise=2
 layerInfoTextStyle=3
 layerThumbnailSize=27
 layerTreeIndentation=49
@@ -194,8 +183,6 @@ mdi_viewmode=1
 memoryHardLimitPercent=50
 memoryPoolLimitPercent=0
 memorySoftLimitPercent=5
-moveToolChangedValueX=2304
-moveToolChangedValueY=1975
 moveToolUnit=0
 newCursorStyle=0
 newOutlineStyle=2
@@ -260,7 +247,6 @@ popuppalette/useDynamicSlotCount=true
 popuppalette/usevisualcolorselector=false
 preferredVectorImportResolution=300
 presetStripVisible=true
-presethistory=b) Airbrush Soft,v) Clone Tool,b) Basic-3 Flow,k) Blender Blur,c) Pencil-2,y) Texture Noise,wojtryb6 N 21 moveTool Ramon,wojtryb6 N 08 gradient Rakurri impasto,Sharp Lineart,v) Distort Move
 recorder/quality=79
 recorder/resolution=0
 renameMergedLayers=true
@@ -474,9 +460,6 @@ pasteRichtTextByDefault=false
 useCurrentTextProperties=true
 useVisualBidiCursor=false
 
-[TemplateChooserDialog]
-LastReturnType=Create from ClipBoard
-
 [WideGamutColorSelector]
 colorHistory.maxCount=30
 colorHistory.orientation=2
@@ -526,65 +509,19 @@ shadeSelectorType=MyPaint
 showColorSelector=true
 useCustomColorForBackground=false
 
-[asc-cdl_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="0">\n <param type="color" name="offset"><![CDATA[<!DOCTYPE color>\n<color>\n <RGB space="sRGB-elle-V2-srgbtrc.icc" g="0" r="0" b="0"/>\n</color>\n]]></param>\n <param type="color" name="power"><![CDATA[<!DOCTYPE color>\n<color>\n <RGB space="sRGB-elle-V2-srgbtrc.icc" g="1" r="1" b="1"/>\n</color>\n]]></param>\n <param type="color" name="slope"><![CDATA[<!DOCTYPE color>\n<color>\n <RGB space="sRGB-elle-V2-srgbtrc.icc" g="1" r="1" b="1"/>\n</color>\n]]></param>\n</params>\n
-
-[autocontrast_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="1"/>\n
-
-[blur_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="1">\n <param type="internal" name="halfHeight">44</param>\n <param type="internal" name="halfWidth">44</param>\n <param type="internal" name="lockAspect">true</param>\n <param type="internal" name="rotate">0</param>\n <param type="internal" name="shape">1</param>\n <param type="internal" name="strength">0</param>\n</params>\n
-
-[colorbalance_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="0">\n <param name="cyan_red_highlights" type="internal">1</param>\n <param name="cyan_red_midtones" type="internal">0</param>\n <param name="cyan_red_shadows" type="internal">0</param>\n <param name="magenta_green_highlights" type="internal">0</param>\n <param name="magenta_green_midtones" type="internal">0</param>\n <param name="magenta_green_shadows" type="internal">0</param>\n <param name="preserve_luminosity" type="internal">true</param>\n <param name="yellow_blue_highlights" type="internal">0</param>\n <param name="yellow_blue_midtones" type="internal">0</param>\n <param name="yellow_blue_shadows" type="internal">0</param>\n</params>\n
-
 [filterdialog]
 forceLodMode=true
 showPreview=true
 
-[gaussian blur_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="1">\n <param name="horizRadius" type="internal">5</param>\n <param name="lockAspect" type="internal">true</param>\n <param name="vertRadius" type="internal">5</param>\n</params>\n
-
-[gradientmap_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="2">\n <param type="internal" name="colorMode">0</param>\n <param type="internal" name="dither/noiseSeed">23395</param>\n <param type="string" name="dither/pattern"><![CDATA[DITH 0202 GEN ]]></param>\n <param type="internal" name="dither/patternValueMode">0</param>\n <param type="internal" name="dither/spread">1</param>\n <param type="internal" name="dither/thresholdMode">0</param>\n <param type="string" name="gradientXML"><![CDATA[<gradient type="stop" md5sum="45835e7f756f42bc9cbbc80e3e7ba557" name="1. Foreground to Transparent">\n <stop alpha="1" offset="0.0644444444444444" bitdepth="U8" stoptype="0">\n  <RGB r="0.0862745121121407" b="0.325490206480026" space="sRGB-elle-V2-srgbtrc.icc" g="0.0862745121121407"/>\n </stop>\n <stop alpha="1" offset="0.244444444444444" bitdepth="U16" stoptype="0">\n  <RGB r="0.0267643239349127" b="0.373769730329514" space="sRGB-elle-V2-g10.icc" g="0.0267643239349127"/>\n </stop>\n <stop alpha="1" offset="0.413333333333333" bitdepth="U16" stoptype="0">\n  <RGB r="0.258823543787003" b="0.00149538414552808" space="sRGB-elle-V2-g10.icc" g="0.0513313487172127"/>\n </stop>\n <stop alpha="1" offset="0.811111111111111" bitdepth="U16" stoptype="0">\n  <RGB r="0.78043794631958" b="0" space="sRGB-elle-V2-g10.icc" g="0.118165865540504"/>\n </stop>\n <stop alpha="1" offset="1" bitdepth="U8" stoptype="0">\n  <RGB r="1" b="0" space="sRGB-elle-V2-srgbtrc.icc" g="0"/>\n </stop>\n</gradient>\n]]></param>\n</params>\n
-
-[hsvadjustment_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="0">\n <param name="colorize" type="internal">true</param>\n <param name="compatibilityMode" type="internal">false</param>\n <param name="h" type="internal">198</param>\n <param name="s" type="internal">22</param>\n <param name="type" type="internal">1</param>\n <param name="v" type="internal">51</param>\n</params>\n
-
-[invert_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="0"/>\n
-
-[levels_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="2">\n <param name="mode">lightness</param>\n <param name="histogram_mode">linear</param>\n <param name="lightness">0;0.001;1;1;1</param>\n <param name="number_of_channels">8</param>\n <param name="channel_0">0;1;1;0;1</param>\n <param name="channel_1">0;1;1;0;1</param>\n <param name="channel_2">0;1;1;0;1</param>\n <param name="channel_3">0;1;1;0;1</param>\n <param name="channel_4">0;1;1;0;1</param>\n <param name="channel_5">0;1;1;0;1</param>\n <param name="channel_6">0;1;1;0;1</param>\n <param name="channel_7">0;1;1;0;1</param>\n <param type="internal" name="blackvalue">0</param>\n <param type="internal" name="whitevalue">0</param>\n <param type="internal" name="gammavalue">1</param>\n <param type="internal" name="outblackvalue">255</param>\n <param type="internal" name="outwhitevalue">255</param>\n</params>\n
-
-[mean removal_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="1"/>\n
-
 [noise_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="1">\n <param type="internal" name="level">99</param>\n <param type="internal" name="opacity">99</param>\n <param type="internal" name="seedBlue">8706</param>\n <param type="internal" name="seedGreen">9666</param>\n <param type="internal" name="seedRed">8817</param>\n <param type="internal" name="seedThreshold">17129</param>\n</params>\n
 Little noisy=<!DOCTYPE params>\n<params version="1">\n <param type="string" name="level"><![CDATA[99]]></param>\n <param type="string" name="opacity"><![CDATA[3]]></param>\n <param type="string" name="seedBlue"><![CDATA[3453]]></param>\n <param type="string" name="seedGreen"><![CDATA[18968]]></param>\n <param type="string" name="seedRed"><![CDATA[5715]]></param>\n <param type="string" name="seedThreshold"><![CDATA[5795]]></param>\n</params>\n
-
-[perchannel_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="1">\n <param name="nTransfers">8</param>\n <param name="curve0">0,0;1,1;</param>\n <param name="curve1">0,0;1,1;</param>\n <param name="curve2">0,0;1,1;</param>\n <param name="curve3">0,0;1,1;</param>\n <param name="curve4">0,0;1,1;</param>\n <param name="curve5">0,0;1,1;</param>\n <param name="curve6">0,0;0.146465,0.148551;0.517677,0.503623;0.921717,0.905797;1,1;</param>\n <param name="curve7">0,0;1,1;</param>\n</params>\n
-
-[pixelize_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="1">\n <param name="pixelHeight" type="internal">10</param>\n <param name="pixelWidth" type="internal">10</param>\n</params>\n
 
 [python]
 enable_ai_diffusion=true
 enable_shortcut_composer=true
-
-[sharpen_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="1"/>\n
 
 [theme]
 Theme=Krita dark
 
 [tool_color_sampler]
 ColorSamplerDefaultActivation=<!DOCTYPE params>\n<params>\n <param type="internal" name="addPalette">false</param>\n <param type="internal" name="blend">100</param>\n <param type="internal" name="normaliseValues">false</param>\n <param type="internal" name="radius">1</param>\n <param type="internal" name="sampleMerged">true</param>\n <param type="internal" name="toForegroundColor">true</param>\n <param type="internal" name="updateColor">true</param>\n</params>\n
-
-[wave_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="1">\n <param name="horizontalamplitude" type="internal">98</param>\n <param name="horizontalshape" type="internal">1</param>\n <param name="horizontalshift" type="internal">50</param>\n <param name="horizontalwavelength" type="internal">50</param>\n <param name="verticalamplitude" type="internal">4</param>\n <param name="verticalshape" type="internal">0</param>\n <param name="verticalshift" type="internal">50</param>\n <param name="verticalwavelength" type="internal">50</param>\n</params>\n
-
-[waveletnoisereducer_filter_bookmarks]
-Last Used=<!DOCTYPE params>\n<params version="0">\n <param type="internal" name="threshold">160</param>\n</params>\n
