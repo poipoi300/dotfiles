@@ -46,8 +46,9 @@ def synchronize(roles_dir: Path, agents_dir: Path, *, write: bool = False) -> in
     shared = load_claude_renderer()
     targets = {adapter_path(role, agents_dir): role for role in shared.load_catalog(roles_dir)}
     outputs = {path: render_adapter(role, roles_dir) for path, role in targets.items()}
+    # Codex enters linked folders at any depth (see README.md).
     shared.refuse_shadowing(agents_dir, {path: role["name"] for path, role in targets.items()}, ".toml",
-                            shared.toml_agent_name)
+                            shared.toml_agent_name, follow_links=True)
     return shared.write_adapters(outputs, roles_dir / STATE_FILE, "Codex", write=write)
 
 
