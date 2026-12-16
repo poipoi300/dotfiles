@@ -6,7 +6,7 @@ import argparse
 import hashlib
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 import re
 import sys
@@ -110,21 +110,58 @@ def toml_agent_name(path: Path) -> str:
     return (name.strip() or path.stem) if isinstance(name, str) else path.stem
 
 
+def agent_files(agents_dir: Path, suffix: str, *, follow_links: bool) -> Iterator[Path]:
+    """The files under `agents_dir` named `*suffix`, in sorted depth-first order.
+
+    Dot entries are skipped (see README.md). Linked folders are entered only with
+    `follow_links`; each real folder is read once, so directory cycles end instead of looping,
+    and unreadable folders or unstatable, broken, or looping links are skipped. Linked files
+    are always listed, since `is_file` follows them."""
+    seen: set[tuple[int, int]] = set()
+
+    def walk(folder: Path) -> Iterator[Path]:
+        try:
+            status = folder.stat()
+            if (status.st_dev, status.st_ino) in seen:
+                return
+            seen.add((status.st_dev, status.st_ino))
+            with os.scandir(folder) as listing:
+                entries = sorted(listing, key=lambda entry: entry.name)
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            path = Path(entry.path)
+            try:
+                is_dir = entry.is_dir(follow_symlinks=follow_links)
+                is_file = not is_dir and entry.name.endswith(suffix) and path.is_file()
+            except OSError:
+                continue
+            if is_dir:
+                yield from walk(path)
+            elif is_file:
+                yield path
+
+    if agents_dir.is_dir():
+        yield from walk(agents_dir)
+
+
 def refuse_shadowing(agents_dir: Path, adapters: dict[Path, str], suffix: str,
-                     declared_name: Callable[[Path], str]) -> None:
+                     declared_name: Callable[[Path], str], *, follow_links: bool) -> None:
     """Refuse when another agent file in the folder declares a role's name.
 
     Providers resolve agents by declared name, not by file name, so a hand-written agent (or an
     adapter left behind by a renamed brief) would win over the generated one, or lose to it,
     while the check reports the adapters current. Names compare case-insensitively, the way the
-    catalog keeps role names unique. Nested folders are searched for every provider, as Claude
-    reads them; where a provider does not, this only refuses a file it would have ignored."""
+    catalog keeps role names unique. Nested folders are searched for every provider, as Claude,
+    Codex and Antigravity read them; where a provider does not, this only refuses a file it
+    would have ignored. `follow_links` says whether the provider's loader enters linked folders
+    (see README.md)."""
     roles = {name.casefold(): name for name in adapters.values()}
-    if not agents_dir.is_dir():
-        return
-    for path in sorted(agents_dir.rglob(f"*{suffix}")):
+    for path in agent_files(agents_dir, suffix, follow_links=follow_links):
         relative = path.relative_to(agents_dir)
-        if path in adapters or any(part.startswith(".") for part in relative.parts) or not path.is_file():
+        if path in adapters:
             continue
         role = roles.get(declared_name(path).casefold())
         if role is not None:
@@ -181,7 +218,9 @@ def write_adapters(outputs: dict[Path, bytes], state_path: Path, label: str, *, 
 def synchronize(roles_dir: Path, agents_dir: Path, *, write: bool = False) -> int:
     targets = {agents_dir / role["brief"]: role for role in load_catalog(roles_dir)}
     outputs = {path: render_adapter(role, roles_dir) for path, role in targets.items()}
-    refuse_shadowing(agents_dir, {path: role["name"] for path, role in targets.items()}, ".md", markdown_agent_name)
+    # Claude enters linked folders (see README.md).
+    refuse_shadowing(agents_dir, {path: role["name"] for path, role in targets.items()}, ".md", markdown_agent_name,
+                     follow_links=True)
     # Digests of pre-migration hand-written agents that may be replaced; absent on a fresh machine.
     baseline_path = roles_dir / "migration-baseline.json"
     legacy = json.loads(baseline_path.read_text(encoding="utf-8")).get("legacyAgents", {}) if baseline_path.exists() else {}

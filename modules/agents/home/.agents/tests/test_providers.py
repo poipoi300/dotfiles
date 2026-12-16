@@ -577,6 +577,76 @@ class RoleAdapterTests(unittest.TestCase):
                 hidden.write_text(contents[0])
                 self.assertEqual(module.synchronize(roles, agents), 0)
 
+    def test_a_same_name_agent_behind_a_linked_folder_is_refused_where_the_provider_follows_links(self):
+        # Whether each provider's loader enters a linked folder is recorded in roles/README.md.
+        follows = {"sync_claude": True, "sync_codex": True, "sync_grok": False, "sync_antigravity": True}
+        roles = self.out / "roles"
+        shutil.copytree(self.roles, roles, ignore=shutil.ignore_patterns("archive", "*-state.json", "__pycache__"))
+        for renderer, follows_links in follows.items():
+            suffix = ".toml" if renderer == "sync_codex" else ".md"
+            content = 'name = "reviewer"\n' if suffix == ".toml" else "---\nname: reviewer\n---\n"
+            module = load(f"copied_{renderer}_linked", roles / f"{renderer}.py")
+            agents = self.out / f"{renderer}-linked"
+            elsewhere = self.out / f"{renderer}-elsewhere"
+            (elsewhere / "deeper").mkdir(parents=True)
+            with mock.patch("sys.stdout", new_callable=StringIO):
+                self.assertEqual(module.synchronize(roles, agents, write=True), 0)
+                # Ancestor, self, mutual, duplicate, broken and unreadable links must end cleanly.
+                (agents / "up").symlink_to(agents, target_is_directory=True)
+                (elsewhere / "deeper" / "loop").symlink_to(elsewhere, target_is_directory=True)
+                (agents / "self").symlink_to("self")
+                (agents / f"self{suffix}").symlink_to(f"self{suffix}")
+                (agents / "loop-a").symlink_to("loop-b")
+                (agents / "loop-b").symlink_to("loop-a")
+                (agents / "linked").symlink_to(elsewhere, target_is_directory=True)
+                (agents / "twice").symlink_to(elsewhere, target_is_directory=True)
+                (agents / "dangling").symlink_to(self.out / "missing", target_is_directory=True)
+                regular = self.out / f"{renderer}-regular"
+                regular.write_text("not a folder\n")
+                (agents / "notdir").symlink_to(regular / "sub")
+                (agents / f"notdir{suffix}").symlink_to(regular / "sub")
+                locked = agents / "locked"
+                locked.mkdir()
+                (locked / "sub").mkdir()
+                (locked / f"secret{suffix}").write_text(content)
+                locked.chmod(0)
+                self.addCleanup(locked.chmod, 0o755)
+                (agents / "to-locked-dir").symlink_to(locked / "sub", target_is_directory=True)
+                (agents / f"to-locked{suffix}").symlink_to(locked / f"secret{suffix}")
+                noexec = agents / "noexec"
+                noexec.mkdir()
+                (noexec / f"hidden-by-mode{suffix}").write_text(content)
+                noexec.chmod(0o444)
+                self.addCleanup(noexec.chmod, 0o755)
+                self.assertEqual(module.synchronize(roles, agents), 0)
+                # Antigravity loads `<folder>/agent.md` from a direct (or linked) subfolder.
+                for place in (elsewhere / f"agent{suffix}", elsewhere / "deeper" / f"hand{suffix}"):
+                    with self.subTest(renderer=renderer, place=place.relative_to(elsewhere).as_posix()):
+                        place.write_text(content)
+                        try:
+                            for write in (False, True):
+                                if follows_links:
+                                    with self.assertRaisesRegex(ValueError, r"^linked/.*also declares the reviewer role"):
+                                        module.synchronize(roles, agents, write=write)
+                                else:
+                                    self.assertEqual(module.synchronize(roles, agents, write=write), 0)
+                        finally:
+                            place.unlink()
+                hidden = agents / ".linked"
+                hidden.symlink_to(elsewhere, target_is_directory=True)
+                (elsewhere / f"hand{suffix}").write_text(content)
+                (agents / "linked").unlink()
+                (agents / "twice").unlink()
+                self.assertEqual(module.synchronize(roles, agents), 0)  # dot folders stay skipped
+                # Top-level linked files are loaded by every provider, including Grok.
+                filelink = agents / f"filelink{suffix}"
+                filelink.symlink_to(elsewhere / f"hand{suffix}")
+                try:
+                    with self.assertRaisesRegex(ValueError, r"^filelink\..*also declares the reviewer role"):
+                        module.synchronize(roles, agents)
+                finally:
+                    filelink.unlink()
+
 
 class LaunchTests(unittest.TestCase):
     def setUp(self):
