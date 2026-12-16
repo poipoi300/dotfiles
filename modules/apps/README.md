@@ -32,3 +32,47 @@ NVENC H.264 CBR 12 Mbps for streaming, NVENC HEVC CQP 20 to mkv for recording) a
 "Right half" and "Full monitor", a portal window source for "Window", and Desktop Audio and
 Mic/Aux on the PipeWire defaults. The portal asks for the monitor and the window once, then OBS
 keeps restore tokens. Set the recording path in Settings > Output (OBS defaults to ~/Videos).
+
+## Krita
+
+`krita-seed/kritarc` is a starting `~/.config/kritarc`, **not deployed by arcus**. Krita writes
+its window layout, docker state, recent files, colors, preset and filter history into that file
+whenever it saves settings; through a link they landed in this checkout. The seed holds only
+chosen settings: the AI Diffusion and Shortcut Composer plugins enabled, their pie menus, line
+smoothing, text tool, grid, brush HUD, tool options and the dark theme. Shortcuts, input
+profiles and workspaces stay linked from `home/`.
+
+The commands below reach the checkout through `~/.config/arcus`, the link arcus reads it from.
+On a fresh machine, with Krita closed (it never replaces an existing kritarc):
+
+```sh
+~/.config/arcus/modules/apps/krita-seed/install-kritarc
+```
+
+A machine where arcus still links `~/.config/kritarc` keeps its settings this way, with Krita
+closed and before pulling this change. Each step runs only if the one before it worked, and the
+whole block is safe to run again after a failure: the first complete copy is never replaced, and
+Git changes are only discarded while the tracked copy still has them.
+
+```sh
+keep=~/.local/state/kritarc.keep tracked=modules/apps/home/.config/kritarc
+mkdir -p ~/.local/state \
+  && { [ -e "$keep" ] || { cp -L ~/.config/kritarc "$keep.part" && mv -- "$keep.part" "$keep"; }; } \
+  && { git -C ~/.config/arcus diff --quiet -- "$tracked" \
+       || git -C ~/.config/arcus checkout -- "$tracked"; } \
+  && git -C ~/.config/arcus pull --ff-only && arcus apply \
+  && ~/.config/arcus/modules/apps/krita-seed/install-kritarc "$keep"
+```
+
+`git checkout` drops Krita's writes to the tracked copy so the pull can remove it, and
+`arcus apply` removes the link. `install-kritarc` refuses while the link is still there, so the
+saved copy can't become a foreign file that blocks `arcus apply`. If it reports `kept`, arcus
+restored a kritarc that predates the module (`~/.config/.arcus/kritarc/orig`); to use the saved
+settings instead, `rm ~/.config/kritarc` and run `install-kritarc` with the saved file again.
+Delete `kritarc.keep` once Krita opens with your settings.
+
+To change the seed, change the option in Krita, compare `~/.config/kritarc` with the seed and
+copy over only the keys for that option; if it is a deliberate choice, add it to `CURATED` in
+the test. Never copy a live kritarc over the seed.
+
+Test: `python3 -I -B -m unittest discover -s modules/apps/test`
