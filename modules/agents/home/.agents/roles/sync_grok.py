@@ -44,9 +44,8 @@ def synchronize(roles_dir: Path, agents_dir: Path, *, write: bool = False) -> in
     targets = {adapter_path(role, agents_dir): role for role in shared.load_catalog(roles_dir)}
     outputs = {path: render_adapter(role, roles_dir) for path, role in targets.items()}
     # Grok reads only the folder's top level, so it never enters a linked folder (see README.md).
-    shared.refuse_shadowing(agents_dir, {path: role["name"] for path, role in targets.items()}, ".md",
-                            shared.markdown_agent_name, follow_links=False)
-    return shared.write_adapters(outputs, roles_dir / STATE_FILE, "Grok", write=write)
+    return shared.write_adapters(agents_dir, targets, outputs, roles_dir / STATE_FILE, "Grok", ".md",
+                                 shared.markdown_agent_name, follow_links=False, write=write)
 
 
 def main() -> int:
