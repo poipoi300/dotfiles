@@ -1,0 +1,67 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Headless CLI wrapper for stock Blender using ported _bl_cli and bl_shape.
+set -eu
+
+self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+scripts=$(CDPATH= cd -- "$(dirname "$self")" && pwd -P)
+
+if [ -n "${BLENDER_BIN:-}" ]; then
+    blender="$BLENDER_BIN"
+elif command -v blender >/dev/null 2>&1; then
+    blender=$(command -v blender)
+elif [ -x "/Applications/Blender.app/Contents/MacOS/Blender" ]; then
+    blender="/Applications/Blender.app/Contents/MacOS/Blender"
+else
+    echo "Cannot find Blender. Install blender on PATH or set BLENDER_BIN." >&2
+    exit 127
+fi
+
+if [ ! -x "$blender" ]; then
+    echo "BLENDER_BIN is not executable: $blender" >&2
+    exit 127
+fi
+
+export PYTHONDONTWRITEBYTECODE=1
+
+case "${1:-}" in
+    --help|-h|'')
+        echo 'Usage: blender-cli help | command [args...] | script.py [args...] | --stream | probe file.blend | install-modules [--force]'
+        echo 'Use `blender-cli help` for JSON command descriptions.'
+        exit 0 ;;
+    install-modules)
+        shift
+        exec "$blender" --background --factory-startup --disable-autoexec --python-exit-code 1 \
+            --python-expr "
+import os, sys
+from pathlib import Path
+import bpy
+scripts = Path(sys.argv[-2])
+force = sys.argv[-1] == '--force'
+preferred = Path.home() / '.agents/skills/blender-modeling/scripts'
+src_root = preferred if ((preferred / 'bl_shape').is_dir() and preferred.resolve() == scripts.resolve()) else scripts
+target_dir = Path(bpy.utils.user_resource('SCRIPTS', path='addons/modules', create=True))
+items = ['bl_shape', '_bl_cli.py', 'bl_helpers.py']
+for name in items:
+    src = src_root / name
+    dst = target_dir / name
+    if dst.is_symlink():
+        if dst.resolve() == src.resolve():
+            print(f'ok: {dst} -> {src}')
+            continue
+        dst.unlink()
+    elif dst.exists():
+        if not force:
+            raise SystemExit(f'Refusing to overwrite non-symlink {dst} (pass --force)')
+        import shutil
+        shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
+    dst.symlink_to(src)
+    print(f'linked: {dst} -> {src}')
+" -- "$scripts" "${1:-}" ;;
+    --stream) ;;
+    -*) exec "$blender" --background "$@" ;;
+esac
+
+# Keep Blender startup and render logs off the JSON/script output channel.
+exec "$blender" --background --factory-startup --disable-autoexec --python-exit-code 1 \
+    --python "$scripts/blender_cli_bridge.py" -- "$@" 3>&1 1>&2

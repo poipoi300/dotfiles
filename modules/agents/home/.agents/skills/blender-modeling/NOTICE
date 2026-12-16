@@ -1,0 +1,13 @@
+This skill includes Python modules ported from BlenderCLI
+(https://github.com/SamG-Coder/BlenderCLI) at commit
+516734bf359df9c585364862588faa529272064c (2026-12-14):
+
+- scripts/bl_shape/*.py (GPL-2.0-or-later)
+- scripts/_bl_cli.py (GPL-2.0-or-later; patched locally for video media_type guard)
+- scripts/blender_cli_bridge.py (adapted from cli/mac_startup.py, GPL-2.0-or-later)
+- scripts/blender-cli (adapted from cli/blender-app.sh, GPL-2.0-or-later)
+
+The ported modules carry SPDX-License-Identifier: GPL-2.0-or-later headers and
+are redistributed under GPL-3.0 per the upstream repository's LICENSE-GPL-3.0.txt.
+The skill instructions, references, and scripts/bl_helpers.py are original work
+combining the ported modules with live MCP for Blender workflows.
