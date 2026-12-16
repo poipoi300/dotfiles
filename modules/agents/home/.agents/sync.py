@@ -379,23 +379,31 @@ def render_grok(text: str, current: dict, servers: dict, compat: dict) -> str:
     from tomlkit.items import InlineTable
     document = tomlkit.parse(text)
 
-    def table_in(container, key: str, *, super_table: bool = False):
-        """The table at `key`, created in the style of its container (inline stays inline)."""
+    def table_in(container, key: str, *, inline: bool = False, super_table: bool = False):
+        """The table at `key`; a new one is inline when `inline` is set or its container is."""
         if key not in container:
-            inline = isinstance(container, InlineTable)
+            inline = inline or isinstance(container, InlineTable)
             container[key] = tomlkit.inline_table() if inline else tomlkit.table(is_super_table=super_table)
         return container[key]
+
+    def dotted(key: str) -> bool:
+        """Whether the root table `key` is written as dotted keys (`compat.cursor.skills = false`).
+        A [header] table added in it would be rendered where the dotted key stands and take in the
+        root keys after it, so tables are added there inline."""
+        return any(k is not None and k.key == key and k.is_dotted() for k, _ in document.body)
 
     previous = current.get("mcp_servers", {})
     if servers:
         table_in(document, "mcp_servers", super_table=True)
+    # Read document["mcp_servers"] afresh after each change: a table split over several places is
+    # a proxy that goes stale once a change removes one of its parts.
     for name in sorted(previous.keys() - servers.keys()):
         del document["mcp_servers"][name]
     for name, server in sorted(servers.items()):
         if previous.get(name) == server:
             continue
-        parent = document["mcp_servers"]
-        table = tomlkit.inline_table() if isinstance(parent, InlineTable) else tomlkit.table()
+        in_line = dotted("mcp_servers") or isinstance(document["mcp_servers"], InlineTable)
+        table = tomlkit.inline_table() if in_line else tomlkit.table()
         for key, value in server.items():
             if isinstance(value, dict):
                 inline = tomlkit.inline_table()
@@ -403,10 +411,13 @@ def render_grok(text: str, current: dict, servers: dict, compat: dict) -> str:
                 table[key] = inline
             else:
                 table[key] = value
-        parent[name] = table
-    claude = table_in(table_in(document, "compat", super_table=True), "claude")
+        document["mcp_servers"][name] = table
+    claude = table_in(table_in(document, "compat", super_table=True), "claude", inline=dotted("compat"))
+    cells_before = current.get("compat", {}).get("claude", {})
     for cell, value in compat.items():
-        claude[cell] = value
+        # Writing a cell again, even unchanged, would turn a dotted or inline table into a header.
+        if cell not in cells_before or cells_before[cell] != value:
+            claude[cell] = value
     skills = table_in(document, "skills")
     if "ignore" not in skills:
         skills["ignore"] = tomlkit.array()

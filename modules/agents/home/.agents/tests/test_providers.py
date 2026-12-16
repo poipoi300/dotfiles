@@ -207,6 +207,64 @@ class ProviderHomeTests(unittest.TestCase):
         self.assertEqual(sync.prepare(self.home, self.registry)[0], [])
 
     @needs_tomlkit
+    def test_grok_owned_tables_under_dotted_keys_leave_later_root_keys_in_place(self):
+        # A [header] inserted where a dotted key stands would take in the root keys after it.
+        for original in ('compat.cursor.skills = false\nmcp_servers.mine.command = "kept"\ntitle = "t"\n',
+                         'mcp_servers.mine.command = "kept"\ncompat.cursor.skills = false\ntitle = "t"\n\n'
+                         '[ui]\nyolo = false\n',
+                         'skills.paths = ["~/mine"]\ncompat.cursor.skills = false\ntitle = "t"\n'):
+            with self.subTest(original=original):
+                self.setUp()  # a fresh home each time
+                self.enable("grok")
+                path = self.home / sync.GROK_CONFIG
+                path.write_text(original)
+                sync.apply(self.home, self.registry)
+                config = tomllib.loads(path.read_text())
+                before = tomllib.loads(original)
+                self.assertEqual(config["title"], "t")
+                self.assertEqual(config.get("ui"), before.get("ui"))
+                self.assertEqual(config["compat"], {**before["compat"], "claude": {"mcps": False}})
+                self.assertEqual(config["skills"], {**before.get("skills", {}), "ignore": ["~/.claude/skills"]})
+                self.assertEqual(config["mcp_servers"], {
+                    **before.get("mcp_servers", {}),
+                    "sample": {"command": "sample", "args": ["--flag"], "env": {"MODE": "x"}},
+                    "remote": {"url": "https://example.test/mcp"},
+                })
+                self.assertEqual(sync.prepare(self.home, self.registry)[0], [])
+                # A changed registry entry is rewritten in the same place, still without moving keys.
+                self.registry.write_text(json.dumps({"mcpServers": {"sample": {"command": "changed"}}}))
+                sync.apply(self.home, self.registry)
+                config = tomllib.loads(path.read_text())
+                self.assertEqual(config["title"], "t")
+                self.assertEqual(config["mcp_servers"], {**before.get("mcp_servers", {}),
+                                                         "sample": {"command": "changed"}})
+                self.registry.write_text(json.dumps({"mcpServers": {}}))
+                sync.apply(self.home, self.registry)
+                config = tomllib.loads(path.read_text())
+                self.assertEqual(config["title"], "t")
+                self.assertEqual(config.get("mcp_servers", {}), before.get("mcp_servers", {}))
+
+    @needs_tomlkit
+    def test_grok_unmanaged_compatibility_tables_keep_their_form(self):
+        # Only owned cells are written; rewriting the others would turn a dotted or inline table
+        # into a [header] table, which moves later keys or reformats the user's settings.
+        for original in ('compat.claude.extra.depth = 1\ntitle = "t"\n',
+                         '[compat]\nclaude.extra.depth = 1\nother = 2\n',
+                         '[compat.claude]\nextra = { depth = 1 }\n'):
+            with self.subTest(original=original):
+                self.setUp()
+                self.enable("grok")
+                path = self.home / sync.GROK_CONFIG
+                path.write_text(original)
+                sync.apply(self.home, self.registry)
+                text = path.read_text()
+                self.assertNotIn("[compat.claude.extra]", text)
+                config = tomllib.loads(text)
+                self.assertEqual(config["compat"]["claude"], {"extra": {"depth": 1}, "mcps": False})
+                self.assertEqual({k: v for k, v in config.items() if k not in ("compat", "mcp_servers", "skills")},
+                                 {k: v for k, v in tomllib.loads(original).items() if k != "compat"})
+
+    @needs_tomlkit
     def test_one_providers_refusal_leaves_the_others_to_sync(self):
         self.enable("grok", "antigravity")
         grok = self.home / sync.GROK_CONFIG

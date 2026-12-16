@@ -51,7 +51,10 @@ parsed for validation, not reserialized. Grok rewrites its own `config.toml` wit
 so there the owned tables (plus `compat.claude.mcps = false` and the `~/.claude/skills` entry of
 `[skills] ignore`, which keep Grok from also loading the home Claude MCP entries and Claude-only
 skills) are edited in place with `python-tomlkit` and the result must differ from the original
-in nothing else. A native edit to any owned entry is drift, as for Claude and Codex. Provider
+in nothing else. Under a table written as dotted keys (`compat.cursor.skills = false`), owned
+tables are added inline (`compat.claude = { mcps = false }`), since a `[header]` there would take
+in the root keys that follow. A native edit to any owned entry is drift, as for Claude and
+Codex. Provider
 wrappers apply every provider whose files accept the change and refuse to start only when
 their own provider's files refuse; `sync.py sync` and `launch.py sync` refuse on any conflict.
 
