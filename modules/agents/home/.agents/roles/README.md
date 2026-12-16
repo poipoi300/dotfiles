@@ -46,6 +46,9 @@ python3 -I -B ~/.agents/roles/sync_grok.py --write
 
 The check is read-only (0 current, 1 regeneration needed, 2 invalid input).
 Writes refuse files changed outside the renderer; reconcile those edits first.
+Checks and writes also refuse (2) while another agent in the same folder declares a role's
+name, such as a hand-written `my-reviewer.md` with `name: reviewer` or an adapter left behind by
+a renamed brief: the provider would load one of them by name. Rename or remove it.
 The provider launchers (`launch.py`, via `bin/agent-claude` and `bin/agent-codex`) regenerate
 both adapter sets and the hook registrations on every start, after the MCP sync; a failure is
 reported on stderr and does not block the provider. `launch.py sync` does the same once.

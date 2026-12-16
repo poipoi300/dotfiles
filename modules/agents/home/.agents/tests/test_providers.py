@@ -207,6 +207,64 @@ class ProviderHomeTests(unittest.TestCase):
         self.assertEqual(sync.prepare(self.home, self.registry)[0], [])
 
     @needs_tomlkit
+    def test_grok_owned_tables_under_dotted_keys_leave_later_root_keys_in_place(self):
+        # A [header] inserted where a dotted key stands would take in the root keys after it.
+        for original in ('compat.cursor.skills = false\nmcp_servers.mine.command = "kept"\ntitle = "t"\n',
+                         'mcp_servers.mine.command = "kept"\ncompat.cursor.skills = false\ntitle = "t"\n\n'
+                         '[ui]\nyolo = false\n',
+                         'skills.paths = ["~/mine"]\ncompat.cursor.skills = false\ntitle = "t"\n'):
+            with self.subTest(original=original):
+                self.setUp()  # a fresh home each time
+                self.enable("grok")
+                path = self.home / sync.GROK_CONFIG
+                path.write_text(original)
+                sync.apply(self.home, self.registry)
+                config = tomllib.loads(path.read_text())
+                before = tomllib.loads(original)
+                self.assertEqual(config["title"], "t")
+                self.assertEqual(config.get("ui"), before.get("ui"))
+                self.assertEqual(config["compat"], {**before["compat"], "claude": {"mcps": False}})
+                self.assertEqual(config["skills"], {**before.get("skills", {}), "ignore": ["~/.claude/skills"]})
+                self.assertEqual(config["mcp_servers"], {
+                    **before.get("mcp_servers", {}),
+                    "sample": {"command": "sample", "args": ["--flag"], "env": {"MODE": "x"}},
+                    "remote": {"url": "https://example.test/mcp"},
+                })
+                self.assertEqual(sync.prepare(self.home, self.registry)[0], [])
+                # A changed registry entry is rewritten in the same place, still without moving keys.
+                self.registry.write_text(json.dumps({"mcpServers": {"sample": {"command": "changed"}}}))
+                sync.apply(self.home, self.registry)
+                config = tomllib.loads(path.read_text())
+                self.assertEqual(config["title"], "t")
+                self.assertEqual(config["mcp_servers"], {**before.get("mcp_servers", {}),
+                                                         "sample": {"command": "changed"}})
+                self.registry.write_text(json.dumps({"mcpServers": {}}))
+                sync.apply(self.home, self.registry)
+                config = tomllib.loads(path.read_text())
+                self.assertEqual(config["title"], "t")
+                self.assertEqual(config.get("mcp_servers", {}), before.get("mcp_servers", {}))
+
+    @needs_tomlkit
+    def test_grok_unmanaged_compatibility_tables_keep_their_form(self):
+        # Only owned cells are written; rewriting the others would turn a dotted or inline table
+        # into a [header] table, which moves later keys or reformats the user's settings.
+        for original in ('compat.claude.extra.depth = 1\ntitle = "t"\n',
+                         '[compat]\nclaude.extra.depth = 1\nother = 2\n',
+                         '[compat.claude]\nextra = { depth = 1 }\n'):
+            with self.subTest(original=original):
+                self.setUp()
+                self.enable("grok")
+                path = self.home / sync.GROK_CONFIG
+                path.write_text(original)
+                sync.apply(self.home, self.registry)
+                text = path.read_text()
+                self.assertNotIn("[compat.claude.extra]", text)
+                config = tomllib.loads(text)
+                self.assertEqual(config["compat"]["claude"], {"extra": {"depth": 1}, "mcps": False})
+                self.assertEqual({k: v for k, v in config.items() if k not in ("compat", "mcp_servers", "skills")},
+                                 {k: v for k, v in tomllib.loads(original).items() if k != "compat"})
+
+    @needs_tomlkit
     def test_one_providers_refusal_leaves_the_others_to_sync(self):
         self.enable("grok", "antigravity")
         grok = self.home / sync.GROK_CONFIG
@@ -466,6 +524,58 @@ class RoleAdapterTests(unittest.TestCase):
                     module.synchronize(roles, agents, write=True)
                 self.assertFalse((self.out / "state-target.json").exists())
                 state.unlink()
+
+    def test_another_agent_declaring_a_role_name_is_refused_not_reported_current(self):
+        # The provider resolves agents by declared name, so a hand-written file with a role's name
+        # but its own file name would win over (or lose to) the adapter while the check says current.
+        roles = self.out / "roles"
+        shutil.copytree(self.roles, roles, ignore=shutil.ignore_patterns("archive", "*-state.json", "__pycache__"))
+        markdown = ("---\nname: reviewer\ndescription: mine\n---\nHand-written.\n",
+                    "---\nname: 'Reviewer'  # my own\n---\n",
+                    '---\ndescription: x\nname: "reviewer"\n---\n',
+                    "\ufeff---\r\nname: reviewer # mine\r\n...\r\n",
+                    '---\n"name" : reviewer\n---\n')
+        cases = {"sync_claude": (".md", markdown), "sync_grok": (".md", markdown),
+                 "sync_antigravity": (".md", markdown),
+                 "sync_codex": (".toml", ('name = "reviewer"\ndescription = "mine"\n',
+                                          '\ufeffname = "reviewer"\n'))}
+        # Not front matter, or no name in it: the body's text is not the agent's name.
+        unrelated = ("---\ndescription: x\n...\nname: reviewer\n", "---\nA leading rule.\nname: reviewer\n")
+        for renderer, (suffix, contents) in cases.items():
+            module = load(f"copied_{renderer}_shadow", roles / f"{renderer}.py")
+            agents = self.out / f"{renderer}-shadow"
+            with mock.patch("sys.stdout", new_callable=StringIO):
+                self.assertEqual(module.synchronize(roles, agents, write=True), 0)
+                own = agents / f"my-own{suffix}"
+                own.write_text(contents[0].replace("reviewer", "my-own").replace("Reviewer", "my-own"))
+                self.assertEqual(module.synchronize(roles, agents), 0)  # other names are left alone
+                for index, content in enumerate(contents):
+                    for place in (agents / f"hand{suffix}", agents / "nested" / f"hand{suffix}"):
+                        with self.subTest(renderer=renderer, content=index, place=place.parent.name):
+                            place.parent.mkdir(exist_ok=True)
+                            place.write_text(content)
+                            for write in (False, True):
+                                with self.assertRaisesRegex(ValueError, "also declares the reviewer role"):
+                                    module.synchronize(roles, agents, write=write)
+                            place.unlink()
+                stem_only = agents / "nested" / f"Reviewer{suffix}"
+                for content in ("No metadata; the file name is the agent name.\n", "---\nname: # later\n---\n",
+                                '---\nname: ""\n---\n') if suffix == ".md" else ("", 'name = " "\n'):
+                    with self.subTest(renderer=renderer, stem_only=content):
+                        stem_only.write_text(content)
+                        with self.assertRaisesRegex(ValueError, "also declares the reviewer role"):
+                            module.synchronize(roles, agents)
+                stem_only.unlink()
+                if suffix == ".md":
+                    for index, content in enumerate(unrelated):
+                        with self.subTest(renderer=renderer, unrelated=index):
+                            (agents / "notes.md").write_text(content)
+                            self.assertEqual(module.synchronize(roles, agents), 0)
+                    (agents / "notes.md").unlink()
+                hidden = agents / ".drafts" / f"hand{suffix}"  # editor and VCS folders are not agents
+                hidden.parent.mkdir()
+                hidden.write_text(contents[0])
+                self.assertEqual(module.synchronize(roles, agents), 0)
 
 
 class LaunchTests(unittest.TestCase):

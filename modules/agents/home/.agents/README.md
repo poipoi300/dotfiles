@@ -51,7 +51,10 @@ parsed for validation, not reserialized. Grok rewrites its own `config.toml` wit
 so there the owned tables (plus `compat.claude.mcps = false` and the `~/.claude/skills` entry of
 `[skills] ignore`, which keep Grok from also loading the home Claude MCP entries and Claude-only
 skills) are edited in place with `python-tomlkit` and the result must differ from the original
-in nothing else. A native edit to any owned entry is drift, as for Claude and Codex. Provider
+in nothing else. Under a table written as dotted keys (`compat.cursor.skills = false`), owned
+tables are added inline (`compat.claude = { mcps = false }`), since a `[header]` there would take
+in the root keys that follow. A native edit to any owned entry is drift, as for Claude and
+Codex. Provider
 wrappers apply every provider whose files accept the change and refuse to start only when
 their own provider's files refuse; `sync.py sync` and `launch.py sync` refuse on any conflict.
 
@@ -200,7 +203,12 @@ Ten role bodies live in `roles/`, with descriptions/native metadata in
 `roles/sync_antigravity.py --write` and `roles/sync_grok.py --write` generate the thin native
 Claude (`~/.claude/agents`), Codex (`~/.codex/agents`), Antigravity
 (`~/.gemini/config/agents`) and Grok (`~/.grok/agents`) adapters; running them without that
-flag checks them. Antigravity gets the Claude tool grants mapped to its own tool names, since
+flag checks them. Checks and writes refuse (exit 2) while another agent file in that folder
+declares a role's name in its front matter (`name =` for Codex) or, without one, by its file
+name: providers pick agents by name, so it would shadow the adapter or be shadowed by it. Rename
+or remove that file. Nested folders are searched for all four, as Claude reads them; elsewhere
+that can only refuse more. Antigravity gets the Claude tool grants mapped to its own tool
+names, since
 an agent without a `tools` list gets only a small read-only set; Codex and Grok get no list. `agent-roles` supplies the same
 briefs for cross-provider T3 delegation. Role edits belong in those common sources.
 

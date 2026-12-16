@@ -6,10 +6,12 @@ import argparse
 import hashlib
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 import re
 import sys
 import tempfile
+import tomllib
 
 
 def digest(content: bytes) -> str:
@@ -74,6 +76,62 @@ def adapter_instructions(roles_dir: Path, role: dict, renderer: str) -> str:
     )
 
 
+def markdown_agent_name(path: Path) -> str:
+    """The `name` a Markdown agent declares in its YAML front matter, else its file name."""
+    lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    end = next((index for index, line in enumerate(lines[1:], 1) if line.rstrip() in ("---", "...")), None)
+    if not lines or lines[0].rstrip() != "---" or end is None:
+        return path.stem  # no front matter: a leading rule is not one
+    for line in lines[1:end]:
+        match = re.fullmatch(r"""(["']?)name\1\s*:(?:\s+(.*?))?\s*""", line)
+        if not match:
+            continue
+        value = match.group(2) or ""
+        if value.startswith('"'):
+            try:
+                # A YAML double-quoted scalar; the adapters write JSON strings, a subset of them.
+                name = json.JSONDecoder().raw_decode(value)[0]
+            except ValueError:
+                name = value.strip('"')
+        elif quoted := re.match(r"'((?:[^']|'')*)'", value):
+            name = quoted.group(1).replace("''", "'")
+        else:
+            name = re.sub(r"(?:^|\s+)#.*$", "", value)
+        return name.strip() or path.stem
+    return path.stem
+
+
+def toml_agent_name(path: Path) -> str:
+    """The `name` a TOML agent declares, else its file name."""
+    try:
+        name = tomllib.loads(path.read_text(encoding="utf-8-sig")).get("name")
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        name = None
+    return (name.strip() or path.stem) if isinstance(name, str) else path.stem
+
+
+def refuse_shadowing(agents_dir: Path, adapters: dict[Path, str], suffix: str,
+                     declared_name: Callable[[Path], str]) -> None:
+    """Refuse when another agent file in the folder declares a role's name.
+
+    Providers resolve agents by declared name, not by file name, so a hand-written agent (or an
+    adapter left behind by a renamed brief) would win over the generated one, or lose to it,
+    while the check reports the adapters current. Names compare case-insensitively, the way the
+    catalog keeps role names unique. Nested folders are searched for every provider, as Claude
+    reads them; where a provider does not, this only refuses a file it would have ignored."""
+    roles = {name.casefold(): name for name in adapters.values()}
+    if not agents_dir.is_dir():
+        return
+    for path in sorted(agents_dir.rglob(f"*{suffix}")):
+        relative = path.relative_to(agents_dir)
+        if path in adapters or any(part.startswith(".") for part in relative.parts) or not path.is_file():
+            continue
+        role = roles.get(declared_name(path).casefold())
+        if role is not None:
+            raise ValueError(f"{relative.as_posix()} also declares the {role} role; rename or remove it "
+                             "so the generated adapter is the only agent with that name")
+
+
 def replace_file(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
@@ -121,8 +179,9 @@ def write_adapters(outputs: dict[Path, bytes], state_path: Path, label: str, *, 
 
 
 def synchronize(roles_dir: Path, agents_dir: Path, *, write: bool = False) -> int:
-    roles = load_catalog(roles_dir)
-    outputs = {agents_dir / role["brief"]: render_adapter(role, roles_dir) for role in roles}
+    targets = {agents_dir / role["brief"]: role for role in load_catalog(roles_dir)}
+    outputs = {path: render_adapter(role, roles_dir) for path, role in targets.items()}
+    refuse_shadowing(agents_dir, {path: role["name"] for path, role in targets.items()}, ".md", markdown_agent_name)
     # Digests of pre-migration hand-written agents that may be replaced; absent on a fresh machine.
     baseline_path = roles_dir / "migration-baseline.json"
     legacy = json.loads(baseline_path.read_text(encoding="utf-8")).get("legacyAgents", {}) if baseline_path.exists() else {}
