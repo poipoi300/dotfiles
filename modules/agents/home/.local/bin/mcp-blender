@@ -3,7 +3,7 @@
 # `uvx` kept a uv process per client holding the uv cache lock, which blocked
 # `uv cache prune`. Installs the pinned version on first use.
 set -eu
-version=2.2.6
+version=2.6.6
 bin="${XDG_BIN_HOME:-$HOME/.local/bin}/mcp-for-blender"
 want="mcp-for-blender v$version"
 if ! uv tool list 2>/dev/null | grep -qx "$want"; then
