@@ -214,20 +214,25 @@ Use scoped Cargo checks for those cases, libraries and unsupported targets.
 - **Setup.** Give recurring updates named functions or inherent methods.
   Keep durable state in the host. Use stable keys for changeable fields and
   menus. Define the default, fallback or migration when a key disappears
-  or changes type. The owner runs `cargo recast init` once during setup and commits the
+  or changes type. The owner runs `cargo recast init` once and commits the
   instructions it appends to the project's `AGENTS.md` before sharing.
+- **Live edits.** Change ordinary function and inherent method bodies.
+  Add free helpers that take state as a parameter. Prefer full paths or
+  function-local `use`. Keep existing types, signatures, generic definitions
+  and module boundaries stable. Document field keys and defaults on accessors.
 - **Session owner.** Reuse the current session. When starting a live test,
-  run `cargo recast --locked --bin NAME` for saves or add `--follow main`
-  in a clean checkout of that branch to follow completed merges. Substitute
-  the actual default branch for `main`. Keep the
-  session alive while the user tests. Follow GUI and audio isolation rules.
-- **Workers.** Run `cargo recast check --json` in your worktree. It checks
-  the diff against the accepted version without invoking Cargo or activating
-  code. Use `cargo recast preview -- ARGS` for a private run, adding
-  `--from-live` before `--` when the app exports a checkpoint via
-  `recast_state::Session::offer`.
-  Preview processes share external services and files by default. Use
-  disposable saves and isolated outputs. Keep the project's required gates.
+  run `cargo recast --locked -p PACKAGE --bin NAME`, naming the package that
+  owns the binary. To follow completed merges, add `--follow main` in a
+  clean checkout of that branch. Substitute the actual default branch for
+  `main`. Keep the session alive while the user tests.
+  Follow GUI and audio isolation rules.
+- **Workers.** Before handoff, run `cargo recast check --json` in your worktree.
+  It checks the diff against the accepted version without starting a Cargo
+  build or activating code. When safe and meaningful, exercise the behavior
+  with `cargo recast preview --timeout-ms 5000 -- ARGS`. Add `--from-live`
+  before `--` if the app exports a checkpoint via `recast_state::Session::offer`.
+  Previews share external services and files. Use disposable saves, isolated
+  outputs and stubs for external actions. Keep the project's required gates.
 - **On failure.** Read the attempted and running revisions, error and hint.
   Fix the source and recheck. For a rebuild boundary, keep the live app
   running and report which change needs migration or an explicit relaunch.

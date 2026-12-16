@@ -21,10 +21,14 @@ Helper scripts live in `S = ~/.agents/skills/orchestration/scripts`.
 
 ## 1. Decompose, size, and sequence before spawning
 
-- For live Rust app work, use the [Rust edit loop](../project-setup/SKILL.md#rust-edit-loop).
-  One thread owns the running app and records observations on the default
-  branch. Assign each worker its own checkout, a feature and a verification
-  target. Keep workers on that machine so they can reach the same session.
+- For live Rust apps, follow the [Rust edit loop](../project-setup/SKILL.md#rust-edit-loop).
+  One thread owns the default-branch session and takes the user's bug reports.
+  Give each builder a worktree on that machine, a feature and a verification
+  target. Route each issue to its builder with the active revision, steps,
+  expected result and observation. The builder integrates the latest default
+  branch and rechecks before handoff. After the merge, the owner repeats the
+  steps, checks the PID and state, and records the fixing revision. Once all
+  features land, test their interactions in that same session.
 - **Target small PRs (~1–3k LOC).** Split larger epics into cohesive slices
   before delegating. Monolith PRs inflate rebase churn and force multi-round
   rework.
@@ -141,6 +145,13 @@ cache TTL:
      worktree (or send a short follow-up only if the builder is still warm and
      small) with the handoff file, `git diff <base>`, and the failure `tail`
      from `gate_runner.py`'s JSON output.
+
+### Top-level thread follow-ups
+
+For a user-requested top-level T3 thread, the launch notification may cover
+only its first run. After `t3_thread_send`, pass the returned run ID to
+`t3_thread_wait` and read the result with `t3_thread_read`. For a delegated
+child, follow its `next` without polling.
 
 ## 4. Coordinator-owned cross-family review loop
 
