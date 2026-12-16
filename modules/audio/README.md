@@ -186,20 +186,21 @@ References: [APO factory](https://github.com/mirror/equalizerapo/blob/master/fil
 `Mic.json` replaces the unvalidated Windows Equalizer APO approximation with a
 measured chain calibrated on real recordings of an SM7B (+48V inline booster)
 through Revelator IO 24 Channel 1 at `22.8 dB` preamp gain (Fat Channel
-bypassed). It targets `-6 dBFS` active peaks on normal ~40 cm off-axis speech,
-preserves close-up whispers, rejects open-back headphone bleed and mechanical
-keyboard clicks, and caps yells at `-1.5 dBTP` with zero clipping.
+bypassed). It targets typical Discord/Twitch/YouTube voice loudness (`~-19` to
+`-20 LUFS` integrated speech, `~-3` to `-4.5 dBFS` peaks on ~40 cm off-axis
+talking), preserves close-up whispers, rejects open-back headphone bleed and
+mechanical keyboard clicks, and caps yells at `-1.0 dBTP` with zero clipping.
 
 | Stage | Plugin | Key settings | Purpose |
 |---|---|---|---|
 | 1 | `stereo_tools#0` (`calf`) | `LR > LL (Mono Left Channel)`, `0 ms` | Duplicates Mic 1 (`FL`) to `L+R` so monitoring is centered and mono-downmixing apps do not lose `-6 dB` |
 | 2 | `filter#0` | `90 Hz` Butterworth `x2` (`24 dB/oct`) HPF | Cuts desk/keyboard rumble (`-14 dB`) before downstream detectors |
 | 3 | `rnnoise#0` | Standard model, `enable-vad=false`, `wet=0 dB` | Suppresses open-back bleed and clicks during speech without chopping whispers |
-| 4 | `expander#0` | `-49.5 dB`, `3.0:1`, RMS, `100 Hz` SC HPF, `hold 60 ms`, `rel 170 ms` | Drops residual noise floor between phrases (`<-80 dBFS` bleed/keys) while leaving whispers open |
+| 4 | `expander#0` | `-49.5 dB`, `3.0:1`, RMS, `100 Hz` SC HPF, `hold 60 ms`, `rel 170 ms` | Drops residual noise floor between phrases (`<-70 dBFS` keys, `<-90 dBFS` bleed) while leaving whispers open |
 | 5 | `equalizer#0` | `125 Hz +2.0 dB`, `330 Hz -2.5 dB`, `3.2 kHz +3.0 dB`, `8.5 kHz +1.2 dB` | SM7B warmth, room de-mud, and vocal clarity |
-| 6 | `compressor#0` | `-42 dB`, `2.5:1`, `-10 dB` knee, RMS, `att 18 ms`, `rel 190 ms`, `+20.8 dB` makeup | Gentle conversational voice leveler (`~-6 dBFS` speech peaks, natural dynamic range) |
-| 7 | `compressor#1` | `-10.5 dB`, `5.0:1`, Peak, `att 2 ms`, `rel 55 ms`, `+1.0 dB` makeup | Fast transient/yell tamer ahead of the limiter |
-| 8 | `limiter#0` | `-1.5 dBTP`, Herm Thin, True Peak/24-bit, ALR on, `lookahead 2.5 ms`, `rel 20 ms` | Brickwall clip protection on shouts with zero clips |
+| 6 | `compressor#0` | `-42 dB`, `2.5:1`, `-10 dB` knee, RMS, `att 18 ms`, `rel 190 ms`, `+25.2 dB` makeup | Gentle conversational voice leveler (`~-19` to `-20 LUFS` speech, natural dynamic range) |
+| 7 | `compressor#1` | `-6.0 dB`, `5.0:1`, Peak, `att 2 ms`, `rel 55 ms`, `+1.4 dB` makeup | Fast transient/yell tamer ahead of the limiter |
+| 8 | `limiter#0` | `-1.0 dBTP`, Herm Thin, True Peak/24-bit, ALR on, `lookahead 2.5 ms`, `rel 20 ms` | Brickwall clip protection on shouts with zero clips |
 
 Measured total latency is `~19 ms` (`9.25 ms` reported LSP lookahead/limiter +
 `10 ms` fixed RNNoise frame) and `<2%` of one CPU core at 48 kHz.
@@ -223,12 +224,12 @@ used or reconfigured.
 - Headless sway and QtTest exercised the actual DMS plugin: Off → H → Off → S
   → H, with file-watch updates, no visible Off segment, and no mic control.
   A separate clean screenshot placed the plugin beside the stock DMS Clock.
-- Calibrated `Mic.json` verified in isolated EasyEffects 8.3.3 sandboxes (with
-  matched-filter pre/post sync bursts confirming `<=2.5 ms` drift) across room
-  idle (`-99.9 dBFS`), open-back bleed (`-90.3 dBFS`), keyboard/mouse
-  (`-80.8 dBFS`), 40 cm speech (`-6.4 dBFS` active p90), close whisper
-  (`-12.7 dBFS` pk90), and yells (`-1.5 dBFS`, 0 clips), plus bit-balanced
-  `FL == FR == mono` centering via `stereo_tools#0`.
+- Calibrated `Mic.json` verified in isolated EasyEffects 8.3.3 sandboxes across
+  room idle (`<-100 dBFS`), open-back bleed (`-91.5 dBFS`), keyboard/mouse
+  (`-71.3 dBFS`), 40 cm speech (`~-19.7 LUFS` integrated, `-2.3` to `-4.3 dBFS`
+  peaks), close whisper (`~-8 dBFS` pk90), and yells (`-1.0 dBTP`, 0 clips),
+  plus bit-balanced `FL == FR == mono` centering via `stereo_tools#0`.
 - Live `easyeffects.service` verified with all 8 input nodes active (`mode=3`,
-  zero journal warnings, `Headphones` output preserved).
+  zero journal warnings, `Headphones` output preserved, `easyeffects_source`
+  set as default PipeWire source).
 - Shell syntax, niri snippet, JSON, privacy checks, and diff whitespace checked.
