@@ -144,6 +144,18 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(list(self.load(self.claude)["mcpServers"]), ["unmanaged"])
         self.assertEqual(list(tomllib.loads(self.codex.read_text())["mcp_servers"]), ["node_repl"])
 
+    def test_server_order_never_rewrites_the_state(self):
+        def registry(*names):
+            self.registry.write_text(json.dumps({"mcpServers": {name: {"command": name} for name in names}}))
+
+        registry("a", "d")
+        sync.apply(self.home, self.registry)
+        registry("a", "c", "d")
+        sync.apply(self.home, self.registry)
+        self.assertEqual(sync.prepare(self.home, self.registry)[0], [])
+        registry("d", "c", "a")
+        self.assertEqual(sync.prepare(self.home, self.registry)[0], [])
+
     def test_existing_equivalent_claude_server_is_adopted_and_plugin_disable_is_owned(self):
         current = self.load(self.claude)
         current["mcpServers"]["sample"] = {"command": "sample", "args": []}

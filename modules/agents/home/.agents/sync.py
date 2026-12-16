@@ -358,7 +358,8 @@ def has_shared_skill_creator(home: Path) -> bool:
 
 
 def fingerprints(values: dict) -> dict:
-    return {name: fingerprint(value) for name, value in values.items()}
+    # Sorted, so the state file depends on what is owned, never on the order servers arrive in.
+    return {name: fingerprint(values[name]) for name in sorted(values)}
 
 
 def load_tomlkit():
