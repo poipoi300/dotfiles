@@ -66,6 +66,15 @@ if [ "$command" = restore ] || [ "$command" = mic ] || [ "$(easyeffects -a input
     load input Mic
 fi
 easyeffects -b 2
+if [ "$command" = restore ] || [ "$command" = mic ]; then
+    attempt=0
+    while ! pactl list short sources 2>/dev/null | grep -q '[[:space:]]easyeffects_source[[:space:]]'; do
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt 30 ] || { echo 'EasyEffects source did not appear' >&2; exit 1; }
+        sleep 0.1
+    done
+    pactl set-default-source easyeffects_source
+fi
 write_state
 if [ "$command" != restore ] && [ "$old_output" != "$output" ]; then
     notify-send -a 'Audio EQ' 'Audio effects' "Output: $output · Mic: $mic" || :

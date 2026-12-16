@@ -115,7 +115,10 @@ written only into the local `~/.config/easyeffects/db/easyeffectsrc` and locally
 generated `$XDG_DATA_HOME/easyeffects/autoload/input/` JSON files. Public module
 files contain no serials, usernames, endpoint GUIDs or absolute home paths.
 Connect the Revelator before service startup; discovery fails clearly otherwise.
-The helper never changes WirePlumber's default sink/source.
+The helper pins EasyEffects' input directly to the Revelator (`useDefaultInputDevice=false`)
+and never changes WirePlumber's default sink; `audio-eq restore` and `audio-eq mic`
+set `easyeffects_source` as the default PipeWire source so apps using the default
+mic always receive the processed, mono-centered signal without feedback loops.
 
 Mic autoload entries map the Revelator's route **descriptions** (as expected by
 EasyEffects, not PulseAudio port names) to Mic, including the empty route.
