@@ -6,12 +6,16 @@ deployed as `~/.agents` and ported from the Windows setup.
 | Piece | Where |
 |---|---|
 | Shared instructions (`AGENTS.md`, `RTK.md`), linked as `~/.claude/CLAUDE.md`, `~/.claude/RTK.md`, `~/.codex/AGENTS.md`, `~/.gemini/config/AGENTS.md`, `~/.grok/rules/AGENTS.md` | `home/.agents/`, `links` in `module.toml` |
-| 33 generic skills (agent-roles, batch-loop, benchmark-checklist, bro, building-runner-tuis, coding, correct, council, create-verification-skill, designing-tuis, forge, full-send, full-stop, gauntlet-loop, hillclimb, humanizer, impeccable, issue-loop, maintain-verification-skill, ml-design, orchestration, pr-loop, project-management, project-setup, research-report, reverse-engineer-anything, skill-creator, sol-loop, statechart, systematic-debugging, system-changes, thanos-snap, vcs) | `home/.agents/skills/` |
-| MCP registry sync, skill links into Claude and Antigravity (`sync.py`), provider wrappers (`launch.py`, `bin/agent-*`, `bin/agy`) | `home/.agents/` |
+| Generic skills, one folder each | `home/.agents/skills/` |
+| MCP registry sync, skill links (`sync.py`), provider wrappers (`launch.py`, `bin/agent-*`, `bin/agy`) | `home/.agents/` |
 | Ten role briefs and the Claude, Codex, Antigravity and Grok adapter generators | `home/.agents/roles/` |
 | Native hooks (route and model guards, RTK rewrite for Codex and Grok, Impeccable design feedback, registration) | `home/.agents/hooks/` |
 | Tests | `home/.agents/tests/`, `home/.agents/hooks/tests/` |
 | RTK (github.com/rtk-ai/rtk) and the Impeccable engine, pinned and checksummed | `pkg/rtk/`, `pkg/impeccable-engine/` |
+
+Skills sync to Claude (`~/.claude/skills`), Codex (`~/.codex/skills`) and Antigravity
+(`~/.gemini/config/skills`) through `skill_link_roots` in `sync.py`; Grok reads
+`~/.agents/skills` itself. Keep this list updated when adding or removing providers.
 
 Not in this module, on purpose: `settings.json` for Claude and `config.toml`/`hooks.json` for
 Codex (they hold local state), the MCP registry `mcp.json` (see `mcp.example.json`), usage
