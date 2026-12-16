@@ -84,10 +84,11 @@ credential values. Backups can contain private native configuration: keep `backu
 
 ## Skill sources and exclusions
 
-Editable skills live in `~/.agents/skills/`; `sync.py` links each one into `~/.claude/skills/`
-and `~/.gemini/config/skills/`, and links per-file symlinked skills (such as arcus deployments)
-as directory symlinks into `~/.codex/skills/` so Codex discovers them cleanly (Grok follows
-per-file symlinks in `~/.agents/skills/` natively). WPO stays in its independently maintained
+Editable skills live in `~/.agents/skills/`; `sync.py` links each one into `~/.claude/skills/`,
+and links per-file symlinked skills (such as arcus deployments) as directory symlinks into
+`~/.codex/skills/` so Codex discovers them cleanly (Antigravity and Grok follow per-file symlinks
+in `~/.agents/skills/` natively). It removes its old links from `~/.gemini/config/skills/`:
+Antigravity 1.5.30 denies reads through them. WPO stays in its independently maintained
 repository and is linked into the common root; its source is not part of this tree.
 
 On 2026-11-12 these were removed: Graphify (not useful); `daily-brief` and `frontend-design`

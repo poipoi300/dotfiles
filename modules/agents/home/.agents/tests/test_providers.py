@@ -255,34 +255,33 @@ class ProviderHomeTests(unittest.TestCase):
         source = self.home / ".agents/skills/alpha"
         source.mkdir(parents=True)
         (source / "SKILL.md").write_text("---\nname: alpha\ndescription: d\n---\n")
-        (self.home / ".gemini/config").mkdir(parents=True)
-        (self.home / ".gemini/config/skills").write_text("not a folder")
+        (self.home / ".claude").mkdir(exist_ok=True)
+        (self.home / ".claude/skills").write_text("not a folder")
         with self.assertRaisesRegex(sync.SyncError, "not a folder"):
             sync.apply(self.home, self.registry)
         problems = {}
         sync.apply(self.home, self.registry, problems)
-        self.assertEqual(set(problems), {"antigravity"})
-        self.assertTrue((self.home / ".claude/skills/alpha").is_symlink())
+        self.assertEqual(set(problems), {"claude"})
+        self.assertTrue((self.home / sync.ANTIGRAVITY_MCP).exists())
 
     def test_a_failed_link_write_undoes_only_that_provider(self):
         self.enable("antigravity")
         source = self.home / ".agents/skills/alpha"
         source.mkdir(parents=True)
         (source / "SKILL.md").write_text("---\nname: alpha\ndescription: d\n---\n")
-        skills = self.home / ".gemini/config/skills"
+        skills = self.home / ".claude/skills"
         skills.mkdir(parents=True)
         skills.chmod(0o500)  # read-only: planning passes, creating the link fails
         self.addCleanup(skills.chmod, 0o700)
         with self.assertRaises(OSError):
             sync.apply(self.home, self.registry)
-        self.assertFalse((self.home / ".claude.json").exists())  # strict: Claude's new file is undone too
+        self.assertFalse((self.home / sync.ANTIGRAVITY_MCP).exists())  # strict: Antigravity's new file is undone too
         problems = {}
         sync.apply(self.home, self.registry, problems)
-        self.assertEqual(set(problems), {"antigravity"})
-        self.assertIn("sample", json.loads((self.home / ".claude.json").read_text())["mcpServers"])
-        self.assertTrue((self.home / ".claude/skills/alpha").is_symlink())
-        self.assertFalse((self.home / sync.ANTIGRAVITY_MCP).exists())
-        self.assertNotIn("antigravity", json.loads((self.home / ".agents/state/sync-state.json").read_text()))
+        self.assertEqual(set(problems), {"claude"})
+        self.assertTrue((self.home / sync.ANTIGRAVITY_MCP).exists())
+        self.assertFalse((self.home / ".claude.json").exists())
+        self.assertNotIn("claude", json.loads((self.home / ".agents/state/sync-state.json").read_text()))
 
     def test_undoing_a_file_written_through_a_dangling_link_keeps_the_link(self):
         self.enable("antigravity")
@@ -295,11 +294,13 @@ class ProviderHomeTests(unittest.TestCase):
         target.parent.mkdir()
         (config / "mcp_config.json").symlink_to(target)  # dangling until something writes it
         (config / "skills").mkdir()
+        (config / "skills/alpha").symlink_to(source)  # retired: removing it fails in a read-only folder
         (config / "skills").chmod(0o500)
         self.addCleanup((config / "skills").chmod, 0o700)
         sync.apply(self.home, self.registry, {})
         self.assertTrue((config / "mcp_config.json").is_symlink())
         self.assertFalse(target.exists())
+        self.assertTrue((config / "skills/alpha").is_symlink())
 
     def test_a_concurrent_state_edit_undoes_the_run(self):
         self.enable("antigravity")
@@ -349,33 +350,51 @@ class ProviderHomeTests(unittest.TestCase):
             source = self.home / ".agents/skills" / name
             source.mkdir(parents=True)
             (source / "SKILL.md").write_text(f"---\nname: {name}\ndescription: d\n---\n")
-        (self.home / ".gemini/config/skills/alpha").mkdir(parents=True)  # someone else's folder
+        (self.home / ".claude/skills/alpha").mkdir(parents=True)  # someone else's folder
         problems = {}
         sync.apply(self.home, self.registry, problems)
-        self.assertEqual(set(problems), {"antigravity"})
-        self.assertFalse((self.home / sync.ANTIGRAVITY_MCP).exists())
-        self.assertFalse((self.home / ".gemini/config/skills/beta").exists())
-        self.assertTrue((self.home / ".claude/skills/beta").is_symlink())
-        self.assertNotIn("antigravity", json.loads((self.home / ".agents/state/sync-state.json").read_text()))
+        self.assertEqual(set(problems), {"claude"})
+        self.assertFalse((self.home / ".claude.json").exists())
+        self.assertFalse((self.home / ".claude/skills/beta").exists())
+        self.assertTrue((self.home / sync.ANTIGRAVITY_MCP).exists())
+        self.assertNotIn("claude", json.loads((self.home / ".agents/state/sync-state.json").read_text()))
 
     def test_grok_without_tomlkit_refuses_instead_of_rewriting(self):
         self.enable("grok")
         with mock.patch.dict(sys.modules, {"tomlkit": None}), self.assertRaisesRegex(sync.SyncError, "python-tomlkit"):
             sync.prepare(self.home, self.registry)
 
-    def test_shared_skills_are_linked_into_antigravity_and_collisions_refused(self):
+    def test_antigravity_skill_links_are_retired_because_it_scans_shared_skills(self):
+        # Antigravity scans ~/.agents/skills itself, and since 1.5.30 it denies read_file through
+        # links in its config/skills folder, so the links made there are removed, not created.
         self.enable("antigravity")
         source = self.home / ".agents/skills/example"
         source.mkdir(parents=True)
         (source / "SKILL.md").write_text("---\nname: example\ndescription: Example\n---\n")
+        skills = self.home / ".gemini/config/skills"
+        skills.mkdir(parents=True)
+        retired = skills / "example"
+        retired.symlink_to(source)
+        dangling = skills / "renamed"
+        dangling.symlink_to(self.home / ".agents/skills/renamed")
+        own = skills / "own-skill"
+        own.mkdir()
+        (self.home / "elsewhere").mkdir()
+        foreign = skills / "foreign"
+        foreign.symlink_to(self.home / "elsewhere")
+        alias = skills / "my-alias"  # a user's own name for a shared skill, not a link sync.py made
+        alias.symlink_to(source)
+        self.assertNotIn("antigravity", sync.skill_link_roots(self.home))
         sync.apply(self.home, self.registry)
-        link = self.home / ".gemini/config/skills/example"
-        self.assertTrue(link.samefile(source))
+        self.assertFalse(os.path.lexists(retired))
+        self.assertFalse(os.path.lexists(dangling))
+        self.assertTrue(own.is_dir())
+        self.assertTrue(foreign.is_symlink())
+        self.assertTrue(alias.is_symlink())
         self.assertTrue((self.home / ".claude/skills/example").samefile(source))
-        link.unlink()
-        link.mkdir()
-        with self.assertRaisesRegex(sync.SyncError, "Antigravity skill collision: example"):
-            sync.plan_skill_links(self.home)
+        manifest = json.loads(sorted((self.home / ".agents/backups").glob("*/manifest.json"))[-1].read_text())
+        self.assertEqual({entry["path"] for entry in manifest["removedLinks"]}, {str(retired), str(dangling)})
+        self.assertEqual(sync.apply(self.home, self.registry), [])
 
 
 class RoleAdapterTests(unittest.TestCase):

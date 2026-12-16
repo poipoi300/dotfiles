@@ -328,7 +328,7 @@ class SyncTests(unittest.TestCase):
         skill = self._add_shared_skill_creator()
         sync.apply(self.home, self.registry)
         self.assertTrue((self.home / ".claude/skills/skill-creator").samefile(skill))
-        self.assertTrue((self.home / ".gemini/config/skills/skill-creator").samefile(skill))
+        self.assertFalse(os.path.lexists(self.home / ".gemini/config/skills/skill-creator"))
         for reserved in ("synced", "skill-installer"):
             bad = self.home / ".agents/skills" / reserved
             bad.mkdir(parents=True)
