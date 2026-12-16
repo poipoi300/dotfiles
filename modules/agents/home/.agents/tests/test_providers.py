@@ -525,6 +525,58 @@ class RoleAdapterTests(unittest.TestCase):
                 self.assertFalse((self.out / "state-target.json").exists())
                 state.unlink()
 
+    def test_another_agent_declaring_a_role_name_is_refused_not_reported_current(self):
+        # The provider resolves agents by declared name, so a hand-written file with a role's name
+        # but its own file name would win over (or lose to) the adapter while the check says current.
+        roles = self.out / "roles"
+        shutil.copytree(self.roles, roles, ignore=shutil.ignore_patterns("archive", "*-state.json", "__pycache__"))
+        markdown = ("---\nname: reviewer\ndescription: mine\n---\nHand-written.\n",
+                    "---\nname: 'Reviewer'  # my own\n---\n",
+                    '---\ndescription: x\nname: "reviewer"\n---\n',
+                    "\ufeff---\r\nname: reviewer # mine\r\n...\r\n",
+                    '---\n"name" : reviewer\n---\n')
+        cases = {"sync_claude": (".md", markdown), "sync_grok": (".md", markdown),
+                 "sync_antigravity": (".md", markdown),
+                 "sync_codex": (".toml", ('name = "reviewer"\ndescription = "mine"\n',
+                                          '\ufeffname = "reviewer"\n'))}
+        # Not front matter, or no name in it: the body's text is not the agent's name.
+        unrelated = ("---\ndescription: x\n...\nname: reviewer\n", "---\nA leading rule.\nname: reviewer\n")
+        for renderer, (suffix, contents) in cases.items():
+            module = load(f"copied_{renderer}_shadow", roles / f"{renderer}.py")
+            agents = self.out / f"{renderer}-shadow"
+            with mock.patch("sys.stdout", new_callable=StringIO):
+                self.assertEqual(module.synchronize(roles, agents, write=True), 0)
+                own = agents / f"my-own{suffix}"
+                own.write_text(contents[0].replace("reviewer", "my-own").replace("Reviewer", "my-own"))
+                self.assertEqual(module.synchronize(roles, agents), 0)  # other names are left alone
+                for index, content in enumerate(contents):
+                    for place in (agents / f"hand{suffix}", agents / "nested" / f"hand{suffix}"):
+                        with self.subTest(renderer=renderer, content=index, place=place.parent.name):
+                            place.parent.mkdir(exist_ok=True)
+                            place.write_text(content)
+                            for write in (False, True):
+                                with self.assertRaisesRegex(ValueError, "also declares the reviewer role"):
+                                    module.synchronize(roles, agents, write=write)
+                            place.unlink()
+                stem_only = agents / "nested" / f"Reviewer{suffix}"
+                for content in ("No metadata; the file name is the agent name.\n", "---\nname: # later\n---\n",
+                                '---\nname: ""\n---\n') if suffix == ".md" else ("", 'name = " "\n'):
+                    with self.subTest(renderer=renderer, stem_only=content):
+                        stem_only.write_text(content)
+                        with self.assertRaisesRegex(ValueError, "also declares the reviewer role"):
+                            module.synchronize(roles, agents)
+                stem_only.unlink()
+                if suffix == ".md":
+                    for index, content in enumerate(unrelated):
+                        with self.subTest(renderer=renderer, unrelated=index):
+                            (agents / "notes.md").write_text(content)
+                            self.assertEqual(module.synchronize(roles, agents), 0)
+                    (agents / "notes.md").unlink()
+                hidden = agents / ".drafts" / f"hand{suffix}"  # editor and VCS folders are not agents
+                hidden.parent.mkdir()
+                hidden.write_text(contents[0])
+                self.assertEqual(module.synchronize(roles, agents), 0)
+
 
 class LaunchTests(unittest.TestCase):
     def setUp(self):

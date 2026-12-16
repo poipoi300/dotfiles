@@ -41,7 +41,10 @@ def adapter_path(role: dict, agents_dir: Path) -> Path:
 
 def synchronize(roles_dir: Path, agents_dir: Path, *, write: bool = False) -> int:
     shared = load_claude_renderer()
-    outputs = {adapter_path(role, agents_dir): render_adapter(role, roles_dir) for role in shared.load_catalog(roles_dir)}
+    targets = {adapter_path(role, agents_dir): role for role in shared.load_catalog(roles_dir)}
+    outputs = {path: render_adapter(role, roles_dir) for path, role in targets.items()}
+    shared.refuse_shadowing(agents_dir, {path: role["name"] for path, role in targets.items()}, ".md",
+                            shared.markdown_agent_name)
     return shared.write_adapters(outputs, roles_dir / STATE_FILE, "Grok", write=write)
 
 

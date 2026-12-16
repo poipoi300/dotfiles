@@ -203,7 +203,12 @@ Ten role bodies live in `roles/`, with descriptions/native metadata in
 `roles/sync_antigravity.py --write` and `roles/sync_grok.py --write` generate the thin native
 Claude (`~/.claude/agents`), Codex (`~/.codex/agents`), Antigravity
 (`~/.gemini/config/agents`) and Grok (`~/.grok/agents`) adapters; running them without that
-flag checks them. Antigravity gets the Claude tool grants mapped to its own tool names, since
+flag checks them. Checks and writes refuse (exit 2) while another agent file in that folder
+declares a role's name in its front matter (`name =` for Codex) or, without one, by its file
+name: providers pick agents by name, so it would shadow the adapter or be shadowed by it. Rename
+or remove that file. Nested folders are searched for all four, as Claude reads them; elsewhere
+that can only refuse more. Antigravity gets the Claude tool grants mapped to its own tool
+names, since
 an agent without a `tools` list gets only a small read-only set; Codex and Grok get no list. `agent-roles` supplies the same
 briefs for cross-provider T3 delegation. Role edits belong in those common sources.
 
