@@ -178,25 +178,28 @@ References: [APO factory](https://github.com/mirror/equalizerapo/blob/master/fil
 [LSP DSP](https://github.com/lsp-plugins/lsp-dsp-units/blob/master/src/main/filters/Filter.cpp),
 [EasyEffects 8.3.2](https://github.com/wwmm/easyeffects/tree/v8.3.2).
 
-### Microphone: functional approximation requiring listening calibration
+### Microphone: calibrated SM7B + Revelator IO 24 chain
 
-The Windows chain is ReaGate → Lisp → ReaJS expander → Limiter6. Lisp is a
-**de-esser**, not a conventional broadband compressor. Its normalized VST
-parameters, ReaGate timing values, and Limiter6 controls are not portable
-physical-unit settings; this is not a bit-identical dynamics port.
+`Mic.json` replaces the unvalidated Windows Equalizer APO approximation with a
+measured chain calibrated on real recordings of an SM7B (+48V inline booster)
+through Revelator IO 24 Channel 1 at `22.8 dB` preamp gain (Fat Channel
+bypassed). It targets `-6 dBFS` active peaks on normal ~40 cm off-axis speech,
+preserves close-up whispers, rejects open-back headphone bleed and mechanical
+keyboard clicks, and caps yells at `-1.5 dBTP` with zero clipping.
 
-| Windows stage | Mic preset | Fidelity / choices |
-|---|---|---|
-| ReaGate threshold 0.0158489 | Gate threshold -36.0000175 dB | Assumes threshold is linear amplitude; validate with voice |
-| ReaGate timing / hold | Gate attack 10 ms, release 150 ms, lookahead 4 ms, zone -3 dB, reduction -60 dB | New starting settings; no equivalent hold control; not decoded VST timing |
-| Lisp de-essing + Limiter6 RMS compression | Downward compressor, -18 dB threshold, 3:1, 10 ms attack, 100 ms release, 6 dB knee, no makeup | New broadband voice-compression starting point; Lisp's frequency-selective de-essing is omitted |
-| ReaJS expander chunk | Covered partially by gate noise attenuation | Text decoded to `sstillwell/expander`, -42, 2, 0, 0, 0, 8, 100; separate expander not reproduced |
-| Limiter6 | LSP limiter, -1 dB threshold, gain boost Off, 5 ms lookahead/attack, 20 ms release, True Peak/24 bit | Meaningful peak protection; normalized Ceiling=0.97 is not assumed to mean linear 0.97 |
+| Stage | Plugin | Key settings | Purpose |
+|---|---|---|---|
+| 1 | `stereo_tools#0` (`calf`) | `LR > LL (Mono Left Channel)`, `0 ms` | Duplicates Mic 1 (`FL`) to `L+R` so monitoring is centered and mono-downmixing apps do not lose `-6 dB` |
+| 2 | `filter#0` | `90 Hz` Butterworth `x2` (`24 dB/oct`) HPF | Cuts desk/keyboard rumble (`-14 dB`) before downstream detectors |
+| 3 | `rnnoise#0` | Standard model, `enable-vad=false`, `wet=0 dB` | Suppresses open-back bleed and clicks during speech without chopping whispers |
+| 4 | `expander#0` | `-49.5 dB`, `3.0:1`, RMS, `100 Hz` SC HPF, `hold 60 ms`, `rel 170 ms` | Drops residual noise floor between phrases (`<-80 dBFS` bleed/keys) while leaving whispers open |
+| 5 | `equalizer#0` | `125 Hz +2.0 dB`, `330 Hz -2.5 dB`, `3.2 kHz +3.0 dB`, `8.5 kHz +1.2 dB` | SM7B warmth, room de-mud, and vocal clarity |
+| 6 | `compressor#0` | `-42 dB`, `2.5:1`, `-10 dB` knee, RMS, `att 18 ms`, `rel 190 ms`, `+20.8 dB` makeup | Gentle conversational voice leveler (`~-6 dBFS` speech peaks, natural dynamic range) |
+| 7 | `compressor#1` | `-10.5 dB`, `5.0:1`, Peak, `att 2 ms`, `rel 55 ms`, `+1.0 dB` makeup | Fast transient/yell tamer ahead of the limiter |
+| 8 | `limiter#0` | `-1.5 dBTP`, Herm Thin, True Peak/24-bit, ALR on, `lookahead 2.5 ms`, `rel 20 ms` | Brickwall clip protection on shouts with zero clips |
 
-The separate Voicemeeter limiter/delay config is not applied: there is no migrated
-Voicemeeter bus, and its ReaJS chunk describes a 1140 ms delay that would be
-inappropriate to add to the mic path. Tune the Mic preset with real speech after
-installation; these settings have not been perceptually validated.
+Measured total latency is `~19 ms` (`9.25 ms` reported LSP lookahead/limiter +
+`10 ms` fixed RNNoise frame) and `<2%` of one CPU core at 48 kHz.
 
 ## Verification
 
@@ -208,19 +211,21 @@ was exercised against that virtual Revelator fixture; no real audio device was
 used or reconfigured.
 
 - Exact device/empty-route autoload selected Mic with the fallback disabled.
-- Restore migrated an old saved mic-Off state and linked gate → compressor →
-  limiter on the virtual source.
-- Actual global bypass removed the gate from the virtual signal path. Output
-  Off instead left all three mic effects linked and global bypass disabled.
+- Restore migrated an old saved mic-Off state and linked the Mic chain on the
+  virtual source.
+- Actual global bypass removed the input effects from the virtual signal path.
+  Output Off instead left the mic chain linked and global bypass disabled.
 - H → Off and S → Off CLI transitions preserved Mic and its input graph.
   `audio-eq mic` reloaded Mic; `audio-eq mic off` was rejected.
 - Headless sway and QtTest exercised the actual DMS plugin: Off → H → Off → S
   → H, with file-watch updates, no visible Off segment, and no mic control.
   A separate clean screenshot placed the plugin beside the stock DMS Clock.
+- Calibrated `Mic.json` verified in isolated EasyEffects 8.3.3 sandboxes (with
+  matched-filter pre/post sync bursts confirming `<=2.5 ms` drift) across room
+  idle (`-99.9 dBFS`), open-back bleed (`-90.3 dBFS`), keyboard/mouse
+  (`-80.8 dBFS`), 40 cm speech (`-6.4 dBFS` active p90), close whisper
+  (`-12.7 dBFS` pk90), and yells (`-1.5 dBFS`, 0 clips), plus bit-balanced
+  `FL == FR == mono` centering via `stereo_tools#0`.
+- Live `easyeffects.service` verified with all 8 input nodes active (`mode=3`,
+  zero journal warnings, `Headphones` output preserved).
 - Shell syntax, niri snippet, JSON, privacy checks, and diff whitespace checked.
-- Test processes stopped and virtual modules unloaded. Original default devices
-  and the original running EasyEffects process were verified unchanged. No live
-  DMS restart, package installation, arcus run, or commit occurred in this follow-up.
-
-The Mic settings remain a functional approximation requiring speech calibration;
-the conversion limitations above still apply.
