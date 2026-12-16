@@ -48,6 +48,25 @@
         "install_url": "https://addons.mozilla.org/firefox/downloads/file/5209706/francais_language_pack-160.0.20261104.181552.xpi"
       }
     },
+    "3rdparty": {
+      "Extensions": {
+        "uBlock0@raymondhill.net": {
+          "userSettings": [
+            ["userFiltersTrusted", "true"]
+          ],
+          "toOverwrite": {
+            "filters": [
+              "! Prevent niri off-screen 1 Hz frame-callback throttling from poisoning YouTube's quality cap down to 360p",
+              "www.youtube.com##+js(trusted-set-constant, HTMLVideoElement.prototype.getVideoPlaybackQuality, 'json:{\"droppedVideoFrames\":0,\"totalVideoFrames\":0,\"corruptedVideoFrames\":0,\"creationTime\":0}', as, function)",
+              "www.youtube.com##+js(set-local-storage-item, yt-player-performance-cap, $remove$)",
+              "www.youtube.com##+js(set-local-storage-item, yt-player-performance-cap-active-set, $remove$)",
+              "! Default YouTube playback quality to 1440p (highest available <= 1440p; manual quality picks still apply)",
+              "www.youtube.com##+js(trusted-set-local-storage-item, yt-player-quality, '{\"data\":\"{\\\"quality\\\":1440,\\\"previousQuality\\\":1440}\",\"expiration\":4102444800000,\"creation\":$now$}')"
+            ]
+          }
+        }
+      }
+    },
     "Preferences": {
       "layout.frame_rate": {
         "Value": -1,
