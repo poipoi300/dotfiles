@@ -216,10 +216,12 @@ Use scoped Cargo checks for those cases, libraries and unsupported targets.
   menus. Define the default, fallback or migration when a key disappears
   or changes type. The owner runs `cargo recast init` once and commits the
   instructions it appends to the project's `AGENTS.md` before sharing.
-- **Live edits.** Change ordinary function and inherent method bodies.
-  Add free helpers that take state as a parameter. Prefer full paths or
-  function-local `use`. Keep existing types, signatures, generic definitions
-  and module boundaries stable. Document field keys and defaults on accessors.
+- **Live edits.** Change ordinary function and method bodies. On a non-generic
+  struct or enum in the same module, edit concrete trait implementations or
+  add inherent methods with fresh names. Add free helpers that take state
+  as a parameter. Prefer full paths or function-local `use`. Keep existing
+  types, signatures, generic definitions and module boundaries stable.
+  Document field keys and defaults on accessors.
 - **Session owner.** Reuse the current session. When starting a live test,
   run `cargo recast --locked -p PACKAGE --bin NAME`, naming the package that
   owns the binary. To follow completed merges, add `--follow main` in a
@@ -232,7 +234,9 @@ Use scoped Cargo checks for those cases, libraries and unsupported targets.
   with `cargo recast preview --timeout-ms 5000 -- ARGS`. Add `--from-live`
   before `--` if the app exports a checkpoint via `recast_state::Session::offer`.
   Previews share external services and files. Use disposable saves, isolated
-  outputs and stubs for external actions. Keep the project's required gates.
+  outputs and stubs for external actions. Propagate errors when directing
+  saves through `recast_state::Session::current().preview_dir()?`. Check the
+  first field reset warning for an unintended fallback. Keep the project's gates.
 - **On failure.** Read the attempted and running revisions, error and hint.
   Fix the source and recheck. For a rebuild boundary, keep the live app
   running and report which change needs migration or an explicit relaunch.
