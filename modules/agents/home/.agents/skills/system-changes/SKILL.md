@@ -84,9 +84,11 @@ packages.
 
 - Read a config before copying or porting it; strip secrets, Windows paths and machine state
   (window geometry, recent files, caches). Apps that rewrite their own config through the
-  symlink are fine (Qt/KConfig/Quickshell atomic saves). Apps that replace the file instead,
-  such as OBS on every exit, turn it into a foreign modification that blocks the next apply:
-  keep their config as an undeployed seed in the module (`modules/apps/obs-seed/`).
+  symlink are fine (Qt/KConfig/Quickshell atomic saves) unless they also save session state
+  there (layout, recent files, history, as Krita does in `kritarc`): that dirties the checkout.
+  Apps that replace the file instead, such as OBS on every exit, turn it into a foreign
+  modification that blocks the next apply. Keep both kinds as an undeployed seed in the module
+  (`modules/apps/obs-seed/`, `modules/apps/krita-seed/`).
 - Generated files (matugen/DMS output, `niri/dms/*.kdl` marked "do not edit") stay out of modules;
   theme them through the generator (user matugen templates in `niri-desktop`).
 - Match hardware by stable names (monitor make/model/serial in private config), not connector
