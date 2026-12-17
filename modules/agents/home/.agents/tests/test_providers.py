@@ -872,6 +872,66 @@ class RoleAdapterTests(unittest.TestCase):
             self.assertTrue(edited_removed.is_file())
             self.assertEqual(claude.synchronize(roles, agents), 0)
 
+    def test_intervening_edit_or_symlink_during_write_refuses_stale_removal(self):
+        roles = self.copy_roles_fixture("roles-rename-intervening")
+        claude = load("copied_sync_claude_intervening", roles / "sync_claude.py")
+        agents = self.out / "claude-intervening"
+        with mock.patch("sys.stdout", new_callable=StringIO):
+            self.assertEqual(claude.synchronize(roles, agents, write=True), 0)
+            old = agents / "reviewer.md"
+            old_bytes = old.read_bytes()
+            new = agents / "code-reviewer.md"
+            state_path = roles / claude.STATE_FILE
+            state_bytes = state_path.read_bytes()
+            self.rename_brief(roles, "reviewer", "code-reviewer.md")
+            real_replace = claude.replace_file
+
+            # 1. Genuine edit arrives at the stale adapter while the new adapter is being written.
+            edited_text = old_bytes.decode("utf-8") + "\n# concurrent edit\n"
+
+            def edit_old_during_write(path: Path, content: bytes) -> None:
+                real_replace(path, content)
+                if path == new:
+                    old.write_text(edited_text, encoding="utf-8")
+
+            with mock.patch.object(claude, "replace_file", side_effect=edit_old_during_write), \
+                 self.assertRaisesRegex(ValueError, "modified or replaced adapter"):
+                claude.synchronize(roles, agents, write=True)
+            self.assertTrue(new.is_file())
+            self.assertEqual(old.read_text(encoding="utf-8"), edited_text)
+            self.assertEqual(state_path.read_bytes(), state_bytes)
+            # Subsequent check/write still refuses and preserves the edited file.
+            for write in (False, True):
+                with self.assertRaisesRegex(ValueError, "also declares the reviewer role"):
+                    claude.synchronize(roles, agents, write=write)
+            self.assertEqual(old.read_text(encoding="utf-8"), edited_text)
+
+            # 2. Replacing the stale adapter with a symlink (even with identical target bytes) during write is refused.
+            new.unlink()
+            old.write_bytes(old_bytes)
+            outside = self.out / "intervening-outside.md"
+            outside.write_bytes(old_bytes)
+
+            def symlink_old_during_write(path: Path, content: bytes) -> None:
+                real_replace(path, content)
+                if path == new:
+                    old.unlink()
+                    old.symlink_to(outside)
+
+            with mock.patch.object(claude, "replace_file", side_effect=symlink_old_during_write), \
+                 self.assertRaisesRegex(ValueError, "modified or replaced adapter"):
+                claude.synchronize(roles, agents, write=True)
+            self.assertTrue(old.is_symlink())
+            self.assertEqual(outside.read_bytes(), old_bytes)
+            self.assertEqual(state_path.read_bytes(), state_bytes)
+
+            # 3. Once the conflict is restored to unmodified bytes, a normal retry recovers cleanly.
+            old.unlink()
+            old.write_bytes(old_bytes)
+            self.assertEqual(claude.synchronize(roles, agents, write=True), 0)
+            self.assertFalse(old.exists())
+            self.assertTrue(new.is_file())
+            self.assertEqual(claude.synchronize(roles, agents), 0)
 
 
 class LaunchTests(unittest.TestCase):

@@ -208,11 +208,11 @@ def load_state(state_path: Path) -> dict[str, str]:
     return state
 
 
-def stale_adapters(agents_dir: Path, targets: Iterable[Path], previous: dict[str, str], suffix: str) -> list[Path]:
+def stale_adapters(agents_dir: Path, targets: Iterable[Path], previous: dict[str, str], suffix: str) -> dict[Path, str]:
     """Previously generated adapters in `agents_dir` no longer targeted whose bytes still match state."""
     agents_abs = agents_dir.absolute()
     target_keys = {str(path.absolute()) for path in targets}
-    stale: list[Path] = []
+    stale: dict[Path, str] = {}
     for recorded, expected in sorted(previous.items()):
         if recorded in target_keys:
             continue
@@ -225,8 +225,24 @@ def stale_adapters(agents_dir: Path, targets: Iterable[Path], previous: dict[str
             continue
         content = read_regular_file(local)
         if content is not None and digest(content) == expected:
-            stale.append(local)
+            stale[local] = expected
     return stale
+
+
+def remove_stale_adapter(path: Path, expected: str) -> bool:
+    """Re-verify `path` is still an unmodified regular file matching `expected` before unlinking.
+
+    Returns True when unlinked, False when already absent, and raises ValueError if modified,
+    replaced, or unreadable so the file and adapter state stay preserved for recovery."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    content = read_regular_file(path)
+    if content is None or digest(content) != expected:
+        raise ValueError(f"Refusing to remove a modified or replaced adapter: {path.name}")
+    path.unlink(missing_ok=True)
+    return True
 
 
 def replace_file(path: Path, content: bytes) -> None:
@@ -281,15 +297,16 @@ def write_adapters(agents_dir: Path, targets: dict[Path, dict], outputs: dict[Pa
             raise ValueError(f"Refusing to overwrite an unrecognized or edited adapter: {path.name}")
     for path, content in changed.items():
         replace_file(path, content)
-    for path in stale:
-        path.unlink(missing_ok=True)
+    removed = sum(remove_stale_adapter(path, expected) for path, expected in stale.items())
     replace_file(state_path, state_bytes)
-    if changed and stale:
-        print(f"Regenerated {len(changed)} and removed {len(stale)} stale {label} role adapters.")
+    if changed and removed:
+        print(f"Regenerated {len(changed)} and removed {removed} stale {label} role adapters.")
     elif changed:
         print(f"Regenerated {len(changed)} {label} role adapters.")
+    elif removed:
+        print(f"Removed {removed} stale {label} role adapters.")
     else:
-        print(f"Removed {len(stale)} stale {label} role adapters.")
+        print(f"All {len(outputs)} {label} role adapters are current.")
     return 0
 
 
