@@ -83,8 +83,10 @@ state, `config.json`, `projects/`, or `skills`).
   (that cell covers only `~/.claude.json`) and `~/.claude/skills` in `[skills] ignore`, which
   hides the Claude-only account skills (browser, computer use, docs) by path, so a project's
   `.claude/skills` still loads. Both are owned like the MCP tables. `~/.claude/CLAUDE.md` stays
-  on: Grok loads it once with `~/.grok/rules/AGENTS.md`, since both are the same file. Claude
-  hooks stay on too, so a project's `.claude/settings.json` hooks still run in Grok; the home
+  on: Grok loads it once with `~/.grok/rules/AGENTS.md`, since both are the same file.
+  `compat.claude.agents` controls those instruction files. See the [role discovery notes](home/.agents/roles/README.md)
+  for how Grok picks a role adapter. Claude hooks stay on too, so a project's
+  `.claude/settings.json` hooks still run in Grok; the home
   Claude registrations do nothing when Grok runs them (`hooks/native.py` recognizes Grok's
   payload), and the Grok registration does the work. Grok rewrites `config.toml` and drops
   comments, so a marked block like Codex's would not survive; `python-tomlkit` edits the owned

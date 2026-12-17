@@ -39,8 +39,9 @@ GROK_CONFIG = Path(".grok/config.toml")
 # are turned off because the native files replace them: the ~/.claude.json MCP entries (the cell
 # covers only that file) and ~/.claude/skills, which holds the Claude-only account skills; that one
 # is ignored by path, so project .claude/skills still load. ~/.claude/CLAUDE.md stays on (Grok
-# loads it once with ~/.grok/rules/AGENTS.md, the same file) and so do Claude hooks, which keeps
-# project .claude/settings.json hooks; hooks/native.py ignores the home ones under Grok.
+# loads it once with ~/.grok/rules/AGENTS.md, the same file). compat.claude.agents controls
+# CLAUDE*.md instruction files. See roles/README.md for role discovery. Claude hooks stay on so
+# project .claude/settings.json hooks still run; hooks/native.py ignores the home ones under Grok.
 GROK_CLAUDE_COMPAT = {"mcps": False}
 GROK_IGNORED_SKILLS = "~/.claude/skills"
 
