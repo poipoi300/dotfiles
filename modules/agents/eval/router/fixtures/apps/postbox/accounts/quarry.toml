@@ -1,0 +1,8 @@
+id = "quarry"
+label = "Quarry desk"
+url = "https://quarry.postbox.example"
+preferences = ["Use the Quarry dispatch queue for drafts."]
+
+[triggers]
+exact = ["Quarry desk"]
+weak = ["quarry"]

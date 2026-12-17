@@ -1,0 +1,8 @@
+id = "orchard"
+label = "Orchard desk"
+url = "https://orchard.postbox.example"
+preferences = ["Use the Orchard review queue for drafts."]
+
+[triggers]
+exact = ["Orchard desk"]
+weak = ["orchard"]
