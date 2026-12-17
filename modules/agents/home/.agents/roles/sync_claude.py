@@ -114,13 +114,14 @@ def toml_agent_name(path: Path) -> str:
 
 
 def agent_files(agents_dir: Path, suffix: str, *, follow_links: bool) -> Iterator[Path]:
-    """The files under `agents_dir` named `*suffix`, in sorted depth-first order.
+    """The files under `agents_dir` named `*suffix` (case-insensitive), in sorted depth-first order.
 
-    Dot entries are skipped (see README.md). Linked folders are entered only with
-    `follow_links`; each real folder is read once, so directory cycles end instead of looping,
-    and unreadable folders or unstatable, broken, or looping links are skipped. Linked files
-    are always listed, since `is_file` follows them."""
+    Dot files and dot folders are included because every provider loads dot entries (see README.md).
+    Linked folders are entered only with `follow_links`; each real folder is read once, so
+    directory cycles end instead of looping, and unreadable folders or unstatable, broken, or
+    looping links are skipped. Linked files are always listed, since `is_file` follows them."""
     seen: set[tuple[int, int]] = set()
+    suffix_lower = suffix.lower()
 
     def walk(folder: Path) -> Iterator[Path]:
         try:
@@ -133,12 +134,10 @@ def agent_files(agents_dir: Path, suffix: str, *, follow_links: bool) -> Iterato
         except OSError:
             return
         for entry in entries:
-            if entry.name.startswith("."):
-                continue
             path = Path(entry.path)
             try:
                 is_dir = entry.is_dir(follow_symlinks=follow_links)
-                is_file = not is_dir and entry.name.endswith(suffix) and path.is_file()
+                is_file = not is_dir and entry.name.lower().endswith(suffix_lower) and path.is_file()
             except OSError:
                 continue
             if is_dir:
@@ -158,10 +157,11 @@ def refuse_shadowing(agents_dir: Path, adapters: dict[Path, str], suffix: str,
     Providers resolve agents by declared name, not by file name, so a hand-written agent (or an
     edited or untracked adapter left behind by a renamed brief) would win over the generated one,
     or lose to it, while the check reports the adapters current. Names compare case-insensitively,
-    the way the catalog keeps role names unique. Nested folders are searched for every provider,
-    as Claude, Codex and Antigravity read them; where a provider does not, this only refuses a
-    file it would have ignored. `follow_links` says whether the provider's loader enters linked
-    folders (see README.md). Paths in `ignored` are unmodified stale adapters queued for removal."""
+    the way the catalog keeps role names unique. Nested folders and dot entries (dot files and dot
+    folders) are searched for every provider, as Claude, Codex and Antigravity read them and Grok
+    reads top-level dot files; where a provider does not walk subfolders, this only refuses a file
+    it would have ignored. `follow_links` says whether the provider's loader enters linked folders
+    (see README.md). Paths in `ignored` are unmodified stale adapters queued for removal."""
     roles = {name.casefold(): name for name in adapters.values()}
     skipped = {path.absolute() for path in (*adapters, *ignored)}
     for path in agent_files(agents_dir, suffix, follow_links=follow_links):
