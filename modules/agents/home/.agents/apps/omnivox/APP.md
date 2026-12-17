@@ -29,8 +29,8 @@ error_selector = ".msg-erreur"
 ## Facts
 
 - Each college tenant lives under `accounts/<account-id>.toml`, inheriting the shared preferences, procedures, and verified public login-form settings declared above.
-- Manual sign-in is the current authentication path. Scripted headless login (including a verified signed-in marker, live reCAPTCHA/MFA handling, and post-login Léa automation) is tracked in `poipoi300/dotfiles#14`.
-- The public login submit control includes a reCAPTCHA trigger class; headless runs may require interactive human sign-in even after scripted login is added.
+- Manual sign-in is the current authentication path. The public login control includes a reCAPTCHA trigger class. Hand off to the user if an active reCAPTCHA or MFA challenge appears.
+- Offline fixtures cover fixed status messages and private synthetic state files. Issue `poipoi300/dotfiles#14` tracks the live evidence still needed for automation: a positive signed-in selector or a documented challenge handoff, and verified Léa controls and submission receipts.
 
 ## Scripts
 

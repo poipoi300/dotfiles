@@ -23,7 +23,8 @@ binaries = ["rbw", "bitwarden", "bitwarden-desktop"]
 - Because `rbw` targets the full vault, keep `lock_timeout` short and run `rbw lock` when finished.
 - On hooked providers (Claude Code, Codex, Antigravity, Grok), `PreToolUse` runs a cooperative allowlist guardrail blocking accidental direct `rbw` commands that print secrets, trigger login/unlock, or dump config. It is not a security sandbox against arbitrary subprocesses while `rbw-agent` is unlocked, and providers without shared hooks (OpenCode, Zed) do not run it.
 - Never type passwords or TOTP codes via literal browser-action tool arguments or print raw vault entries to stdout or stderr.
-- Non-interactive metadata lookup (`vw.py find`) and scripted headless login (`vw.py fill-login`) are deferred to `poipoi300/dotfiles#14` because `rbw` 1.15.0 CLI read subcommands unconditionally call `unlock()` and `rbw-agent` records every request's forwarded environment for SSH prompts.
+- Offline fixtures check saved-URI eligibility, effective form ownership and POST origin, and browser diagnostic settings with dummy data.
+- Issue `poipoi300/dotfiles#14` tracks the remaining proof for automation: exact vault item identity and a read path that cannot prompt after a lock or a reprompt, and that preserves the SSH agent environment. In `rbw` 1.15.0 CLI reads call `unlock()` and `rbw-agent` records each request's forwarded environment for SSH prompts.
 
 ## Scripts
 

@@ -4,9 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
+import math
 import os
 from pathlib import Path
+import stat
 import sys
 from typing import NoReturn
 
@@ -33,6 +37,97 @@ class _SilentArgumentParser(argparse.ArgumentParser):
 
     def error(self, message: str) -> NoReturn:
         raise _CliError("invalid_arguments", "Invalid arguments.") from None
+
+
+def classify_omnivox_page(
+    *,
+    same_origin: bool,
+    authenticated_marker: bool = False,
+    form_visible: bool = False,
+    captcha_challenge: bool = False,
+    mfa_challenge: bool = False,
+    validation_text: str = "",
+) -> str:
+    """Classify fixture evidence, discarding validation text and returning a fixed status."""
+    if not same_origin:
+        return "unexpected_origin"
+    if captcha_challenge:
+        return "captcha_required"
+    if mfa_challenge:
+        return "mfa_required"
+    if validation_text.strip():
+        return "login_rejected"
+    if authenticated_marker and not form_visible:
+        return "authenticated"
+    return "login_unconfirmed"
+
+
+@contextmanager
+def _private_fixture_state(root: Path, state: Path) -> Iterator[tuple[int, str]]:
+    """Anchor a relative state filename beneath a caller-owned fixture root."""
+    if state.is_absolute() or not state.name or ".." in state.parts:
+        raise _CliError("invalid_state", "Invalid fixture state.") from None
+    parents = state.parent.parts
+    try:
+        with app_router.open_private_dir(root, *parents, create=False, tighten_from=len(parents) + 1) as dir_fd:
+            if stat.S_IMODE(os.fstat(dir_fd).st_mode) != 0o700:
+                raise ValueError
+            yield dir_fd, state.name
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise _CliError("invalid_state", "Invalid fixture state.") from None
+
+
+def _check_fixture_state_file(info: os.stat_result) -> None:
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or stat.S_IMODE(info.st_mode) != 0o600
+        or info.st_uid != os.getuid()
+        or info.st_nlink != 1
+    ):
+        raise ValueError
+
+
+def _reject_json_constant(_: str) -> NoReturn:
+    raise ValueError
+
+
+def _finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError
+    return number
+
+
+def read_fixture_state(root: Path, state: Path) -> dict | None:
+    """Read a nonempty synthetic JSON object, or return None for an absent state."""
+    with _private_fixture_state(root, state) as (dir_fd, name):
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        try:
+            _check_fixture_state_file(os.fstat(fd))
+            with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as stream:
+                payload = json.load(stream, parse_constant=_reject_json_constant, parse_float=_finite_json_float)
+        finally:
+            os.close(fd)
+        if not isinstance(payload, dict) or not payload:
+            raise ValueError
+        return payload
+
+
+def write_fixture_state(root: Path, state: Path, payload: dict) -> None:
+    """Atomically replace synthetic JSON in an existing private directory."""
+    with _private_fixture_state(root, state) as (dir_fd, name):
+        if not isinstance(payload, dict) or not payload:
+            raise ValueError
+        try:
+            info = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            _check_fixture_state_file(info)
+        app_router.write_private_dir_json(dir_fd, name, payload)
 
 
 def accounts_payload(apps_root: Path | None = None) -> dict[str, object]:

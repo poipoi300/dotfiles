@@ -6,15 +6,20 @@ from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 APP_DIR = Path(os.path.abspath(__file__)).parents[1]
 AGENTS_DIR = APP_DIR.parents[1]
 SCRIPTS = APP_DIR / "scripts"
 sys.path.insert(0, str(AGENTS_DIR / "hooks"))
+sys.path.insert(0, str(SCRIPTS))
 import app_router
+import omnivox
 
 # Minimal selector-bearing fragment derived from the public Collège de Rimouski login page;
 # all hidden-input value attributes (k, ReturnUrl, StatsEnv*) are intentionally stripped empty.
@@ -80,6 +85,24 @@ def _matches_selector(dom: _DomCollector, selector: str) -> bool:
 
 
 class OmnivoxAppTests(unittest.TestCase):
+    def test_classification_requires_positive_authentication(self):
+        for signals, status in (
+            ({}, "login_unconfirmed"),
+            ({"form_visible": True}, "login_unconfirmed"),
+            ({"validation_text": " \t"}, "login_unconfirmed"),
+            ({"authenticated_marker": True}, "authenticated"),
+            ({"authenticated_marker": True, "form_visible": True}, "login_unconfirmed"),
+            ({"authenticated_marker": True, "validation_text": "DUMMY-PRIVATE-TEXT"}, "login_rejected"),
+            ({"authenticated_marker": True, "mfa_challenge": True}, "mfa_required"),
+            ({"authenticated_marker": True, "mfa_challenge": True, "captcha_challenge": True}, "captcha_required"),
+        ):
+            with self.subTest(status=status, signals=signals):
+                self.assertEqual(omnivox.classify_omnivox_page(same_origin=True, **signals), status)
+        self.assertEqual(
+            omnivox.classify_omnivox_page(same_origin=False, authenticated_marker=True),
+            "unexpected_origin",
+        )
+
     def test_merged_account_and_no_prose_duplication(self):
         manifests = app_router.validate_all(AGENTS_DIR / "apps")
         manifest = manifests["omnivox"]
@@ -102,6 +125,8 @@ class OmnivoxAppTests(unittest.TestCase):
             if key.endswith("_selector"):
                 with self.subTest(selector_key=key, selector=value):
                     self.assertTrue(_matches_selector(dom, str(value)))
+        self.assertTrue(any("recaptcha-trigger" in attrs.get("class", "").split() for _, attrs, _ in dom.elements))
+        self.assertEqual(omnivox.classify_omnivox_page(same_origin=True, form_visible=True), "login_unconfirmed")
 
     def test_cli_accounts_output_and_silent_argument_errors(self):
         proc = subprocess.run(
@@ -118,14 +143,98 @@ class OmnivoxAppTests(unittest.TestCase):
         self.assertNotIn("vault_user", entry)
 
         sentinel = "SENTINEL-OMNIVOX-ARG-7"
-        bad = subprocess.run(
-            [sys.executable, "-I", "-B", str(SCRIPTS / "omnivox.py"), "accounts", f"--{sentinel}"],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(bad.returncode, 1)
-        self.assertEqual(bad.stderr, "")
-        self.assertNotIn(sentinel, bad.stdout)
-        self.assertEqual(json.loads(bad.stdout)["reason"], "invalid_arguments")
+        for args in (("accounts", f"--{sentinel}"), ("auth", "login", sentinel), ("submit", sentinel)):
+            with self.subTest(args=args):
+                bad = subprocess.run(
+                    [sys.executable, "-I", "-B", str(SCRIPTS / "omnivox.py"), *args],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(bad.returncode, 1)
+                self.assertEqual(bad.stderr, "")
+                self.assertNotIn(sentinel, bad.stdout)
+                self.assertEqual(json.loads(bad.stdout)["reason"], "invalid_arguments")
+
+
+class PrivateFixtureStateTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.relative = Path("fixtures/dummy.json")
+        self.state = self.root / self.relative
+        self.state.parent.mkdir(mode=0o700)
+        self.payload = {"cookies": [], "origins": []}
+
+    def test_private_round_trip_and_atomic_replacement(self):
+        self.assertIsNone(omnivox.read_fixture_state(self.root, self.relative))
+        omnivox.write_fixture_state(self.root, self.relative, self.payload)
+        self.assertEqual(omnivox.read_fixture_state(self.root, self.relative), self.payload)
+        self.assertEqual(stat.S_IMODE(self.state.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o600)
+        self.assertEqual(self.state.stat().st_uid, os.getuid())
+        previous = self.state.stat().st_ino
+        omnivox.write_fixture_state(self.root, self.relative, {"dummy": "replacement"})
+        self.assertNotEqual(self.state.stat().st_ino, previous)
+
+    def test_failed_replace_keeps_previous_state_and_removes_temporary_file(self):
+        omnivox.write_fixture_state(self.root, self.relative, self.payload)
+        with mock.patch.object(app_router.os, "replace", side_effect=OSError("DUMMY-PRIVATE-PATH")):
+            with self.assertRaisesRegex(omnivox._CliError, "^Invalid fixture state\\.$") as error:
+                omnivox.write_fixture_state(self.root, self.relative, {"dummy": "replacement"})
+        self.assertTrue(error.exception.__suppress_context__)
+        self.assertEqual(omnivox.read_fixture_state(self.root, self.relative), self.payload)
+        self.assertEqual(list(self.state.parent.iterdir()), [self.state])
+
+    def test_rejects_unsafe_parents_and_filenames(self):
+        (self.root / "alias").symlink_to(self.state.parent, target_is_directory=True)
+        self.state.parent.chmod(0o755)
+        for unsafe in (
+            self.relative, Path("alias/dummy.json"), self.state, Path("../outside.json"),
+        ):
+            with self.subTest(unsafe=unsafe), self.assertRaises(omnivox._CliError):
+                omnivox.write_fixture_state(self.root, unsafe, self.payload)
+        self.assertEqual(stat.S_IMODE(self.state.parent.stat().st_mode), 0o755)
+        self.state.parent.chmod(0o700)
+        with self.assertRaises(omnivox._CliError):
+            omnivox.read_fixture_state(self.root, Path("alias/dummy.json"))
+
+    def test_rejects_unsafe_existing_files_for_read_and_write(self):
+        outsider = self.root / "elsewhere.json"
+        outsider.write_text("DUMMY-UNCHANGED")
+        for invalid_file in ("symlink", "directory", "fifo", "wide_mode", "hardlink"):
+            with self.subTest(invalid_file=invalid_file):
+                if invalid_file == "symlink":
+                    self.state.symlink_to(outsider)
+                elif invalid_file == "directory":
+                    self.state.mkdir()
+                elif invalid_file == "fifo":
+                    os.mkfifo(self.state, 0o600)
+                elif invalid_file == "hardlink":
+                    outsider.chmod(0o600)
+                    self.state.hardlink_to(outsider)
+                else:
+                    self.state.write_text("{}")
+                    self.state.chmod(0o644)
+                try:
+                    with self.assertRaises(omnivox._CliError):
+                        omnivox.read_fixture_state(self.root, self.relative)
+                    with self.assertRaises(omnivox._CliError):
+                        omnivox.write_fixture_state(self.root, self.relative, self.payload)
+                finally:
+                    if invalid_file == "directory":
+                        self.state.rmdir()
+                    else:
+                        self.state.unlink()
+        self.assertEqual(outsider.read_text(), "DUMMY-UNCHANGED")
+
+    def test_rejects_corrupt_json_with_fixed_error(self):
+        for raw in (
+            "DUMMY-PRIVATE-STATE", '{"dummy": NaN}', '{"dummy": [Infinity]}',
+            '{"dummy": -Infinity}', '{"dummy": 1e999}',
+        ):
+            with self.subTest(raw=raw):
+                self.state.write_text(raw)
+                self.state.chmod(0o600)
+                with self.assertRaisesRegex(omnivox._CliError, "^Invalid fixture state\\.$"):
+                    omnivox.read_fixture_state(self.root, self.relative)
 
 
 if __name__ == "__main__":
