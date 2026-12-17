@@ -89,10 +89,18 @@ class TranslationTests(unittest.TestCase):
                                                  "grok")), {"_ok", "ok-1_a"})
 
     def test_the_public_example_registry_translates_for_every_provider(self):
-        example = json.loads((AGENTS / "mcp.example.json").read_text())
+        example_path = AGENTS / "mcp.example.json"
+        example = json.loads(example_path.read_text())
         for provider in sync.PROVIDERS:
             with self.subTest(provider=provider):
                 self.assertEqual(set(sync.native_servers(example, provider)), set(example["mcpServers"]))
+        # Also validate top-level registry keys (including claudePluginOverrides and grokPluginOverrides) via prepare().
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            for folder in (".agents", ".claude", ".codex", ".gemini", ".grok"):
+                (home / folder).mkdir()
+            changes, _, _ = sync.prepare(home, example_path)
+            self.assertTrue(changes)
 
     def test_provider_env_reaches_only_the_named_provider(self):
         registry = {"mcpServers": {"tool": {"command": "x", "providerEnv": {"grok": {"MODE": "g"},
@@ -263,6 +271,175 @@ class ProviderHomeTests(unittest.TestCase):
                 self.assertEqual(config["compat"]["claude"], {"extra": {"depth": 1}, "mcps": False})
                 self.assertEqual({k: v for k, v in config.items() if k not in ("compat", "mcp_servers", "skills")},
                                  {k: v for k, v in tomllib.loads(original).items() if k != "compat"})
+
+    @needs_tomlkit
+    def test_grok_plugin_overrides_adopt_detect_drift_preserve_order_and_clean_up(self):
+        self.enable("grok")
+        path = self.home / sync.GROK_CONFIG
+        path.write_text(
+            GROK_CONFIG
+            + '\n[plugins]\npaths = ["~/custom-plugins"]\nenabled = ["context7", "keep-on"]\ndisabled = ["other-off"]\n',
+            encoding="utf-8",
+        )
+        # Unused grokPluginOverrides leaves [plugins] untouched and omits grokPlugins from sync-state.json.
+        sync.apply(self.home, self.registry)
+        state = json.loads((self.home / ".agents/state/sync-state.json").read_text())
+        self.assertNotIn("grokPlugins", state)
+        self.assertEqual(tomllib.loads(path.read_text())["plugins"]["enabled"], ["context7", "keep-on"])
+
+        # Adding {"context7": False} adopts the pre-existing enabled flag, moves context7 to disabled,
+        # and leaves unmanaged plugins and paths intact.
+        base_reg = json.loads(self.registry.read_text())
+        self.registry.write_text(json.dumps({**base_reg, "grokPluginOverrides": {"context7": False}}))
+        sync.apply(self.home, self.registry)
+        cfg = tomllib.loads(path.read_text())
+        self.assertEqual(cfg["plugins"], {
+            "paths": ["~/custom-plugins"],
+            "enabled": ["keep-on"],
+            "disabled": ["other-off", "context7"],
+        })
+        self.assertEqual(sync.prepare(self.home, self.registry)[0], [])
+
+        # Unrelated MCP change preserves the existing order in plugins.disabled (no remove+re-append churn).
+        path.write_text(path.read_text().replace('["other-off", "context7"]', '["context7", "other-off"]'))
+        self.registry.write_text(json.dumps({
+            "mcpServers": {"sample": {"command": "sample", "args": ["--v2"], "env": {"MODE": "x"}}},
+            "grokPluginOverrides": {"context7": False},
+        }))
+        sync.apply(self.home, self.registry)
+        self.assertEqual(tomllib.loads(path.read_text())["plugins"]["disabled"], ["context7", "other-off"])
+
+        # Native drift: re-enabling, removing from disabled, or listing in both are all refused.
+        good_text = path.read_text()
+        for mutated in (
+            good_text.replace('enabled = ["keep-on"]', 'enabled = ["keep-on", "context7"]')
+                     .replace('disabled = ["context7", "other-off"]', 'disabled = ["other-off"]'),
+            good_text.replace('disabled = ["context7", "other-off"]', 'disabled = ["other-off"]'),
+            good_text.replace('enabled = ["keep-on"]', 'enabled = ["keep-on", "context7"]'),
+        ):
+            path.write_text(mutated)
+            with self.assertRaisesRegex(sync.SyncError, "Drift in managed Grok plugin entry context7"):
+                sync.prepare(self.home, self.registry)
+        path.write_text(good_text)
+
+        # Flipping override False -> True moves context7 back to enabled.
+        self.registry.write_text(json.dumps({
+            "mcpServers": {"sample": {"command": "sample", "args": ["--v2"], "env": {"MODE": "x"}}},
+            "grokPluginOverrides": {"context7": True},
+        }))
+        sync.apply(self.home, self.registry)
+        self.assertEqual(tomllib.loads(path.read_text())["plugins"], {
+            "paths": ["~/custom-plugins"],
+            "enabled": ["keep-on", "context7"],
+            "disabled": ["other-off"],
+        })
+
+        # Removing the override drops context7 from enabled and omits empty grokPlugins from sync-state.json.
+        self.registry.write_text(json.dumps({
+            "mcpServers": {"sample": {"command": "sample", "args": ["--v2"], "env": {"MODE": "x"}}},
+        }))
+        sync.apply(self.home, self.registry)
+        self.assertEqual(tomllib.loads(path.read_text())["plugins"], {
+            "paths": ["~/custom-plugins"],
+            "enabled": ["keep-on"],
+            "disabled": ["other-off"],
+        })
+        self.assertNotIn("grokPlugins", json.loads((self.home / ".agents/state/sync-state.json").read_text()))
+
+    @needs_tomlkit
+    def test_grok_plugin_overrides_refuse_conflicts_duplicates_and_bad_schema_with_provider_isolation(self):
+        self.enable("grok", "antigravity")
+        path = self.home / sync.GROK_CONFIG
+        base_reg = json.loads(self.registry.read_text())
+
+        # Pre-existing "both" conflict or duplicate entry is refused even on first sync (never adopted).
+        for broken in (
+            '[plugins]\nenabled = ["context7"]\ndisabled = ["context7"]\n',
+            '[plugins]\ndisabled = ["context7", "context7"]\n',
+        ):
+            with self.subTest(broken=broken):
+                path.write_text(broken)
+                self.registry.write_text(json.dumps({**base_reg, "grokPluginOverrides": {"context7": False}}))
+                with self.assertRaisesRegex(sync.SyncError, "collides with context7"):
+                    sync.apply(self.home, self.registry)
+                self.assertEqual(path.read_text(), broken)
+
+        # Malformed native [plugins] shapes in Grok config.toml are refused cleanly.
+        for bad_toml in ('plugins = "not-a-table"\n', '[plugins]\nenabled = [123]\n', '[plugins]\ndisabled = "bad"\n'):
+            with self.subTest(bad_toml=bad_toml):
+                path.write_text(bad_toml)
+                self.registry.write_text(json.dumps({**base_reg, "grokPluginOverrides": {"context7": False}}))
+                with self.assertRaisesRegex(sync.SyncError, "Grok plugins"):
+                    sync.apply(self.home, self.registry)
+
+        # Invalid grokPluginOverrides stays isolated to Grok in problems-mode and raises in strict mode.
+        path.write_text("")
+        for bad in ({"context7": "false"}, {"": False}, {" context7 ": False}, ["context7"]):
+            with self.subTest(bad=bad):
+                self.registry.write_text(json.dumps({**base_reg, "grokPluginOverrides": bad}))
+                with self.assertRaisesRegex(sync.SyncError, "grokPluginOverrides"):
+                    sync.apply(self.home, self.registry)
+                problems = {}
+                sync.apply(self.home, self.registry, problems)
+                self.assertEqual(set(problems), {"grok"})
+                self.assertIn("sample", json.loads((self.home / sync.ANTIGRAVITY_MCP).read_text())["mcpServers"])
+
+        # Strict mode catches bad grokPluginOverrides even when ~/.grok is absent.
+        shutil.rmtree(self.home / ".grok")
+        self.registry.write_text(json.dumps({**base_reg, "grokPluginOverrides": {"context7": "no"}}))
+        with self.assertRaisesRegex(sync.SyncError, "grokPluginOverrides"):
+            sync.prepare(self.home, self.registry)
+
+    @needs_tomlkit
+    def test_grok_plugin_overrides_preserve_dotted_split_and_inline_tables_and_rollback(self):
+        base_reg = json.loads(self.registry.read_text())
+        for original in (
+            'plugins.paths = ["~/mine"]\ntitle = "t"\n',
+            'plugins.paths = ["~/mine"]\ntitle = "t"\nplugins.enabled = ["context7"]\n',
+            'plugins.enabled = ["context7"]\ntitle = "t"\n',
+            'plugins = { paths = ["~/mine"], enabled = ["context7"] }\ntitle = "t"\n',
+        ):
+            with self.subTest(original=original):
+                self.setUp()
+                self.enable("grok")
+                path = self.home / sync.GROK_CONFIG
+                path.write_text(original)
+                self.registry.write_text(json.dumps({**base_reg, "grokPluginOverrides": {"context7": False}}))
+                sync.apply(self.home, self.registry)
+                cfg = tomllib.loads(path.read_text())
+                self.assertEqual(cfg["title"], "t")
+                self.assertEqual(cfg["plugins"]["disabled"], ["context7"])
+                self.assertNotIn("enabled", cfg["plugins"])
+                # Removing override restores clean state (and deletes empty [plugins] when nothing remains).
+                self.registry.write_text(json.dumps(base_reg))
+                sync.apply(self.home, self.registry)
+                cfg_after = tomllib.loads(path.read_text())
+                self.assertEqual(cfg_after["title"], "t")
+                if "paths" in original:
+                    self.assertEqual(cfg_after["plugins"], {"paths": ["~/mine"]})
+                else:
+                    self.assertNotIn("plugins", cfg_after)
+
+        # Write-failure rollback restores Grok config.toml and keeps sync-state.json canonical.
+        self.setUp()
+        self.enable("grok", "antigravity")
+        grok_path = self.home / sync.GROK_CONFIG
+        state_path = self.home / ".agents/state/sync-state.json"
+        self.registry.write_text(json.dumps({**base_reg, "grokPluginOverrides": {"context7": False}}))
+        sync.apply(self.home, self.registry)
+        before_grok = grok_path.read_bytes()
+        before_state = json.loads(state_path.read_text())
+        self.assertIn("grokPlugins", before_state)
+
+        self.registry.write_text(json.dumps(base_reg))
+        problems = {}
+        with mock.patch.object(
+            sync, "atomic_write", side_effect=self._fail_write_for(grok_path, "grok write failed", state_path, [])
+        ):
+            sync.apply(self.home, self.registry, problems)
+        self.assertEqual(set(problems), {"grok"})
+        self.assertEqual(grok_path.read_bytes(), before_grok)
+        self.assertEqual(json.loads(state_path.read_text())["grokPlugins"], before_state["grokPlugins"])
 
     @needs_tomlkit
     def test_one_providers_refusal_leaves_the_others_to_sync(self):

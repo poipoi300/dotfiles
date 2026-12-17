@@ -41,38 +41,146 @@ def rewrite_shell(payload: dict) -> dict:
                                    "updatedInput": {**original, "command": rewritten}}}
 
 
+_GROK_EVENT_KEYS = {
+    "PostToolUse": ("PostToolUse", "post_tool_use", "postToolUse", "afterFileEdit"),
+    "Stop": ("Stop", "stop"),
+    "SessionStart": ("SessionStart", "session_start", "sessionStart"),
+}
+
+
+def _grok_claude_hooks_enabled(directory: Path, home: Path) -> bool:
+    """Whether Grok's Claude compatibility hook scan is enabled (default True; project beats home)."""
+    import tomllib
+    for path in (directory / ".grok" / "config.toml", home / ".grok" / "config.toml"):
+        try:
+            config = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        compat = config.get("compat")
+        claude = compat.get("claude") if isinstance(compat, dict) else None
+        if isinstance(claude, dict) and isinstance(claude.get("hooks"), bool):
+            return claude["hooks"]
+    return True
+
+
+def _project_hook_paths(provider: str, directory: Path, home: Path) -> list[Path]:
+    if provider == "claude":
+        return [directory / ".claude/settings.json", directory / ".claude/settings.local.json"]
+    if provider == "codex":
+        return [directory / ".codex/hooks.json", directory / ".codex/config.toml"]
+    if provider == "antigravity":
+        return [directory / f"{root}/hooks.json" for root in (".agents", ".agent", "_agents", "_agent")]
+    if provider == "grok":
+        paths: list[Path] = []
+        hooks_dir = directory / ".grok/hooks"
+        try:
+            if hooks_dir.is_dir():
+                paths.extend(sorted(p for p in hooks_dir.iterdir() if p.suffix == ".json" and p.is_file()))
+        except OSError:
+            pass
+        paths.append(directory / ".grok/config.toml")
+        if _grok_claude_hooks_enabled(directory, home):
+            paths.extend([directory / ".claude/settings.json", directory / ".claude/settings.local.json"])
+        return paths
+    return []
+
+
+def _event_groups(provider: str, config: dict, event: str) -> list[dict]:
+    if provider == "antigravity":
+        groups: list[dict] = []
+        for spec in config.values():
+            if not isinstance(spec, dict) or spec.get("enabled") is False:
+                continue
+            raw = spec.get(event)
+            if not isinstance(raw, list):
+                continue
+            if event in ("PreToolUse", "PostToolUse"):
+                groups.extend(item for item in raw if isinstance(item, dict))
+            else:
+                handlers = [item for item in raw if isinstance(item, dict)]
+                if handlers:
+                    groups.append({"hooks": handlers})
+        return groups
+    hooks = config.get("hooks")
+    if not isinstance(hooks, dict):
+        return []
+    keys = _GROK_EVENT_KEYS.get(event, (event,)) if provider == "grok" else (event,)
+    groups = []
+    for key in keys:
+        raw = hooks.get(key)
+        if isinstance(raw, list):
+            groups.extend(item for item in raw if isinstance(item, dict))
+    return groups
+
+
+def _tool_aliases(provider: str, payload: dict) -> list[str]:
+    tool_name = payload.get("tool_name") if isinstance(payload.get("tool_name"), str) else ""
+    if provider == "antigravity":
+        return {"Edit": ["edit_file"], "Write": ["write_file"]}.get(tool_name, [tool_name] if tool_name else [])
+    if provider == "grok":
+        native_name = payload.get("toolName") if isinstance(payload.get("toolName"), str) else ""
+        if native_name in ("search_replace", "hashline_edit"):
+            return [native_name, "Edit", "MultiEdit"]
+        if native_name == "write":
+            return ["write", "Write"]
+        if native_name == "apply_patch" or tool_name == "apply_patch":
+            return ["apply_patch", "Edit", "Write"]
+        return list(dict.fromkeys(name for name in (native_name, tool_name) if name))
+    if tool_name == "apply_patch":
+        return [tool_name, "Edit", "Write"]
+    return [tool_name] if tool_name else []
+
+
+def _matcher_matches(matcher: object, aliases: list[str]) -> bool:
+    if matcher is None or matcher in ("", "*"):
+        return True
+    if not isinstance(matcher, str):
+        return False
+    try:
+        return any(re.search(matcher, alias) for alias in aliases)
+    except re.error:
+        return False
+
+
+def _is_impeccable_handler(handler: object) -> bool:
+    if not isinstance(handler, dict):
+        return False
+    command = handler.get("command")
+    return isinstance(command, str) and "impeccable" in command.lower() and bool(re.search(r"\bhook\b", command))
+
+
 def matching_project_design_hook(provider: str, payload: dict, home: Path | None = None) -> bool:
     """A project-owned Impeccable hook takes precedence over the user adapter."""
     home = Path.home() if home is None else home
-    cwd = Path(payload.get("cwd") or Path.cwd()).resolve()
+    raw_cwd = payload.get("cwd")
+    cwd = Path(raw_cwd).resolve() if isinstance(raw_cwd, str) and raw_cwd.strip() else Path.cwd().resolve()
+    event = payload.get("hook_event_name")
+    if not isinstance(event, str) or not event:
+        return False
+    aliases = _tool_aliases(provider, payload)
+    resolved_home = home.resolve()
     for directory in (cwd, *cwd.parents):
-        if directory == home.resolve():
+        if directory == resolved_home:
             continue
-        names = (".claude/settings.json", ".claude/settings.local.json") if provider == "claude" else (
-            ".codex/hooks.json", ".codex/config.toml")
-        for name in names:
-            path = directory / name
+        for path in _project_hook_paths(provider, directory, home):
             try:
                 if path.suffix == ".toml":
                     import tomllib
                     config = tomllib.loads(path.read_text(encoding="utf-8"))
                 else:
                     config = json.loads(path.read_text(encoding="utf-8"))
-                groups = config.get("hooks", {}).get(payload.get("hook_event_name"), [])
-                for group in groups:
-                    matcher = group.get("matcher", "")
-                    tool_name = payload.get("tool_name", "")
-                    aliases = [tool_name, "Edit", "Write"] if tool_name == "apply_patch" else [tool_name]
-                    if payload.get("hook_event_name") == "PostToolUse" and matcher and not any(
-                        re.search(matcher, alias) for alias in aliases
-                    ):
-                        continue
-                    if any("impeccable" in handler.get("command", "").lower() and
-                           re.search(r"\bhook\b", handler.get("command", ""))
-                           for handler in group.get("hooks", [])):
-                        return True
-            except (OSError, ValueError, TypeError, AttributeError, re.error):
+                if not isinstance(config, dict):
+                    continue
+            except (OSError, ValueError):
                 continue
+            for group in _event_groups(provider, config, event):
+                if event == "PostToolUse" and not _matcher_matches(group.get("matcher", ""), aliases):
+                    continue
+                handlers = group.get("hooks")
+                if isinstance(handlers, list) and any(_is_impeccable_handler(handler) for handler in handlers):
+                    return True
+                if handlers is None and _is_impeccable_handler(group):
+                    return True
     return False
 
 

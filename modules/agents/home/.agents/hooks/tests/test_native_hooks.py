@@ -1907,6 +1907,107 @@ class NativeHookTests(unittest.TestCase):
         self.assertFalse(behavior.matching_project_design_hook("codex", self.payload(
             "PostToolUse", tool_name="apply_patch"), self.directory / "other-home"))
 
+    def test_project_design_hook_precedence_for_grok_and_antigravity(self):
+        other_home = self.directory / "other-home"
+        # Grok: .grok/hooks/*.json (including matcher="*", snake_case event, Stop, and bad regex isolation).
+        grok_proj = self.directory / "grok-proj"
+        (grok_proj / ".grok/hooks").mkdir(parents=True)
+        (grok_proj / ".grok/hooks/impeccable.json").write_text(json.dumps({
+            "hooks": {
+                "post_tool_use": [
+                    {"matcher": "[invalid-regex", "hooks": [{"command": "other"}]},
+                    {"matcher": "^search_replace$", "hooks": [{"command": "impeccable hook"}]},
+                ],
+                "stop": [{"hooks": [{"command": "impeccable hook"}]}],
+            }
+        }), encoding="utf-8")
+        sr = {"hook_event_name": "PostToolUse", "cwd": str(grok_proj), "tool_name": "Edit", "toolName": "search_replace"}
+        hl = {"hook_event_name": "PostToolUse", "cwd": str(grok_proj), "tool_name": "Edit", "toolName": "hashline_edit"}
+        self.assertTrue(behavior.matching_project_design_hook("grok", sr, other_home))
+        # Narrow alias matching: ^search_replace$ must not suppress hashline_edit.
+        self.assertFalse(behavior.matching_project_design_hook("grok", hl, other_home))
+        self.assertTrue(behavior.matching_project_design_hook("grok", {"hook_event_name": "Stop", "cwd": str(grok_proj)}, other_home))
+        # Wildcard matcher "*" matches without raising re.error.
+        (grok_proj / ".grok/hooks/impeccable.json").write_text(json.dumps({
+            "hooks": {"PostToolUse": [{"matcher": "*", "hooks": [{"command": "impeccable hook"}]}]}
+        }), encoding="utf-8")
+        self.assertTrue(behavior.matching_project_design_hook("grok", hl, other_home))
+        # Home directory itself is excluded.
+        self.assertFalse(behavior.matching_project_design_hook("grok", sr, grok_proj))
+
+        # Grok: .grok/config.toml and Claude compat (.claude/settings.local.json) honoring [compat.claude] hooks = false.
+        grok_compat = self.directory / "grok-compat"
+        (grok_compat / ".claude").mkdir(parents=True)
+        (grok_compat / ".claude/settings.local.json").write_text(json.dumps({
+            "hooks": {"PostToolUse": [{"matcher": "Edit|Write", "hooks": [{"command": "impeccable hook"}]}]}
+        }), encoding="utf-8")
+        compat_payload = {"hook_event_name": "PostToolUse", "cwd": str(grok_compat), "tool_name": "Edit", "toolName": "search_replace"}
+        self.assertTrue(behavior.matching_project_design_hook("grok", compat_payload, other_home))
+        (grok_compat / ".grok").mkdir()
+        (grok_compat / ".grok/config.toml").write_text("[compat.claude]\nhooks = false\n", encoding="utf-8")
+        self.assertFalse(behavior.matching_project_design_hook("grok", compat_payload, other_home))
+        # Home-level [compat.claude] hooks = false also disables project Claude compat scan,
+        # while an explicit project [compat.claude] hooks = true re-enables it.
+        (grok_compat / ".grok/config.toml").unlink()
+        (other_home / ".grok").mkdir(parents=True)
+        (other_home / ".grok/config.toml").write_text("[compat.claude]\nhooks = false\n", encoding="utf-8")
+        self.assertFalse(behavior.matching_project_design_hook("grok", compat_payload, other_home))
+        (grok_compat / ".grok/config.toml").write_text("[compat.claude]\nhooks = true\n", encoding="utf-8")
+        self.assertTrue(behavior.matching_project_design_hook("grok", compat_payload, other_home))
+
+        # Grok flat hook entries (afterFileEdit in JSON and [[hooks.stop]] in .grok/config.toml).
+        grok_flat = self.directory / "grok-flat"
+        (grok_flat / ".grok/hooks").mkdir(parents=True)
+        (grok_flat / ".grok/hooks/flat.json").write_text(json.dumps({
+            "hooks": {"afterFileEdit": [{"command": "impeccable hook"}]}
+        }), encoding="utf-8")
+        (grok_flat / ".grok/config.toml").write_text(
+            '[[hooks.stop]]\ncommand = "impeccable hook"\n', encoding="utf-8"
+        )
+        self.assertTrue(behavior.matching_project_design_hook(
+            "grok", {"hook_event_name": "PostToolUse", "cwd": str(grok_flat), "tool_name": "Edit", "toolName": "search_replace"},
+            other_home))
+        self.assertTrue(behavior.matching_project_design_hook(
+            "grok", {"hook_event_name": "Stop", "cwd": str(grok_flat)}, other_home))
+        # Malformed non-string matcher (e.g. 123 or []) never acts as a wildcard.
+        (grok_flat / ".grok/hooks/flat.json").write_text(json.dumps({
+            "hooks": {"PostToolUse": [{"matcher": 123, "hooks": [{"command": "impeccable hook"}]}]}
+        }), encoding="utf-8")
+        self.assertFalse(behavior.matching_project_design_hook(
+            "grok", {"hook_event_name": "PostToolUse", "cwd": str(grok_flat), "tool_name": "Edit", "toolName": "search_replace"},
+            other_home))
+
+        # Antigravity: all 4 workspace roots, $schema key, enabled: false, matcher "*", flat Stop, narrow tool match.
+        for folder in (".agents", ".agent", "_agents", "_agent"):
+            with self.subTest(folder=folder):
+                proj = self.directory / f"agy-{folder}"
+                (proj / folder).mkdir(parents=True)
+                (proj / folder / "hooks.json").write_text(json.dumps({
+                    "$schema": "https://example.test/hooks.schema.json",
+                    "disabled-impeccable": {
+                        "enabled": False,
+                        "PostToolUse": [{"matcher": "*", "hooks": [{"command": "impeccable hook"}]}],
+                        "Stop": [{"command": "impeccable hook"}],
+                    },
+                    "active-impeccable": {
+                        "PostToolUse": [
+                            {"matcher": "[broken", "hooks": [{"command": "other"}]},
+                            {"matcher": "^write_file$", "hooks": [{"command": "impeccable hook"}]},
+                        ],
+                        "Stop": [{"command": "impeccable hook"}],
+                    },
+                }), encoding="utf-8")
+                self.assertTrue(behavior.matching_project_design_hook(
+                    "antigravity", {"hook_event_name": "PostToolUse", "cwd": str(proj), "tool_name": "Write"}, other_home))
+                # ^write_file$ must not suppress edit_file.
+                self.assertFalse(behavior.matching_project_design_hook(
+                    "antigravity", {"hook_event_name": "PostToolUse", "cwd": str(proj), "tool_name": "Edit"}, other_home))
+                self.assertTrue(behavior.matching_project_design_hook(
+                    "antigravity", {"hook_event_name": "Stop", "cwd": str(proj)}, other_home))
+                # Home directory itself is excluded.
+                self.assertFalse(behavior.matching_project_design_hook(
+                    "antigravity", {"hook_event_name": "Stop", "cwd": str(proj)}, proj))
+
     def test_missing_engine_has_explicit_manual_fallback(self):
         with patch.object(behavior.shutil, "which", return_value=None), \
              patch.dict(os.environ, {"IMPECCABLE_BIN": ""}):

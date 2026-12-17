@@ -9,13 +9,17 @@ nothing, so the Antigravity adapter prints nothing unless it has a decision or c
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 # abspath, not resolve(): arcus links the files into $HOME, and ROOT must be ~/.agents
@@ -41,9 +45,12 @@ except ImportError:
     budget = None
 
 
-# Native tool names under the Claude names the shared guards check.
+# Native tool names under the Claude names the shared guards and design hook check.
 GROK_TOOLS = {
     "run_terminal_command": "Bash",
+    "search_replace": "Edit",
+    "hashline_edit": "Edit",
+    "write": "Write",
     "spawn_subagent": "Task",
     "t3-code__delegate_task": "mcp__t3-code__delegate_task",
     "t3-code__t3_thread_launch": "mcp__t3-code__t3_thread_launch",
@@ -52,8 +59,17 @@ GROK_TOOLS = {
     "t3-code__t3_thread_configure": "mcp__t3-code__t3_thread_configure",
     "t3-code__t3_thread_transfer": "mcp__t3-code__t3_thread_transfer",
 }
+GROK_EVENTS = {
+    "pre_tool_use": "PreToolUse",
+    "post_tool_use": "PostToolUse",
+    "stop": "Stop",
+    "session_start": "SessionStart",
+    "user_prompt_submit": "UserPromptSubmit",
+}
 ANTIGRAVITY_TOOLS = {
     "run_command": "Bash",
+    "edit_file": "Edit",
+    "write_file": "Write",
     "invoke_subagent": "invoke_subagent",
     "send_message": "send_message",
     "mcp_t3-code_delegate_task": "mcp__t3-code__delegate_task",
@@ -69,6 +85,21 @@ GROK_TRUNCATED = ("This shell command is too large for the hook to read whole, s
 SESSION_BUDGET_REFRESH_SECONDS = 20 * 60
 SESSION_BUDGET_RETENTION_SECONDS = 7 * 86400
 SESSION_BUDGET_LOCK_STALE_SECONDS = 30
+ANTIGRAVITY_DESIGN_RETENTION_SECONDS = 7 * 86400
+ANTIGRAVITY_DESIGN_MAX_ITEMS = 16
+ANTIGRAVITY_DESIGN_MAX_CHARS = 32_768
+ANTIGRAVITY_DESIGN_LOCK_TIMEOUT_SECONDS = 2.0
+# Mirrors the pinned pkg/impeccable-engine clean-file PostToolUse ack; re-check when bumping the engine pin.
+ANTIGRAVITY_DESIGN_CLEAN_ACK = "No deterministic design-quality issues found"
+DESIGN_HOOK_UNAVAILABLE = "Impeccable native hook unavailable; use the skill's manual detector fallback."
+
+
+def _first_non_empty_str(mapping: dict, *keys: str) -> str | None:
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
 
 
 def shell_directory(session: object, requested: object) -> object:
@@ -86,29 +117,76 @@ def shell_directory(session: object, requested: object) -> object:
 
 
 def canonical(provider: str, payload: dict) -> dict:
-    """The payload in the Claude shape the shared guards read."""
+    """The payload in the Claude shape the shared guards and design hook read."""
     if provider == "grok":
-        tool = GROK_TOOLS.get(payload.get("tool_name"), payload.get("tool_name"))
+        event = _first_non_empty_str(payload, "hook_event_name")
+        if event is None:
+            raw_event = _first_non_empty_str(payload, "hookEventName")
+            event = GROK_EVENTS.get(raw_event, raw_event) if raw_event is not None else None
+        raw_tool = _first_non_empty_str(payload, "tool_name", "toolName")
+        tool = GROK_TOOLS.get(raw_tool, raw_tool) if raw_tool is not None else payload.get("tool_name")
         shaped = {**payload, "tool_name": tool}
-        if tool == "Bash" and isinstance(payload.get("tool_input"), dict):
-            shaped["cwd"] = shell_directory(payload.get("cwd"), payload["tool_input"].get("cwd"))
+        if event:
+            shaped["hook_event_name"] = event
+        if raw_tool and _first_non_empty_str(shaped, "toolName") is None:
+            shaped["toolName"] = raw_tool
+        session = _first_non_empty_str(payload, "session_id", "sessionId")
+        if session:
+            shaped["session_id"] = session
+        raw_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else (
+            payload.get("toolInput") if isinstance(payload.get("toolInput"), dict) else None
+        )
+        if tool == "Bash" and raw_input is not None:
+            shaped["tool_input"] = dict(raw_input)
+            shaped["cwd"] = shell_directory(payload.get("cwd"), raw_input.get("cwd"))
+        elif tool in ("Edit", "Write") and raw_input is not None:
+            copied = dict(raw_input)
+            file_path = _first_non_empty_str(copied, "file_path", "filePath", "path")
+            if file_path:
+                copied["file_path"] = file_path
+            shaped["tool_input"] = copied
+        elif tool == "apply_patch" and raw_input is not None:
+            copied = dict(raw_input)
+            patch_text = _first_non_empty_str(copied, "command", "patch", "input")
+            if patch_text:
+                copied["command"] = patch_text
+            shaped["tool_input"] = copied
+        elif raw_input is not None and not isinstance(shaped.get("tool_input"), dict):
+            shaped["tool_input"] = dict(raw_input)
+        if event == "Stop":
+            shaped["stop_hook_active"] = (
+                payload.get("stop_hook_active") is True or payload.get("stopHookActive") is True
+            )
         return shaped
     if provider != "antigravity":
         return payload
     call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     arguments = call.get("args") if isinstance(call.get("args"), dict) else {}
     tool = ANTIGRAVITY_TOOLS.get(call.get("name"), call.get("name"))
-    result = {"hook_event_name": payload.get("hookEventName"), "cwd": payload.get("cwd"),
-              "workspacePaths": payload.get("workspacePaths"),
+    workspace_paths = payload.get("workspacePaths")
+    cwd = _first_non_empty_str(payload, "cwd")
+    if cwd is None and isinstance(workspace_paths, list):
+        cwd = next((item for item in workspace_paths if isinstance(item, str) and item.strip()), None)
+    event = payload.get("hookEventName")
+    result = {"hook_event_name": event, "cwd": cwd,
+              "workspacePaths": workspace_paths,
               "session_id": payload.get("conversationId"), "model_name": payload.get("modelName"),
               "transcript_path": payload.get("transcriptPath"),
               "tool_use_id": call.get("id"),
               "last_user_input": payload.get("lastUserInput")}
     if tool == "Bash":
         result.update(tool_name=tool, tool_input={"command": arguments.get("CommandLine")},
-                      cwd=shell_directory(payload.get("cwd"), arguments.get("Cwd")))
+                      cwd=shell_directory(cwd, arguments.get("Cwd")))
+    elif tool in ("Edit", "Write"):
+        copied = dict(arguments)
+        file_path = _first_non_empty_str(copied, "Path", "file_path", "path")
+        if file_path:
+            copied["file_path"] = file_path
+        result.update(tool_name=tool, tool_input=copied)
     elif tool is not None:
-        result.update(tool_name=tool, tool_input=arguments)
+        result.update(tool_name=tool, tool_input=dict(arguments))
+    if event == "Stop":
+        result["stop_hook_active"] = payload.get("continuationActive") is True
     return result
 
 
@@ -321,8 +399,210 @@ def _append_additional_context(result: dict, event: str, *chunks: str | None) ->
     specific["additionalContext"] = "\n".join(filter(None, [existing, *items]))
 
 
+def _run_design_hook(provider: str, shaped: dict) -> dict:
+    """Record a local marker and run the Impeccable design hook with standard error handling."""
+    # Recording failure must not suppress design feedback or startup context.
+    try:
+        behavior.record_marker(provider, shaped, ROOT / "hooks" / "state")
+    except OSError:
+        pass
+    try:
+        return behavior.design_hook(provider, shaped, ROOT)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"systemMessage": DESIGN_HOOK_UNAVAILABLE}
+
+
+def _extract_design_context(output: dict, *, allow_stop_block: bool = False) -> str | None:
+    specific = output.get("hookSpecificOutput")
+    if isinstance(specific, dict):
+        context = specific.get("additionalContext")
+        if isinstance(context, str) and context.strip():
+            return context
+    if allow_stop_block and output.get("decision") == "block":
+        reason = output.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            return reason
+    return None
+
+
+def _antigravity_design_paths(session_id: str) -> tuple[Path, Path]:
+    directory = ROOT / "hooks" / "state" / "antigravity-design"
+    key = hashlib.sha256(f"antigravity:{session_id}".encode()).hexdigest()[:24]
+    return directory, directory / f"{key}.json"
+
+
+def _open_antigravity_design_dir(*, create: bool) -> int:
+    """Open ROOT/hooks/state/antigravity-design without following symlinks on its managed segments."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    uid = os.getuid()
+    if create:
+        (ROOT / "hooks").mkdir(parents=True, exist_ok=True)
+    parent_fd = os.open(ROOT / "hooks", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for index, part in enumerate(("state", "antigravity-design")):
+            if create:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+            child_fd = os.open(part, dir_flags, dir_fd=parent_fd)
+            try:
+                info = os.fstat(child_fd)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+                    raise OSError("Refusing untrusted Antigravity design queue directory")
+                if index == 1:
+                    os.fchmod(child_fd, 0o700)
+            except BaseException:
+                os.close(child_fd)
+                raise
+            os.close(parent_fd)
+            parent_fd = child_fd
+        return parent_fd
+    except BaseException:
+        os.close(parent_fd)
+        raise
+
+
+@contextmanager
+def _antigravity_design_lock(*, create: bool):
+    """Open the private queue directory and hold flock on its persistent, never-unlinked lock file."""
+    dir_fd = _open_antigravity_design_dir(create=create)
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    lock_fd = None
+    try:
+        lock_fd = os.open("queue.lock", lock_flags, 0o600, dir_fd=dir_fd)
+        info = os.fstat(lock_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise OSError("Refusing untrusted Antigravity design queue lock")
+        os.fchmod(lock_fd, 0o600)
+        deadline = time.monotonic() + ANTIGRAVITY_DESIGN_LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out acquiring Antigravity design queue lock") from None
+                time.sleep(0.02)
+        try:
+            yield dir_fd
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        os.close(dir_fd)
+
+
+def _read_antigravity_design_items(dir_fd: int, filename: str) -> list[dict[str, str]]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(filename, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return []
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return []
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            fd = -1
+            data = json.loads(stream.read())
+    except (OSError, ValueError):
+        return []
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    raw_items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(raw_items, list):
+        return []
+    valid: list[dict[str, str]] = []
+    for item in raw_items:
+        if (isinstance(item, dict)
+                and item.get("kind") in ("finding", "ack")
+                and isinstance(item.get("text"), str)
+                and item["text"].strip()):
+            valid.append({"kind": item["kind"], "text": item["text"]})
+    return valid
+
+
+def _enqueue_antigravity_design(session_id: object, text: str) -> None:
+    """Persist per-edit design feedback for delivery on the next Antigravity PreInvocation."""
+    if not isinstance(session_id, str) or not session_id.strip() or not text.strip():
+        return
+    _, queue_path = _antigravity_design_paths(session_id)
+    filename = queue_path.name
+    kind = "ack" if ANTIGRAVITY_DESIGN_CLEAN_ACK in text else "finding"
+    with _antigravity_design_lock(create=True) as dir_fd:
+        try:
+            existing = os.lstat(filename, dir_fd=dir_fd)
+            if not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid():
+                return
+        except FileNotFoundError:
+            pass
+        items = _read_antigravity_design_items(dir_fd, filename)
+        entry = {"kind": kind, "text": text}
+        if entry not in items:
+            items.append(entry)
+        items = items[-ANTIGRAVITY_DESIGN_MAX_ITEMS:]
+        while len(items) > 1 and sum(len(item["text"]) for item in items) > ANTIGRAVITY_DESIGN_MAX_CHARS:
+            items.pop(0)
+        temp_name = f".{filename}.{uuid.uuid4().hex[:8]}.tmp"
+        temp_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        temp_created = False
+        try:
+            fd = os.open(temp_name, temp_flags, 0o600, dir_fd=dir_fd)
+            temp_created = True
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(json.dumps({"version": 1, "items": items}))
+            os.replace(temp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            temp_created = False
+            cutoff = time.time() - ANTIGRAVITY_DESIGN_RETENTION_SECONDS
+            for entry_name in os.listdir(dir_fd):
+                if entry_name == filename or not entry_name.endswith(".json"):
+                    continue
+                try:
+                    st = os.lstat(entry_name, dir_fd=dir_fd)
+                    if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                        os.unlink(entry_name, dir_fd=dir_fd)
+                except OSError:
+                    continue
+        finally:
+            if temp_created:
+                try:
+                    os.unlink(temp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+
+
+def _drain_antigravity_design(session_id: object) -> list[dict[str, str]]:
+    """Atomically read and clear queued Antigravity design feedback for this conversation."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        return []
+    _, queue_path = _antigravity_design_paths(session_id)
+    if not queue_path.exists() and not queue_path.is_symlink():
+        return []
+    filename = queue_path.name
+    try:
+        with _antigravity_design_lock(create=False) as dir_fd:
+            try:
+                existing = os.lstat(filename, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return []
+            if not stat.S_ISREG(existing.st_mode) or existing.st_uid != os.getuid():
+                return []
+            items = _read_antigravity_design_items(dir_fd, filename)
+            try:
+                os.unlink(filename, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+            return items
+    except FileNotFoundError:
+        return []
+
+
 def dispatch_grok(payload: dict) -> dict:
-    """Route and model guards, RTK for the shell, one-shot usage context, and post-PR reminder."""
+    """Route and model guards, RTK for the shell, one-shot usage context, post-PR reminder, and Impeccable design feedback."""
     shaped = canonical("grok", payload)
     event = shaped.get("hook_event_name")
     if event == "PreToolUse":
@@ -352,13 +632,29 @@ def dispatch_grok(payload: dict) -> dict:
             context = _mid_session_budget("grok", shaped)
         _append_additional_context(result, "PreToolUse", context)
         return result
-    if event == "PostToolUse" and shaped.get("tool_name") == "Bash":
-        return vcs_guard.remind(shaped) or {}
+    if event == "PostToolUse":
+        if shaped.get("tool_name") == "Bash":
+            return vcs_guard.remind(shaped) or {}
+        if shaped.get("tool_name") in ("Edit", "Write", "apply_patch"):
+            if payload.get("error") or payload.get("isError") or payload.get("is_error"):
+                return {}
+            return _run_design_hook("grok", shaped)
+        return {}
+    if event == "Stop":
+        if payload.get("subagentType") or payload.get("subagent_type"):
+            return {}
+        reason = payload.get("reason")
+        if isinstance(reason, str) and reason and reason != "end_turn":
+            return {}
+        output = _run_design_hook("grok", shaped)
+        if shaped.get("stop_hook_active"):
+            return {}
+        return output
     return {}
 
 
 def dispatch_antigravity(payload: dict) -> dict:
-    """Route and model guards, app routing, and usage context in Antigravity's reply format."""
+    """Route and model guards, app routing, usage context, and Impeccable design feedback in Antigravity's reply format."""
     shaped = canonical("antigravity", payload)
     event = shaped.get("hook_event_name")
     if event == "PreToolUse":
@@ -378,9 +674,21 @@ def dispatch_antigravity(payload: dict) -> dict:
         if routed is not None and routed.should_deny and routed.context:
             return _deny_reply("antigravity", routed.context)
         return {}
+    if event == "PostToolUse":
+        if shaped.get("tool_name") in ("Edit", "Write") and not payload.get("error"):
+            output = _run_design_hook("antigravity", shaped)
+            context = _extract_design_context(output)
+            if context:
+                try:
+                    _enqueue_antigravity_design(shaped.get("session_id"), context)
+                except (OSError, TimeoutError, ValueError):
+                    pass
+        # Antigravity PostToolUse only supports overwriteResult (which replaces tool output);
+        # print nothing so the edit result stays intact and PreInvocation delivers queued findings.
+        return {}
     if event == "SessionStart" and budget is not None and not os.environ.get("WPO_SESSION"):
         try:
-            context = budget.startup(payload.get("cwd") or str(Path.cwd()))
+            context = budget.startup(shaped.get("cwd") or str(Path.cwd()))
             _record_session_budget_seen("antigravity", shaped)
         except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
             context = ("Usage is UNKNOWN; native snapshot unavailable. Manual refresh: "
@@ -398,8 +706,35 @@ def dispatch_antigravity(payload: dict) -> dict:
         router_ctx = _safe_route_prompt("antigravity", shaped)
         if router_ctx:
             messages.append(router_ctx)
+        try:
+            drained = _drain_antigravity_design(shaped.get("session_id"))
+        except (OSError, TimeoutError, ValueError):
+            drained = []
+        if drained:
+            messages.append("\n\n".join(item["text"] for item in drained))
         if messages:
             return {"injectSteps": [{"systemMessage": {"systemMessage": msg}} for msg in messages]}
+    if event == "Stop":
+        # Always drain and clear queued per-edit items so aborted turns never leak into later prompts.
+        try:
+            drained = _drain_antigravity_design(shaped.get("session_id"))
+        except (OSError, TimeoutError, ValueError):
+            drained = []
+        if payload.get("error"):
+            return {}
+        termination = payload.get("terminationReason")
+        if isinstance(termination, str) and termination and termination != "NO_TOOL_CALL":
+            return {}
+        output = _run_design_hook("antigravity", shaped)
+        if shaped.get("stop_hook_active"):
+            return {}
+        findings = [item["text"] for item in drained if item["kind"] == "finding"]
+        stop_finding = _extract_design_context(output, allow_stop_block=True)
+        if stop_finding and ANTIGRAVITY_DESIGN_CLEAN_ACK not in stop_finding and stop_finding not in findings:
+            findings.append(stop_finding)
+        if findings:
+            return {"decision": "continue", "reason": "\n\n".join(findings)}
+        return {}
     return {}
 
 
@@ -452,15 +787,7 @@ def dispatch(provider: str, payload: dict) -> dict:
     if event == "PostToolUse" and payload.get("tool_name") == "Bash":
         # Bash is registered only for the route reminder; design feedback is for file edits.
         return vcs_guard.remind(payload) or {}
-    # Recording failure must not suppress design feedback or startup context.
-    try:
-        behavior.record_marker(provider, payload, ROOT / "hooks" / "state")
-    except OSError:
-        pass
-    try:
-        output = behavior.design_hook(provider, payload, ROOT)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        output = {"systemMessage": "Impeccable native hook unavailable; use the skill's manual detector fallback."}
+    output = _run_design_hook(provider, payload)
     if event == "SessionStart" and budget is not None and not os.environ.get("WPO_SESSION"):
         try:
             context = budget.startup(payload.get("cwd") or str(Path.cwd()))
