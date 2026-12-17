@@ -7,14 +7,15 @@
 #     "tree-sitter-javascript==0.25.0",
 #     "tree-sitter-typescript==0.23.2",
 #     "tree-sitter-rust==0.24.2",
+#     "tree-sitter-wgsl-bevy==0.1.4",
 # ]
 # ///
 """Deterministic code garbler for blind structural code review.
 
-Rewrites supported source trees (Python, JavaScript/JSX, TypeScript/TSX, Rust)
-so reviewer agents evaluate structure and control flow without anchoring on
-names, comments, or string literals, then maps reported findings back to real
-symbols and paths via ``reveal``.
+Rewrites supported source trees (Python, JavaScript/JSX, TypeScript/TSX, Rust,
+WGSL) so reviewer agents evaluate structure and control flow without anchoring
+on names, comments, or string literals, then maps reported findings back to
+real symbols and paths via ``reveal``.
 
 Subcommands:
     garble  Garble a candidate checkout (and optional base checkout for diffs).
@@ -40,6 +41,25 @@ Known limitations:
     - Bare JS/TS specifiers of non-code assets under a ``baseUrl`` (for example
       ``"assets/logo.svg"``) cannot be told from package names and stay verbatim.
     - ``module.exports = ...`` does not define ``exports``, so CommonJS stays readable.
+    - WGSL parses with ``tree-sitter-wgsl-bevy``, the only working WGSL grammar on
+      PyPI (``tree-sitter-wgsl`` 0.0.7 ships no parser). It predates current WGSL
+      (``const``, ``alias``, ``const_assert``, ``diagnostic``, ``atomic<T>``,
+      inferred ``array(...)``, ``x--``, ``f16`` ``h`` literals such as ``1.0h``,
+      call statements such as ``f();``) and only lexes ASCII identifiers (so
+      non-ASCII WGSL identifiers split or fail definition collection and may
+      remain partially or wholly unrenamed/unrevealed), so most real shaders
+      land in ``parse_errors``. WGSL definitions come from a token scan that
+      still finds them inside error regions, and in addition to the
+      clean-reparse check, every rewritten WGSL identifier span must reparse as
+      an ``identifier`` leaf.
+    - WGSL predeclared names tokenized as ``identifier`` leaves (built-in
+      functions, attributes, built-in values, enumerants, shorthand types) and
+      swizzle-shaped member names (``.xy``, ``.rgb``) stay unrenamed in every
+      language when a WGSL file in the run uses them.
+    - Bevy preprocessor directives: external ``#import`` paths (including quoted
+      non-repo paths) and external ``#ifdef`` flags stay readable, while local
+      ``#import ... as alias`` bindings, ``#define_import_path`` segments, and
+      repo-internal quoted ``#import "..."`` paths are renamed.
 """
 
 from __future__ import annotations
@@ -64,6 +84,7 @@ import tree_sitter_javascript as ts_javascript
 import tree_sitter_python as ts_python
 import tree_sitter_rust as ts_rust
 import tree_sitter_typescript as ts_typescript
+import tree_sitter_wgsl_bevy as ts_wgsl
 
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -85,6 +106,7 @@ SUPPORTED_EXTENSIONS: dict[str, str] = {
     ".cts": "typescript",
     ".tsx": "tsx",
     ".rs": "rust",
+    ".wgsl": "wgsl",
 }
 
 UNSUPPORTED_EXTENSIONS: dict[str, str] = {
@@ -148,7 +170,6 @@ UNSUPPORTED_EXTENSIONS: dict[str, str] = {
     ".tesc": "GLSL",
     ".tese": "GLSL",
     ".comp": "GLSL",
-    ".wgsl": "WGSL",
 }
 
 CONVENTIONAL_STEMS: frozenset[str] = frozenset({
@@ -467,6 +488,373 @@ RUST_PRIMITIVES_AND_PRELUDE: frozenset[str] = frozenset({
     "usize",
 })
 
+# Names WGSL defines. Several are common words (``position``, ``size``, ``select``),
+# so they are kept only in runs whose WGSL files use them (see
+# ``collect_wgsl_required_names``) instead of joining NEVER_RENAME.
+WGSL_KEYWORDS: frozenset[str] = frozenset({
+    "alias",
+    "bitcast",
+    "break",
+    "case",
+    "const",
+    "const_assert",
+    "continue",
+    "continuing",
+    "default",
+    "diagnostic",
+    "discard",
+    "else",
+    "enable",
+    "fallthrough",
+    "false",
+    "fn",
+    "for",
+    "if",
+    "let",
+    "loop",
+    "override",
+    "requires",
+    "return",
+    "struct",
+    "switch",
+    "true",
+    "type",
+    "var",
+    "while",
+})
+
+WGSL_PREDECLARED: frozenset[str] = frozenset(
+    {
+        # Types and type generators.
+        "array",
+        "atomic",
+        "binding_array",
+        "bool",
+        "f16",
+        "f32",
+        "i32",
+        "ptr",
+        "sampler",
+        "sampler_comparison",
+        "texel_buffer",
+        "u32",
+        "texture_1d",
+        "texture_2d",
+        "texture_2d_array",
+        "texture_3d",
+        "texture_cube",
+        "texture_cube_array",
+        "texture_multisampled_2d",
+        "texture_depth_multisampled_2d",
+        "texture_external",
+        "texture_storage_1d",
+        "texture_storage_2d",
+        "texture_storage_2d_array",
+        "texture_storage_3d",
+        "texture_depth_2d",
+        "texture_depth_2d_array",
+        "texture_depth_cube",
+        "texture_depth_cube_array",
+        # Address spaces, access modes and texel formats.
+        "function",
+        "private",
+        "workgroup",
+        "uniform",
+        "storage",
+        "handle",
+        "immediate",
+        "push_constant",
+        "read",
+        "write",
+        "read_write",
+        "bgra8unorm",
+        "r8unorm",
+        "r8snorm",
+        "r8uint",
+        "r8sint",
+        "r16unorm",
+        "r16snorm",
+        "r16uint",
+        "r16sint",
+        "r16float",
+        "r32uint",
+        "r32sint",
+        "r32float",
+        "rg8unorm",
+        "rg8snorm",
+        "rg8uint",
+        "rg8sint",
+        "rg16unorm",
+        "rg16snorm",
+        "rg16uint",
+        "rg16sint",
+        "rg16float",
+        "rg32uint",
+        "rg32sint",
+        "rg32float",
+        "rgb10a2uint",
+        "rgb10a2unorm",
+        "rg11b10ufloat",
+        "rgba8unorm",
+        "rgba8snorm",
+        "rgba8uint",
+        "rgba8sint",
+        "rgba16unorm",
+        "rgba16snorm",
+        "rgba16uint",
+        "rgba16sint",
+        "rgba16float",
+        "rgba32uint",
+        "rgba32sint",
+        "rgba32float",
+        # Attributes.
+        "align",
+        "binding",
+        "blend_src",
+        "builtin",
+        "compute",
+        "fragment",
+        "group",
+        "id",
+        "interpolate",
+        "invariant",
+        "location",
+        "must_use",
+        "size",
+        "vertex",
+        "workgroup_size",
+        # Built-in values.
+        "clip_distances",
+        "frag_depth",
+        "front_facing",
+        "global_invocation_id",
+        "instance_index",
+        "local_invocation_id",
+        "local_invocation_index",
+        "num_subgroups",
+        "num_workgroups",
+        "position",
+        "primitive_index",
+        "sample_index",
+        "sample_mask",
+        "subgroup_id",
+        "subgroup_invocation_id",
+        "subgroup_size",
+        "vertex_index",
+        "view_index",
+        "workgroup_id",
+        # Interpolation types and sampling.
+        "center",
+        "centroid",
+        "either",
+        "first",
+        "flat",
+        "linear",
+        "perspective",
+        "sample",
+        # Diagnostic severities and rules.
+        "derivative_uniformity",
+        "error",
+        "info",
+        "off",
+        "subgroup_uniformity",
+        "warning",
+        # Enable and language extensions.
+        "dual_source_blending",
+        "immediate_address_space",
+        "packed_4x8_integer_dot_product",
+        "pointer_composite_access",
+        "readonly_and_readwrite_storage_textures",
+        "sized_binding_array",
+        "subgroups",
+        "subgroups_f16",
+        "texel_buffers",
+        "texture_formats_tier1",
+        "texture_formats_tier2",
+        "uniform_buffer_standard_layout",
+        "unrestricted_pointer_parameters",
+        # Members of built-in result structures (frexp, modf, atomicCompareExchangeWeak).
+        "exchanged",
+        "exp",
+        "fract",
+        "old_value",
+        "whole",
+        # Built-in functions (``exp`` and ``fract`` are listed above).
+        "abs",
+        "acos",
+        "acosh",
+        "all",
+        "any",
+        "arrayLength",
+        "asin",
+        "asinh",
+        "atan",
+        "atan2",
+        "atanh",
+        "atomicAdd",
+        "atomicAnd",
+        "atomicCompareExchangeWeak",
+        "atomicExchange",
+        "atomicLoad",
+        "atomicMax",
+        "atomicMin",
+        "atomicOr",
+        "atomicStore",
+        "atomicSub",
+        "atomicXor",
+        "ceil",
+        "clamp",
+        "cos",
+        "cosh",
+        "countLeadingZeros",
+        "countOneBits",
+        "countTrailingZeros",
+        "cross",
+        "degrees",
+        "determinant",
+        "distance",
+        "dot",
+        "dot4I8Packed",
+        "dot4U8Packed",
+        "dpdx",
+        "dpdxCoarse",
+        "dpdxFine",
+        "dpdy",
+        "dpdyCoarse",
+        "dpdyFine",
+        "exp2",
+        "extractBits",
+        "faceForward",
+        "firstLeadingBit",
+        "firstTrailingBit",
+        "floor",
+        "fma",
+        "frexp",
+        "fwidth",
+        "fwidthCoarse",
+        "fwidthFine",
+        "insertBits",
+        "inverseSqrt",
+        "ldexp",
+        "length",
+        "log",
+        "log2",
+        "max",
+        "min",
+        "mix",
+        "modf",
+        "normalize",
+        "pack2x16float",
+        "pack2x16snorm",
+        "pack2x16unorm",
+        "pack4x8snorm",
+        "pack4x8unorm",
+        "pack4xI8",
+        "pack4xI8Clamp",
+        "pack4xU8",
+        "pack4xU8Clamp",
+        "pow",
+        "quadBroadcast",
+        "quadSwapDiagonal",
+        "quadSwapX",
+        "quadSwapY",
+        "quantizeToF16",
+        "radians",
+        "reflect",
+        "refract",
+        "reverseBits",
+        "round",
+        "saturate",
+        "select",
+        "sign",
+        "sin",
+        "sinh",
+        "smoothstep",
+        "sqrt",
+        "step",
+        "storageBarrier",
+        "subgroupAdd",
+        "subgroupAll",
+        "subgroupAnd",
+        "subgroupAny",
+        "subgroupBallot",
+        "subgroupBroadcast",
+        "subgroupBroadcastFirst",
+        "subgroupElect",
+        "subgroupExclusiveAdd",
+        "subgroupExclusiveMul",
+        "subgroupInclusiveAdd",
+        "subgroupInclusiveMul",
+        "subgroupMax",
+        "subgroupMin",
+        "subgroupMul",
+        "subgroupOr",
+        "subgroupShuffle",
+        "subgroupShuffleDown",
+        "subgroupShuffleUp",
+        "subgroupShuffleXor",
+        "subgroupXor",
+        "tan",
+        "tanh",
+        "textureBarrier",
+        "textureDimensions",
+        "textureGather",
+        "textureGatherCompare",
+        "textureLoad",
+        "textureNumLayers",
+        "textureNumLevels",
+        "textureNumSamples",
+        "textureSample",
+        "textureSampleBaseClampToEdge",
+        "textureSampleBias",
+        "textureSampleCompare",
+        "textureSampleCompareLevel",
+        "textureSampleGrad",
+        "textureSampleLevel",
+        "textureStore",
+        "transpose",
+        "trunc",
+        "unpack2x16float",
+        "unpack2x16snorm",
+        "unpack2x16unorm",
+        "unpack4x8snorm",
+        "unpack4x8unorm",
+        "unpack4xI8",
+        "unpack4xU8",
+        "workgroupBarrier",
+        "workgroupUniformLoad",
+    }
+    # Vector and matrix types with their shorthand aliases (vec3f, mat4x4h, ...).
+    | {f"vec{n}{suffix}" for n in (2, 3, 4) for suffix in ("", "i", "u", "f", "h")}
+    | {f"mat{c}x{r}{suffix}" for c in (2, 3, 4) for r in (2, 3, 4) for suffix in ("", "f", "h")}
+)
+
+WGSL_SWIZZLE_RE = re.compile(r"[xyzw]{1,4}|[rgba]{1,4}")
+# Numeric literal prefix right before an ``f16`` ``h`` suffix (raw bytes, because
+# ``tree-sitter-wgsl-bevy`` drops ``float_literal`` leaves inside ``ERROR`` nodes).
+WGSL_F16_PREFIX_RE = re.compile(
+    rb"(?<![A-Za-z0-9_.])(?:"
+    rb"0[xX](?:[0-9a-fA-F]*\.[0-9a-fA-F]+|[0-9a-fA-F]+\.?)[pP][+-]?[0-9]+"
+    rb"|[0-9]+\.[0-9]*(?:[eE][+-]?[0-9]+)?"
+    rb"|\.[0-9]+(?:[eE][+-]?[0-9]+)?"
+    rb"|[0-9]+(?:[eE][+-]?[0-9]+)?"
+    rb")\Z"
+)
+WGSL_QUOTED_IMPORT_RE = re.compile(rb'#import[ \t]+"([^"\r\n]+)"')
+WGSL_IMPORT_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)(.*)$")
+
+# Declaration keywords mapped to the category of the name that follows them.
+WGSL_DECLARATION_CATEGORIES: dict[str, str] = {
+    "fn": "f",
+    "struct": "t",
+    "alias": "t",
+    "type": "t",
+    "const": "v",
+    "override": "v",
+    "let": "v",
+    "var": "v",
+}
+
 SPECIAL_NAMES: frozenset[str] = frozenset({
     "_",
     "self",
@@ -546,6 +934,7 @@ def get_parser(language: str) -> ts.Parser:
         "typescript": ts_typescript.language_typescript,
         "tsx": ts_typescript.language_tsx,
         "rust": ts_rust.language,
+        "wgsl": ts_wgsl.language,
     }
     parser = ts.Parser(ts.Language(language_ptrs[language]()))
     _PARSERS[language] = parser
@@ -738,6 +1127,7 @@ class InternalModules:
         self.python_modules: set[tuple[str, ...]] = set()
         self.js_ts_suffixes: set[str] = set()
         self.rust_roots: set[str] = set()
+        self.wgsl_suffixes: set[str] = set()
 
         for rel_path in sorted(set(supported_paths)):
             posix = PurePosixPath(rel_path)
@@ -749,6 +1139,8 @@ class InternalModules:
                 self._register_rust(posix, parts)
             if SUPPORTED_EXTENSIONS.get(suffix) in JS_TS_LANGUAGES:
                 self._register_js_ts(posix)
+            if suffix == ".wgsl":
+                self._register_wgsl(posix)
 
     def _register_python(self, posix: PurePosixPath) -> None:
         parent_parts = list(posix.parent.parts)
@@ -791,6 +1183,11 @@ class InternalModules:
             if part not in ("src", "tests", "benches", "examples"):
                 self.rust_roots.add(part)
 
+    def _register_wgsl(self, posix: PurePosixPath) -> None:
+        parts = posix.with_suffix("").as_posix().split("/")
+        for start in range(len(parts)):
+            self.wgsl_suffixes.add("/".join(parts[start:]))
+
     def is_internal_python_module(self, dotted_parts: tuple[str, ...]) -> bool:
         """Return True if a Python dotted import path matches a project module."""
         return dotted_parts in self.python_modules
@@ -820,6 +1217,21 @@ class InternalModules:
             return False
         return root_ident in self.rust_roots
 
+    def is_internal_wgsl_specifier(self, specifier: str) -> bool:
+        """Return True if a quoted Bevy WGSL ``#import`` path refers to project code."""
+        if not specifier:
+            return False
+        scheme_match = WGSL_IMPORT_SCHEME_RE.match(specifier)
+        path_part = scheme_match.group(2) if scheme_match else specifier
+        if not path_part:
+            return False
+        if scheme_match is None and path_part.startswith(("./", "../", "/")):
+            return True
+        bare = path_part.rstrip("/")
+        if PurePosixPath(bare).suffix.lower() == ".wgsl":
+            bare = str(PurePosixPath(bare).with_suffix(""))
+        return bare in self.wgsl_suffixes
+
 
 # ---------------------------------------------------------------------------
 # Symbol table & token allocation
@@ -829,15 +1241,21 @@ class InternalModules:
 class SymbolTable:
     """Shared deterministic token allocator for identifiers and string literals."""
 
-    def __init__(self, kept_names: set[str]) -> None:
+    def __init__(
+        self,
+        kept_names: set[str],
+        language_required: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
         self.kept_names = kept_names
+        self.language_required = frozenset(language_required)
         self.identifiers: dict[str, str] = {}
         self.strings: dict[str, str] = {}
         self._counters: dict[str, int] = {"f": 1, "t": 1, "v": 1, "s": 1}
 
     def _next_token(self, prefix: str) -> str:
         num = self._counters[prefix]
-        while f"{prefix}{num}" in self.kept_names:
+        # Skip never-renamed spellings: f16/f32 are type names (keywords in WGSL).
+        while f"{prefix}{num}" in self.kept_names or is_never_renamed(f"{prefix}{num}"):
             num += 1
         self._counters[prefix] = num + 1
         return f"{prefix}{num}"
@@ -953,6 +1371,8 @@ def collect_definitions(parsed: ParsedFile, internal: InternalModules) -> list[D
         return _collect_js_ts_defs(parsed.source.content, parsed.tree.root_node, internal)
     if language == "rust":
         return _collect_rust_defs(parsed.source.content, parsed.tree.root_node, internal)
+    if language == "wgsl":
+        return _collect_wgsl_defs(parsed.source.content, parsed.tree.root_node)
     return []
 
 
@@ -1597,6 +2017,255 @@ def _collect_rust_defs(
     return out
 
 
+# --- WGSL definition collection ---
+
+
+def _significant_leaves(source: bytes, root: ts.Node) -> list[tuple[ts.Node, str]]:
+    """Return ``(leaf, text)`` for every non-empty, non-comment token in source order."""
+    leaves: list[tuple[ts.Node, str]] = []
+    stack: list[ts.Node] = [root]
+    while stack:
+        node = stack.pop()
+        if node.type in COMMENT_NODE_TYPES or node.end_byte <= node.start_byte:
+            continue
+        if node.child_count == 0:
+            leaves.append((node, _node_text(source, node)))
+            continue
+        stack.extend(reversed(node.children))
+    return leaves
+
+
+def _is_wgsl_f16_suffix(source: bytes, node: ts.Node, raw: str) -> bool:
+    """Return True when ``node`` is the ``h`` suffix split off a WGSL ``f16`` literal."""
+    if raw != "h" or node.type != "identifier" or node.start_byte == 0:
+        return False
+    line_start = source.rfind(b"\n", 0, node.start_byte) + 1
+    return WGSL_F16_PREFIX_RE.search(source[line_start:node.start_byte]) is not None
+
+
+def _wgsl_quoted_import_spans(
+    source: bytes,
+    root: ts.Node,
+) -> list[tuple[int, int, str]]:
+    """Return ``(start, end, specifier)`` for quoted Bevy ``#import`` paths outside comments."""
+    comment_ranges: list[tuple[int, int]] = []
+    stack: list[ts.Node] = [root]
+    while stack:
+        node = stack.pop()
+        if node.type in COMMENT_NODE_TYPES:
+            comment_ranges.append((node.start_byte, node.end_byte))
+            continue
+        if node.child_count:
+            stack.extend(reversed(node.children))
+    spans: list[tuple[int, int, str]] = []
+    for match in WGSL_QUOTED_IMPORT_RE.finditer(source):
+        m_start = match.start()
+        if any(c_start <= m_start < c_end for c_start, c_end in comment_ranges):
+            continue
+        q_start, q_end = match.span(1)
+        spans.append((q_start, q_end, match.group(1).decode("utf-8", errors="replace")))
+    return spans
+
+
+def _wgsl_parse_bytes(source: bytes) -> bytes:
+    """Mask ``//`` and ``/*`` inside quoted Bevy ``#import`` paths at equal byte length.
+
+    ``tree-sitter-wgsl-bevy`` has no string-literal rule, so ``//`` or ``/*``
+    inside ``#import "embedded://..."`` would otherwise open a fake comment and
+    desynchronize the parser on the rest of the line or file. Masking those two
+    bytes to spaces keeps every byte offset identical while letting tree-sitter
+    lex real comments, aliases, and identifiers after the closing quote natively.
+    """
+    if b"#import" not in source:
+        return source
+    buf = bytearray(source)
+    length = len(source)
+    pos = 0
+    changed = False
+    while pos < length:
+        if source[pos:pos + 2] == b"//":
+            nl = source.find(b"\n", pos + 2)
+            pos = length if nl == -1 else nl + 1
+            continue
+        if source[pos:pos + 2] == b"/*":
+            depth = 1
+            pos += 2
+            while pos < length and depth > 0:
+                if source[pos:pos + 2] == b"/*":
+                    depth += 1
+                    pos += 2
+                elif source[pos:pos + 2] == b"*/":
+                    depth -= 1
+                    pos += 2
+                else:
+                    pos += 1
+            continue
+        if source[pos:pos + 7] == b"#import":
+            match = WGSL_QUOTED_IMPORT_RE.match(source, pos)
+            if match is not None:
+                q_start, q_end = match.span(1)
+                idx = q_start
+                while idx < q_end - 1:
+                    if buf[idx:idx + 2] in (b"//", b"/*"):
+                        buf[idx] = 0x20
+                        buf[idx + 1] = 0x20
+                        changed = True
+                        idx += 2
+                    else:
+                        idx += 1
+                pos = match.end()
+                continue
+        pos += 1
+    return bytes(buf) if changed else source
+
+
+def _parse_source(language: str, content: bytes) -> ts.Tree:
+    """Parse ``content`` for ``language``, applying WGSL quoted-import comment masking."""
+    parse_bytes = _wgsl_parse_bytes(content) if language == "wgsl" else content
+    return get_parser(language).parse(parse_bytes)
+
+
+def _garble_wgsl_internal_specifier(specifier: str, symbols: SymbolTable) -> str:
+    """Garble a repo-internal quoted WGSL ``#import`` specifier using path tokens."""
+    scheme_match = WGSL_IMPORT_SCHEME_RE.match(specifier)
+    scheme_prefix = scheme_match.group(1) if scheme_match else ""
+    path_part = scheme_match.group(2) if scheme_match else specifier
+    slash_prefix = "/" if path_part.startswith("/") else ""
+    rest = path_part[1:] if slash_prefix else path_part
+    parts = rest.split("/")
+    garbled_parts: list[str] = []
+    for idx, part in enumerate(parts):
+        if part in ("", ".", ".."):
+            garbled_parts.append(part)
+            continue
+        ext = ""
+        stem = part
+        if idx == len(parts) - 1:
+            suffix = PurePosixPath(part).suffix
+            if suffix.lower() == ".wgsl":
+                ext = suffix
+                stem = part[: -len(suffix)]
+        if is_never_renamed(stem) or stem in symbols.language_required:
+            garbled_parts.append(f"{stem}{ext}")
+            continue
+        mapped = symbols.identifiers.get(stem)
+        if mapped is None:
+            return scheme_prefix + symbols.assign_string(path_part)
+        garbled_parts.append(f"{mapped}{ext}")
+    return scheme_prefix + slash_prefix + "/".join(garbled_parts)
+
+
+def _collect_wgsl_defs(source: bytes, root: ts.Node) -> list[Definition]:
+    """Collect WGSL definitions from the token stream rather than node types.
+
+    The grammar predates current WGSL, so ``const``, ``alias`` and other newer
+    declarations parse as error regions. Patterns that hold either way:
+    - a declaration keyword (``var`` may carry ``<address space, access>``)
+      followed by its name;
+    - ``name :`` for typed names, parameters and struct members (excluding
+      ``switch`` ``case`` selectors and ``a::b`` paths);
+    - Bevy ``#import ... as alias`` bindings and ``#define_import_path a::b``
+      module-path segments.
+    """
+    out: list[Definition] = []
+    quoted_spans = _wgsl_quoted_import_spans(source, root)
+    quoted_ranges = [(s, e) for s, e, _ in quoted_spans]
+    leaves = [
+        (leaf, text)
+        for leaf, text in _significant_leaves(source, root)
+        if not any(q_start <= leaf.start_byte < q_end for q_start, q_end in quoted_ranges)
+    ]
+    texts = [text for _, text in leaves]
+    in_case_selectors = False
+    for idx, (leaf, text) in enumerate(leaves):
+        nxt = idx + 1
+        is_double_colon_half = text == ":" and (
+            (idx > 0 and texts[idx - 1] == ":") or texts[nxt:nxt + 1] == [":"]
+        )
+        if text == "case":
+            in_case_selectors = True
+        elif (text == ":" and not is_double_colon_half) or text in ("{", "}", ";"):
+            in_case_selectors = False
+        prev_is_path_sep = (idx > 0 and texts[idx - 1] == "::") or (
+            idx > 1 and texts[idx - 2:idx] == [":", ":"]
+        )
+        if (
+            leaf.type == "identifier"
+            and not in_case_selectors
+            and not prev_is_path_sep
+            and texts[nxt:nxt + 1] == [":"]
+            and texts[nxt + 1:nxt + 2] not in ([":"], ["{"])
+        ):
+            _emit_def(out, source, leaf, "v")
+        if text == "#define_import_path":
+            line_row = leaf.start_point[0]
+            expect_ident = True
+            while nxt < len(leaves) and leaves[nxt][0].start_point[0] == line_row:
+                next_leaf, next_text = leaves[nxt]
+                if expect_ident:
+                    if next_leaf.type != "identifier":
+                        break
+                    _emit_def(out, source, next_leaf, "v")
+                    nxt += 1
+                    expect_ident = False
+                elif next_text == "::":
+                    nxt += 1
+                    expect_ident = True
+                elif (
+                    next_text == ":"
+                    and nxt + 1 < len(leaves)
+                    and leaves[nxt + 1][0].start_point[0] == line_row
+                    and texts[nxt + 1] == ":"
+                ):
+                    nxt += 2
+                    expect_ident = True
+                else:
+                    break
+            continue
+        if text == "as":
+            if nxt < len(leaves) and leaves[nxt][0].type == "identifier":
+                _emit_def(out, source, leaves[nxt][0], "v")
+            continue
+        category = WGSL_DECLARATION_CATEGORIES.get(text)
+        if category is None:
+            continue
+        if text == "var" and texts[nxt:nxt + 1] == ["<"]:
+            depth = 0
+            while nxt < len(texts):
+                depth += {"<": 1, ">": -1}.get(texts[nxt], 0)
+                nxt += 1
+                if depth == 0:
+                    break
+        if nxt < len(leaves) and leaves[nxt][0].type == "identifier":
+            _emit_def(out, source, leaves[nxt][0], category)
+    return out
+
+
+def collect_wgsl_required_names(parsed: ParsedFile) -> set[str]:
+    """Return names one WGSL file uses that the language itself defines.
+
+    These are keywords the grammar reads as identifiers, predeclared names, and
+    swizzle-shaped member names (``v.xy``), which cannot be told from struct
+    fields without types.
+    """
+    source = parsed.source.content
+    quoted_ranges = [(s, e) for s, e, _ in _wgsl_quoted_import_spans(source, parsed.tree.root_node)]
+    required: set[str] = set()
+    previous = ""
+    for leaf, text in _significant_leaves(source, parsed.tree.root_node):
+        if any(q_start <= leaf.start_byte < q_end for q_start, q_end in quoted_ranges):
+            previous = ""
+            continue
+        if leaf.type == "identifier" and (
+            text in WGSL_KEYWORDS
+            or text in WGSL_PREDECLARED
+            or (previous == "." and WGSL_SWIZZLE_RE.fullmatch(text))
+        ):
+            required.add(text)
+        previous = text
+    return required
+
+
 # ---------------------------------------------------------------------------
 # AST rewriting (garbling)
 # ---------------------------------------------------------------------------
@@ -1640,7 +2309,7 @@ def _garble_js_ts_internal_specifier(
             if suffix.lower() in JS_TS_SPECIFIER_EXTENSIONS:
                 ext = suffix
                 stem = part[: -len(suffix)]
-        if stem in CONVENTIONAL_STEMS:
+        if stem in CONVENTIONAL_STEMS or stem in symbols.language_required:
             garbled_parts.append(f"{stem}{ext}")
             continue
         mapped = symbols.identifiers.get(stem)
@@ -1742,6 +2411,14 @@ def _garble_source(
     source = parsed.source.content
     language = parsed.source.language
     edits: list[tuple[int, int, bytes]] = []
+    wgsl_ident_edit_starts: set[int] = set()
+    wgsl_quoted_ranges: list[tuple[int, int]] = []
+    if language == "wgsl":
+        for q_start, q_end, spec in _wgsl_quoted_import_spans(source, parsed.tree.root_node):
+            wgsl_quoted_ranges.append((q_start, q_end))
+            if internal.is_internal_wgsl_specifier(spec):
+                rewritten = _garble_wgsl_internal_specifier(spec, symbols)
+                edits.append((q_start, q_end, rewritten.encode("utf-8")))
 
     def replace_literal_span(
         start: int,
@@ -1915,7 +2592,13 @@ def _garble_source(
             return rust_string_steps(node)
 
         if ntype in IDENT_NODE_TYPES:
+            if language == "wgsl" and any(
+                q_start <= node.start_byte < q_end for q_start, q_end in wgsl_quoted_ranges
+            ):
+                return ()
             raw = _node_text(source, node)
+            if language == "wgsl" and _is_wgsl_f16_suffix(source, node, raw):
+                return ()
             if language in JS_TS_LANGUAGES:
                 if ntype == "identifier" and _is_intrinsic_jsx_tag_name(node, raw):
                     return ()
@@ -1937,6 +2620,8 @@ def _garble_source(
             if token is not None:
                 replacement = _format_ident_replacement(node, raw, token).encode("utf-8")
                 edits.append((node.start_byte, node.end_byte, replacement))
+                if language == "wgsl":
+                    wgsl_ident_edit_starts.add(node.start_byte)
             return ()
 
         return node.children
@@ -1955,11 +2640,18 @@ def _garble_source(
     edits.sort(key=lambda item: (item[0], item[1]))
     chunks: list[bytes] = []
     pos = 0
+    out_pos = 0
+    wgsl_ident_out_spans: set[tuple[int, int]] = set()
     for start, end, replacement in edits:
         if start < pos:
             continue
-        chunks.append(source[pos:start])
+        gap = source[pos:start]
+        chunks.append(gap)
+        out_pos += len(gap)
+        if start in wgsl_ident_edit_starts:
+            wgsl_ident_out_spans.add((out_pos, out_pos + len(replacement)))
         chunks.append(replacement)
+        out_pos += len(replacement)
         pos = end
     chunks.append(source[pos:])
     garbled = b"".join(chunks)
@@ -1977,8 +2669,17 @@ def _garble_source(
         source.count(b"\n") == garbled.count(b"\n")
         and orig_lines == len(garbled.splitlines())
     )
-    reparse = get_parser(language).parse(garbled)
+    reparse = _parse_source(language, garbled)
     syntax_bug = (not parsed.had_parse_error) and reparse.root_node.has_error
+    if language == "wgsl" and wgsl_ident_out_spans:
+        # Most real shaders already parse with errors under this grammar, so verify
+        # that every rewritten identifier span still reparses as an identifier leaf.
+        after_ident_spans = {
+            (leaf.start_byte, leaf.end_byte)
+            for leaf, _ in _significant_leaves(garbled, reparse.root_node)
+            if leaf.type == "identifier"
+        }
+        syntax_bug = syntax_bug or not wgsl_ident_out_spans.issubset(after_ident_spans)
     return garbled, (syntax_bug or not line_ok)
 
 
@@ -2271,7 +2972,7 @@ def _parse_files(files: dict[str, SourceFile]) -> dict[str, ParsedFile]:
     parsed: dict[str, ParsedFile] = {}
     for rel_path in sorted(files):
         src = files[rel_path]
-        tree = get_parser(src.language).parse(src.content)
+        tree = _parse_source(src.language, src.content)
         parsed[rel_path] = ParsedFile(
             source=src,
             tree=tree,
@@ -2325,6 +3026,7 @@ def run_garble(
     strong_categories: dict[str, str] = {}
     project_defined: set[str] = set()
     kept_path_components: set[str] = set()
+    language_required: set[str] = set()
 
     for role, rel_path, parsed in ordered_entries:
         if parsed.had_parse_error:
@@ -2332,6 +3034,8 @@ def run_garble(
         try:
             idents = collect_all_identifiers(parsed)
             defs = collect_definitions(parsed, internal)
+            if parsed.source.language == "wgsl":
+                language_required |= collect_wgsl_required_names(parsed)
         except Exception as exc:  # noqa: BLE001 - one bad file must not kill the run
             print(f"warning: could not scan {role} file: {type(exc).__name__}", file=sys.stderr)
             failed_entries.add((role, rel_path))
@@ -2349,8 +3053,10 @@ def run_garble(
             else:
                 project_defined.add(comp)
 
+    # Renaming is by name across languages, so a WGSL built-in in use stays everywhere.
+    project_defined -= language_required
     kept_names = (all_seen_idents - project_defined) | kept_path_components
-    symbols = SymbolTable(kept_names)
+    symbols = SymbolTable(kept_names, language_required)
 
     # Allocate identifier tokens in scan order using each name's resolved category.
     for rel_path, defs in file_defs:
