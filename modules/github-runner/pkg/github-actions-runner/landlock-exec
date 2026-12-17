@@ -31,6 +31,7 @@ AUDIT_ARCH_X86_64 = 0xC000003E
 X32_SYSCALL_BIT = 0x40000000
 
 LANDLOCK_CREATE_RULESET_VERSION = 1
+LANDLOCK_ACCESS_FS_REFER = 1 << 13
 LANDLOCK_ACCESS_FS_RESOLVE_UNIX = 1 << 16
 LANDLOCK_ACCESS_NET_BIND_TCP = 1 << 0
 LANDLOCK_ACCESS_NET_CONNECT_TCP = 1 << 1
@@ -160,7 +161,7 @@ def main(argv):
     if abi < MINIMUM_ABI:
         sys.exit(f"landlock-exec: the kernel offers Landlock ABI {abi}, {MINIMUM_ABI} or newer is needed")
     attr = RulesetAttr(
-        LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
+        LANDLOCK_ACCESS_FS_REFER | LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
         LANDLOCK_ACCESS_NET_BIND_TCP
         | LANDLOCK_ACCESS_NET_CONNECT_TCP
         | LANDLOCK_ACCESS_NET_BIND_UDP
@@ -181,15 +182,23 @@ def main(argv):
         add_port(LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP, port)
     # Port 0 stands for the ephemeral range (bind to port 0, or a datagram's implicit bind).
     add_port(LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_BIND_UDP, 0)
+
+    def add_path(access, directory):
+        parent = os.open(directory, os.O_PATH | os.O_CLOEXEC)
+        # struct landlock_path_beneath_attr is packed: u64 allowed_access, s32 parent_fd.
+        rule = ctypes.create_string_buffer(struct.pack("=Qi", access, parent), 12)
+        check(libc.syscall(SYS_LANDLOCK_ADD_RULE, ctypes.c_int(fd), ctypes.c_int(LANDLOCK_RULE_PATH_BENEATH), rule, ctypes.c_uint32(0)), f"allow access beneath {directory}")
+        os.close(parent)
+
+    # Landlock refuses every rename or link across directories unless REFER is granted,
+    # which breaks uv, cargo and git. It still refuses any move that would give a file more
+    # rights, so nothing can be moved into the socket directories below.
+    add_path(LANDLOCK_ACCESS_FS_REFER, "/")
     for directory in filter(None, options["--unix"].split(",")):
         try:
-            parent = os.open(directory, os.O_PATH | os.O_CLOEXEC)
+            add_path(LANDLOCK_ACCESS_FS_RESOLVE_UNIX, directory)
         except FileNotFoundError:
             continue  # nothing there to connect to
-        # struct landlock_path_beneath_attr is packed: u64 allowed_access, s32 parent_fd.
-        rule = ctypes.create_string_buffer(struct.pack("=Qi", LANDLOCK_ACCESS_FS_RESOLVE_UNIX, parent), 12)
-        check(libc.syscall(SYS_LANDLOCK_ADD_RULE, ctypes.c_int(fd), ctypes.c_int(LANDLOCK_RULE_PATH_BENEATH), rule, ctypes.c_uint32(0)), f"allow unix sockets beneath {directory}")
-        os.close(parent)
     check(libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "no_new_privs")
     check(libc.syscall(SYS_LANDLOCK_RESTRICT_SELF, ctypes.c_int(fd), ctypes.c_uint32(0)), "restrict self")
     os.close(fd)
