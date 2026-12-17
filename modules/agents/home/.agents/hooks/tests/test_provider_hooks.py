@@ -6,6 +6,7 @@ to a logging hook, including from sessions T3 Code started.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import shutil
@@ -19,11 +20,14 @@ from unittest.mock import patch
 
 ROOT = Path(os.path.abspath(__file__)).parents[2]
 sys.path.insert(0, str(ROOT / "hooks"))
+import behavior
 import model_guard
 import native
 import register
 
 needs_rtk = unittest.skipUnless(shutil.which("rtk"), "rtk is not installed")
+needs_engine = unittest.skipUnless(behavior.impeccable_engine(ROOT / "skills" / "impeccable"),
+                                   "the impeccable engine is not installed")
 
 DENY = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                "permissionDecisionReason": "fixture reason"}}
@@ -54,15 +58,20 @@ def _seed_rates(home: Path) -> None:
 
 
 def grok(tool: str, tool_input: dict, event: str = "PreToolUse", **extra) -> dict:
-    snake = {"PreToolUse": "pre_tool_use", "PostToolUse": "post_tool_use"}[event]
-    return {"hookEventName": snake, "hook_event_name": event, "sessionId": "s", "session_id": "s",
-            "cwd": "/tmp", "permissionMode": "bypassPermissions", "toolName": tool, "tool_name": tool,
-            "toolInput": tool_input, "tool_input": tool_input, "toolInputTruncated": False, **extra}
+    snake = {"PreToolUse": "pre_tool_use", "PostToolUse": "post_tool_use", "Stop": "stop"}[event]
+    payload = {"hookEventName": snake, "hook_event_name": event, "sessionId": "s", "session_id": "s",
+               "cwd": "/tmp", "permissionMode": "bypassPermissions", **extra}
+    if event != "Stop":
+        payload.update(toolName=tool, tool_name=tool, toolInput=tool_input, tool_input=tool_input,
+                       toolInputTruncated=False)
+    return payload
 
 
-def antigravity(name: str, args: dict, event: str = "PreToolUse") -> dict:
-    return {"conversationId": "c", "cwd": "/tmp", "hookEventName": event, "modelName": "gemini-4-neon-high",
-            "workspacePaths": ["/tmp"], "stepIdx": 2, "toolCall": {"id": "call_1", "name": name, "args": args}}
+def antigravity(name: str, args: dict, event: str = "PreToolUse", **extra) -> dict:
+    payload = {"conversationId": "c", "cwd": "/tmp", "hookEventName": event, "modelName": "gemini-4-neon-high",
+               "workspacePaths": ["/tmp"], "stepIdx": 2,
+               "toolCall": {"id": "call_1", "name": name, "args": args}, **extra}
+    return payload
 
 
 class GrokTests(unittest.TestCase):
@@ -223,6 +232,137 @@ class GrokTests(unittest.TestCase):
             specific = out["hookSpecificOutput"]
             self.assertEqual(specific["updatedInput"]["command"], "rtk git status")
             self.assertEqual(specific["additionalContext"], "[Budget fixture]")
+
+    def test_grok_edit_tools_reach_design_hook_without_mutating_caller_payload(self):
+        feedback = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "fix contrast"}}
+        with tempfile.TemporaryDirectory(prefix="grok-design-") as td:
+            with patch.object(native, "ROOT", Path(td)), \
+                 patch.object(behavior, "design_hook", return_value=feedback) as design:
+                for tool, tool_input, expected_tool, expected_key, expected_val in (
+                    ("search_replace", {"file_path": "/tmp/a.html", "old_string": "a", "new_string": "b"},
+                     "Edit", "file_path", "/tmp/a.html"),
+                    ("search_replace", {"filePath": "/tmp/camel.html"}, "Edit", "file_path", "/tmp/camel.html"),
+                    ("hashline_edit", {"file_path": "/tmp/h.css", "edits": []}, "Edit", "file_path", "/tmp/h.css"),
+                    ("write", {"file_path": "/tmp/w.tsx", "content": "<div/>"}, "Write", "file_path", "/tmp/w.tsx"),
+                    ("apply_patch", {"patch": "*** Begin Patch\n*** Update File: a.html\n*** End Patch"},
+                     "apply_patch", "command", "*** Begin Patch\n*** Update File: a.html\n*** End Patch"),
+                ):
+                    with self.subTest(tool=tool, tool_input=tool_input):
+                        original_input = dict(tool_input)
+                        payload = grok(tool, tool_input, "PostToolUse")
+                        self.assertEqual(native.dispatch("grok", payload), feedback)
+                        self.assertEqual(tool_input, original_input)
+                        provider_arg, shaped_arg, _ = design.call_args.args
+                        self.assertEqual(provider_arg, "grok")
+                        self.assertEqual(shaped_arg["tool_name"], expected_tool)
+                        self.assertEqual(shaped_arg["toolName"], tool)
+                        self.assertEqual(shaped_arg["tool_input"][expected_key], expected_val)
+
+                # Empty tool_name and null tool_input fall back cleanly to camelCase toolName / toolInput.
+                camel_only = {"hookEventName": "post_tool_use", "sessionId": "s", "cwd": "/tmp",
+                              "tool_name": "", "toolName": "search_replace",
+                              "tool_input": None, "toolInput": {"filePath": "/tmp/empty-snake.html"}}
+                self.assertEqual(native.dispatch("grok", camel_only), feedback)
+                self.assertEqual((design.call_args.args[1]["tool_name"], design.call_args.args[1]["tool_input"]["file_path"]),
+                                 ("Edit", "/tmp/empty-snake.html"))
+                deleg = native.canonical("grok", {"hookEventName": "pre_tool_use", "tool_name": "spawn_subagent",
+                                                  "tool_input": None, "toolInput": {"prompt": "hi", "model": "fable"}})
+                self.assertEqual((deleg["tool_name"], deleg["tool_input"]["model"]), ("Task", "fable"))
+
+                # Failed edit calls are skipped (both camelCase and snake_case error flags).
+                design.reset_mock()
+                self.assertEqual(native.dispatch("grok", grok("search_replace", {"file_path": "/tmp/a.html"},
+                                                              "PostToolUse", error="no match")), {})
+                self.assertEqual(native.dispatch("grok", grok("search_replace", {"file_path": "/tmp/a.html"},
+                                                              "PostToolUse", isError=True)), {})
+                self.assertEqual(native.dispatch("grok", grok("search_replace", {"file_path": "/tmp/a.html"},
+                                                              "PostToolUse", is_error=True)), {})
+                design.assert_not_called()
+
+            # Marker write failure must not suppress design feedback.
+            with patch.object(native, "ROOT", Path(td)), \
+                 patch.object(behavior, "record_marker", side_effect=OSError("ro")), \
+                 patch.object(behavior, "design_hook", return_value=feedback):
+                self.assertEqual(native.dispatch("grok", grok("search_replace", {"file_path": "/tmp/a.html"},
+                                                              "PostToolUse")), feedback)
+
+    def test_grok_stop_filters_shutdown_and_subagents_and_maps_stop_hook_active(self):
+        feedback = {"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "deep finding"}}
+        with tempfile.TemporaryDirectory(prefix="grok-stop-") as td:
+            with patch.object(native, "ROOT", Path(td)), \
+                 patch.object(behavior, "design_hook", return_value=feedback) as design:
+                # Observe-only shutdown stop and subagent stops (camelCase and snake_case) are skipped.
+                self.assertEqual(native.dispatch("grok", grok("", {}, "Stop", reason="shutdown", stopHookActive=False)), {})
+                self.assertEqual(native.dispatch("grok", grok("", {}, "Stop", reason="end_turn", subagentType="explore")), {})
+                self.assertEqual(native.dispatch("grok", grok("", {}, "Stop", reason="end_turn", subagent_type="explore")), {})
+                design.assert_not_called()
+
+                # Normal end_turn stop passes stop_hook_active=False and returns engine feedback verbatim.
+                end_turn = grok("", {}, "Stop", reason="end_turn", stopHookActive=False)
+                self.assertEqual(native.dispatch("grok", end_turn), feedback)
+                self.assertIs(design.call_args.args[1]["stop_hook_active"], False)
+                # Claude adapter ignores Grok Stop payloads (no double-firing through Claude compat).
+                self.assertEqual(native.dispatch("claude", end_turn), {})
+
+                # Continuation stop maps stopHookActive=True -> stop_hook_active=True and suppresses any block/context output.
+                cont = grok("", {}, "Stop", reason="end_turn", stopHookActive=True)
+                self.assertEqual(native.dispatch("grok", cont), {})
+                self.assertIs(design.call_args.args[1]["stop_hook_active"], True)
+
+            # Engine failure during continuation stop returns {} instead of a fallback systemMessage.
+            with patch.object(native, "ROOT", Path(td)), \
+                 patch.object(behavior, "design_hook", side_effect=OSError("boom")):
+                self.assertEqual(native.dispatch("grok", grok("", {}, "Stop", reason="end_turn", stopHookActive=True)), {})
+                err = native.dispatch("grok", grok("", {}, "Stop", reason="end_turn", stopHookActive=False))
+                self.assertIn("systemMessage", err)
+
+    @needs_engine
+    def test_real_engine_grok_edits_apply_patch_and_stop_deep_pass(self):
+        with tempfile.TemporaryDirectory(prefix="grok-engine-") as td:
+            root = Path(td)
+            fake_root = root / "agents"
+            fake_root.mkdir()
+            (fake_root / "skills").symlink_to(ROOT / "skills", target_is_directory=True)
+            page = root / "page.html"
+            page.write_text(
+                '<!doctype html><html><head><style>'
+                'body { font-family: "Inter", sans-serif; }'
+                'h1 { background: linear-gradient(red, blue); background-clip: text; color: transparent; }'
+                '</style></head><body><h1>Hello</h1></body></html>\n',
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"HOME": td}), patch.object(native, "ROOT", fake_root):
+                # search_replace triggers immediate gradient-text finding.
+                ptu = native.dispatch("grok", grok(
+                    "search_replace", {"file_path": "page.html", "old_string": "a", "new_string": "b"},
+                    "PostToolUse", cwd=td, session_id="grok-e2e", sessionId="grok-e2e",
+                ))
+                self.assertIn("gradient-text", ptu["hookSpecificOutput"]["additionalContext"])
+                # shutdown Stop is skipped and does not consume the deep pass.
+                self.assertEqual(native.dispatch("grok", grok(
+                    "", {}, "Stop", cwd=td, session_id="grok-e2e", sessionId="grok-e2e",
+                    reason="shutdown", stopHookActive=False,
+                )), {})
+                # end_turn Stop runs the deep pass and surfaces overused-font (not duplicate gradient-text).
+                stop = native.dispatch("grok", grok(
+                    "", {}, "Stop", cwd=td, session_id="grok-e2e", sessionId="grok-e2e",
+                    reason="end_turn", stopHookActive=False,
+                ))
+                self.assertIn("overused-font", stop["hookSpecificOutput"]["additionalContext"])
+                self.assertNotIn("gradient-text", stop["hookSpecificOutput"]["additionalContext"])
+                # stopHookActive=True stops cleanly with no repeat loop.
+                again = native.dispatch("grok", grok(
+                    "", {}, "Stop", cwd=td, session_id="grok-e2e", sessionId="grok-e2e",
+                    reason="end_turn", stopHookActive=True,
+                ))
+                self.assertEqual(again, {})
+                # Grok apply_patch sends `patch` (normalized to `command` for impeccable).
+                patched = native.dispatch("grok", grok(
+                    "apply_patch",
+                    {"patch": f"*** Begin Patch\n*** Update File: {page}\n@@\n+x\n*** End Patch"},
+                    "PostToolUse", cwd=td, session_id="grok-patch-e2e", sessionId="grok-patch-e2e",
+                ))
+                self.assertIn("gradient-text", patched["hookSpecificOutput"]["additionalContext"])
 
 
 class AntigravityTests(unittest.TestCase):
@@ -391,6 +531,254 @@ class AntigravityTests(unittest.TestCase):
                 self.assertEqual(denied_cont["decision"], "deny")
                 self.assertIn("[extend-review:", denied_cont["reason"])
 
+    def test_antigravity_edit_post_tool_use_queues_silently_and_delivers_on_pre_invocation(self):
+        finding = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "[impeccable@1] Fix contrast"}}
+        with tempfile.TemporaryDirectory(prefix="agy-design-") as td:
+            root = Path(td)
+            previous_umask = os.umask(0o000)
+            try:
+                with patch.object(native, "ROOT", root), \
+                     patch.object(native, "budget", None), \
+                     patch.object(behavior, "design_hook", return_value=finding) as design:
+                    # edit_file with empty cwd falls back to workspacePaths[0] and maps Path -> file_path.
+                    edit_payload = antigravity("edit_file", {"Path": "/ws/view.html"}, "PostToolUse",
+                                               conversationId="conv-1", cwd="", workspacePaths=["/ws"])
+                    self.assertEqual(native.dispatch("antigravity", edit_payload), {})
+                    seen = design.call_args.args[1]
+                    self.assertEqual((seen["tool_name"], seen["tool_input"]["file_path"], seen["cwd"]),
+                                     ("Edit", "/ws/view.html", "/ws"))
+
+                    # write_file with error is skipped.
+                    design.reset_mock()
+                    err_payload = antigravity("write_file", {"Path": "/ws/b.html"}, "PostToolUse",
+                                              conversationId="conv-1", error="disk full")
+                    self.assertEqual(native.dispatch("antigravity", err_payload), {})
+                    design.assert_not_called()
+
+                    # Missing conversationId does not write a shared queue file.
+                    no_conv = antigravity("write_file", {"Path": "/ws/c.html"}, "PostToolUse", conversationId="")
+                    self.assertEqual(native.dispatch("antigravity", no_conv), {})
+
+                    # Verify private queue permissions even under permissive umask 0000.
+                    qdir, qfile = native._antigravity_design_paths("conv-1")
+                    self.assertEqual(qdir.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(qfile.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual((qdir / "queue.lock").stat().st_mode & 0o777, 0o600)
+
+                    # Stale sibling queue file is pruned on next enqueue, while queue.lock stays intact.
+                    stale = qdir / "stale-old-session.json"
+                    stale.write_text('{"version": 1, "items": []}', encoding="utf-8")
+                    os.utime(stale, (1.0, 1.0))
+                    os.utime(qdir / "queue.lock", (1.0, 1.0))
+                    with patch.object(behavior, "design_hook", return_value={
+                        "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "[impeccable@1] Fix spacing"}
+                    }):
+                        self.assertEqual(native.dispatch("antigravity", antigravity(
+                            "write_file", {"Path": "/ws/d.html"}, "PostToolUse", conversationId="conv-1")), {})
+                    self.assertFalse(stale.exists())
+                    self.assertTrue((qdir / "queue.lock").is_file())
+
+                    # PreInvocation drains and merges queued findings into one systemMessage step, then is silent.
+                    pre_inv = {"conversationId": "conv-1", "cwd": "/ws", "hookEventName": "PreInvocation"}
+                    delivered = native.dispatch("antigravity", pre_inv)
+                    self.assertEqual(len(delivered["injectSteps"]), 1)
+                    msg = delivered["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertIn("Fix contrast", msg)
+                    self.assertIn("Fix spacing", msg)
+                    self.assertEqual(native.dispatch("antigravity", pre_inv), {})
+
+                    # Corrupt queue JSON recovers cleanly without raising.
+                    qfile.write_text("{truncated", encoding="utf-8")
+                    self.assertEqual(native.dispatch("antigravity", pre_inv), {})
+                    self.assertFalse(qfile.exists())
+
+                    # Infrastructure systemMessage error on PostToolUse is NOT enqueued.
+                    with patch.object(behavior, "design_hook", return_value={"systemMessage": "engine missing"}):
+                        self.assertEqual(native.dispatch("antigravity", antigravity(
+                            "edit_file", {"Path": "/ws/a.py"}, "PostToolUse", conversationId="conv-1")), {})
+                    self.assertEqual(native.dispatch("antigravity", pre_inv), {})
+
+                    # Deduplication, item cap (16 newest), and byte-size cap (32 KiB) keep the queue bounded.
+                    for idx in range(20):
+                        native._enqueue_antigravity_design("conv-cap", f"finding-{idx}")
+                        native._enqueue_antigravity_design("conv-cap", f"finding-{idx}")
+                    drained = native._drain_antigravity_design("conv-cap")
+                    self.assertEqual(len(drained), native.ANTIGRAVITY_DESIGN_MAX_ITEMS)
+                    self.assertEqual(drained[0]["text"], "finding-4")
+                    self.assertEqual(drained[-1]["text"], "finding-19")
+
+                    for idx in range(4):
+                        native._enqueue_antigravity_design("conv-bytes", f"{idx}:" + ("x" * 12_000))
+                    drained_bytes = native._drain_antigravity_design("conv-bytes")
+                    self.assertEqual(len(drained_bytes), 2)
+                    self.assertTrue(drained_bytes[0]["text"].startswith("2:"))
+                    self.assertTrue(drained_bytes[1]["text"].startswith("3:"))
+
+                    # Lock TimeoutError degrades gracefully in both PostToolUse and PreInvocation.
+                    with patch.object(native, "_antigravity_design_lock", side_effect=TimeoutError("busy")):
+                        self.assertEqual(native.dispatch("antigravity", antigravity(
+                            "edit_file", {"Path": "/ws/view.html"}, "PostToolUse", conversationId="conv-1")), {})
+                        qfile.write_text('{"version": 1, "items": [{"kind": "finding", "text": "x"}]}', encoding="utf-8")
+                        self.assertEqual(native.dispatch("antigravity", pre_inv), {})
+                    qfile.unlink(missing_ok=True)
+
+                    # Symlinks at the queue file, queue.lock, or antigravity-design directory are refused.
+                    target_file = root / "outside.json"
+                    target_file.write_text("UNTOUCHED", encoding="utf-8")
+                    _, sym_qfile = native._antigravity_design_paths("conv-sym-file")
+                    sym_qfile.symlink_to(target_file)
+                    native._enqueue_antigravity_design("conv-sym-file", "should not write")
+                    self.assertEqual(native._drain_antigravity_design("conv-sym-file"), [])
+                    self.assertEqual(target_file.read_text(encoding="utf-8"), "UNTOUCHED")
+                    sym_qfile.unlink()
+
+                    sym_lock_root = root / "sym-lock-root"
+                    (sym_lock_root / "hooks/state/antigravity-design").mkdir(parents=True)
+                    (sym_lock_root / "hooks/state/antigravity-design/queue.lock").symlink_to(target_file)
+                    with patch.object(native, "ROOT", sym_lock_root):
+                        with self.assertRaises(OSError):
+                            native._enqueue_antigravity_design("conv-sym-lock", "blocked")
+
+                    sym_dir_root = root / "sym-dir-root"
+                    (sym_dir_root / "hooks/state").mkdir(parents=True)
+                    outside_dir = root / "outside-dir"
+                    outside_dir.mkdir(mode=0o755)
+                    (sym_dir_root / "hooks/state/antigravity-design").symlink_to(outside_dir)
+                    with patch.object(native, "ROOT", sym_dir_root):
+                        with self.assertRaises(OSError):
+                            native._enqueue_antigravity_design("conv-sym-dir", "blocked")
+                    self.assertEqual(outside_dir.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(list(outside_dir.iterdir()), [])
+            finally:
+                os.umask(previous_umask)
+
+    def test_parallel_antigravity_post_tool_use_edits_do_not_drop_findings(self):
+        with tempfile.TemporaryDirectory(prefix="agy-parallel-") as td:
+            root = Path(td)
+            with patch.object(native, "ROOT", root):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                    list(pool.map(lambda i: native._enqueue_antigravity_design("conv-par", f"issue-{i}"), range(12)))
+                drained = native._drain_antigravity_design("conv-par")
+            self.assertEqual({item["text"] for item in drained}, {f"issue-{i}" for i in range(12)})
+
+    def test_antigravity_stop_continues_only_on_actionable_findings_and_clears_stale_queue(self):
+        with tempfile.TemporaryDirectory(prefix="agy-stop-") as td:
+            root = Path(td)
+            with patch.object(native, "ROOT", root), patch.object(native, "budget", None):
+                # Abnormal Stop (USER_CANCELED, ERROR, error field) returns {} AND clears stale queue.
+                for extra in ({"terminationReason": "USER_CANCELED"},
+                              {"terminationReason": "MAX_INVOCATIONS"},
+                              {"terminationReason": "NO_TOOL_CALL", "error": "network error"}):
+                    native._enqueue_antigravity_design("conv-abort", "[impeccable@1] stale finding")
+                    with patch.object(behavior, "design_hook") as design:
+                        self.assertEqual(native.dispatch("antigravity", {
+                            "conversationId": "conv-abort", "cwd": "/tmp", "hookEventName": "Stop", **extra,
+                        }), {})
+                        design.assert_not_called()
+                    self.assertEqual(native._drain_antigravity_design("conv-abort"), [])
+
+                # Normal Stop extracts findings from either hookSpecificOutput.additionalContext or decision=block/reason.
+                for engine_reply, expected in (
+                    ({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "deep ctx"}}, "deep ctx"),
+                    ({"decision": "block", "reason": "blocked reason"}, "blocked reason"),
+                ):
+                    with patch.object(behavior, "design_hook", return_value=engine_reply):
+                        out = native.dispatch("antigravity", {
+                            "conversationId": "conv-s", "cwd": "/tmp", "hookEventName": "Stop",
+                            "terminationReason": "NO_TOOL_CALL", "continuationActive": False,
+                        })
+                    self.assertEqual(out, {"decision": "continue", "reason": expected})
+
+                # continuationActive=True never returns decision: continue and clears any pending queue.
+                native._enqueue_antigravity_design("conv-loop", "[impeccable@1] pending")
+                with patch.object(behavior, "design_hook", return_value={
+                    "hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": "should not loop"}
+                }) as design:
+                    self.assertEqual(native.dispatch("antigravity", {
+                        "conversationId": "conv-loop", "cwd": "/tmp", "hookEventName": "Stop",
+                        "terminationReason": "NO_TOOL_CALL", "continuationActive": True,
+                    }), {})
+                    self.assertIs(design.call_args.args[1]["stop_hook_active"], True)
+                self.assertEqual(native._drain_antigravity_design("conv-loop"), [])
+
+                # Clean-file ack queued on PostToolUse never triggers Stop decision: continue,
+                # nor does an infrastructure error on Stop.
+                native._enqueue_antigravity_design("conv-ack", f"[impeccable@1] {native.ANTIGRAVITY_DESIGN_CLEAN_ACK}")
+                with patch.object(behavior, "design_hook", side_effect=OSError("unavailable")):
+                    self.assertEqual(native.dispatch("antigravity", {
+                        "conversationId": "conv-ack", "cwd": "/tmp", "hookEventName": "Stop",
+                        "terminationReason": "NO_TOOL_CALL", "continuationActive": False,
+                    }), {})
+
+                # Still-pending actionable finding on Stop triggers decision: continue even if Stop engine is empty.
+                native._enqueue_antigravity_design("conv-pend", "[impeccable@1] pending finding")
+                with patch.object(behavior, "design_hook", return_value={}):
+                    self.assertEqual(native.dispatch("antigravity", {
+                        "conversationId": "conv-pend", "cwd": "/tmp", "hookEventName": "Stop",
+                        "terminationReason": "NO_TOOL_CALL", "continuationActive": False,
+                    }), {"decision": "continue", "reason": "[impeccable@1] pending finding"})
+
+    @needs_engine
+    def test_real_engine_antigravity_edit_pre_invocation_stop_and_cli_silence(self):
+        with tempfile.TemporaryDirectory(prefix="agy-engine-") as td:
+            root = Path(td)
+            fake_root = root / "agents"
+            fake_root.mkdir()
+            (fake_root / "skills").symlink_to(ROOT / "skills", target_is_directory=True)
+            page = root / "page.html"
+            page.write_text(
+                '<!doctype html><html><head><style>'
+                'body { font-family: "Inter", sans-serif; }'
+                'h1 { background: linear-gradient(red, blue); background-clip: text; color: transparent; }'
+                '</style></head><body><h1>Hello</h1></body></html>\n',
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"HOME": td}), \
+                 patch.object(native, "ROOT", fake_root), \
+                 patch.object(native, "budget", None):
+                # PostToolUse returns {} (no overwriteResult) and queues immediate gradient-text finding.
+                ptu = native.dispatch("antigravity", antigravity(
+                    "edit_file", {"Path": str(page)}, "PostToolUse", conversationId="agy-e2e", cwd=td,
+                ))
+                self.assertEqual(ptu, {})
+                # PreInvocation delivers the queued finding once.
+                pre = native.dispatch("antigravity", {
+                    "conversationId": "agy-e2e", "cwd": td, "hookEventName": "PreInvocation",
+                })
+                self.assertIn("gradient-text", pre["injectSteps"][0]["systemMessage"]["systemMessage"])
+                self.assertEqual(native.dispatch("antigravity", {
+                    "conversationId": "agy-e2e", "cwd": td, "hookEventName": "PreInvocation",
+                }), {})
+                # Stop runs the deep pass and emits decision: continue with overused-font.
+                stop = native.dispatch("antigravity", {
+                    "conversationId": "agy-e2e", "cwd": td, "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL", "continuationActive": False,
+                })
+                self.assertEqual(stop["decision"], "continue")
+                self.assertIn("overused-font", stop["reason"])
+                self.assertNotIn("gradient-text", stop["reason"])
+                # Continuation Stop returns {} cleanly.
+                self.assertEqual(native.dispatch("antigravity", {
+                    "conversationId": "agy-e2e", "cwd": td, "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL", "continuationActive": True,
+                }), {})
+
+            # Subprocess CLI emits empty stdout on PostToolUse and clean Stop (isolated root copy).
+            stage = root / "stage"
+            (stage / "hooks").mkdir(parents=True)
+            for name in ("native.py", "behavior.py", "model_guard.py", "tmp_guard.py", "vcs_guard.py", "fix_route.py"):
+                shutil.copy2(ROOT / "hooks" / name, stage / "hooks" / name)
+            cli_env = {**os.environ, "HOME": td, "IMPECCABLE_BIN": str(behavior.impeccable_engine(ROOT / "skills/impeccable"))}
+            for cli_payload in (
+                antigravity("edit_file", {"Path": str(page)}, "PostToolUse", conversationId="agy-cli", cwd=td),
+                {"conversationId": "agy-cli", "cwd": td, "hookEventName": "Stop",
+                 "terminationReason": "NO_TOOL_CALL", "continuationActive": True},
+            ):
+                res = subprocess.run([sys.executable, "-I", "-B", str(stage / "hooks/native.py"), "antigravity"],
+                                     check=False, input=json.dumps(cli_payload), capture_output=True, text=True,
+                                     timeout=10, env=cli_env)
+                self.assertEqual((res.returncode, res.stdout), (0, ""))
+
 
 class RegistrationTests(unittest.TestCase):
     def setUp(self):
@@ -407,7 +795,11 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual([group["matcher"] for group in hooks["PreToolUse"]], ["*"])
         self.assertEqual(hooks["PreToolUse"][0]["hooks"][0]["timeout"], 20)
         self.assertTrue(hooks["PreToolUse"][0]["hooks"][0]["command"].endswith(" grok || true"))
-        self.assertEqual(hooks["PostToolUse"][0]["matcher"], register.GROK_SHELL)
+        self.assertEqual([group["matcher"] for group in hooks["PostToolUse"]],
+                         [register.GROK_SHELL, register.GROK_EDITS])
+        self.assertEqual(len(hooks["Stop"]), 1)
+        self.assertNotIn("matcher", hooks["Stop"][0])
+        self.assertEqual(hooks["Stop"][0]["hooks"][0]["timeout"], 30)
         self.assertEqual(register.synchronize(self.home), [])
         path.write_text(json.dumps({"hooks": {}}))
         with self.assertRaisesRegex(ValueError, "drift"):
@@ -554,8 +946,12 @@ class RegistrationTests(unittest.TestCase):
             "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_t3_thread_transfer",
             "mcp_t3-code_tool_call", "mcp_t3-code_preview_open", "mcp_t3-code_preview_navigate",
         ])
+        self.assertEqual([group["matcher"] for group in entry["PostToolUse"]], ["edit_file", "write_file"])
+        self.assertTrue(all(group["hooks"][0]["timeout"] == 10 for group in entry["PostToolUse"]))
         self.assertTrue(entry["SessionStart"][0]["command"].endswith(" antigravity || true"))
         self.assertTrue(entry["PreInvocation"][0]["command"].endswith(" antigravity || true"))
+        self.assertTrue(entry["Stop"][0]["command"].endswith(" antigravity || true"))
+        self.assertEqual(entry["Stop"][0]["timeout"], 30)
         self.assertEqual(register.synchronize(self.home), [])
 
     def test_antigravity_command_passes_through_when_the_hook_script_is_missing(self):

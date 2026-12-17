@@ -370,8 +370,87 @@ def load_tomlkit():
     return tomlkit
 
 
-def render_grok(text: str, current: dict, servers: dict, compat: dict) -> str:
-    """Edit only the owned [mcp_servers.<name>] tables and compat.claude cells.
+def _plugin_overrides(registry: dict, key: str) -> dict[str, bool]:
+    plugins = registry.get(key, {})
+    if not isinstance(plugins, dict) or any(
+        not isinstance(name, str) or not name or name != name.strip() or not isinstance(value, bool)
+        for name, value in plugins.items()
+    ):
+        raise SyncError(f"{key} must map non-empty plugin names to booleans")
+    return plugins
+
+
+def _plan_grok_plugins(
+    current_table: dict,
+    desired_overrides: dict[str, bool],
+    managed_names: set[str],
+) -> dict:
+    """Compute the target Grok [plugins] table without reordering untouched list entries."""
+    next_table = dict(current_table)
+    old_enabled = list(current_table.get("enabled", []))
+    old_disabled = list(current_table.get("disabled", []))
+    new_enabled = [
+        item for item in old_enabled
+        if item not in managed_names or desired_overrides.get(item) is True
+    ]
+    new_disabled = [
+        item for item in old_disabled
+        if item not in managed_names or desired_overrides.get(item) is False
+    ]
+    for name, enabled_flag in sorted(desired_overrides.items()):
+        if enabled_flag and name not in new_enabled:
+            new_enabled.append(name)
+        elif not enabled_flag and name not in new_disabled:
+            new_disabled.append(name)
+    for field, old_list, new_list in (("enabled", old_enabled, new_enabled), ("disabled", old_disabled, new_disabled)):
+        if new_list:
+            next_table[field] = new_list
+        elif field in current_table and old_list != new_list:
+            next_table.pop(field, None)
+    return next_table
+
+
+def _reconcile_grok_plugins(
+    config: dict,
+    registry: dict,
+    state: dict,
+) -> tuple[dict[str, bool], dict | None, bool]:
+    """Validate and reconcile Grok [plugins] entries against grokPluginOverrides."""
+    grok_plugins = _plugin_overrides(registry, "grokPluginOverrides")
+    prior_grok_plugins = dict(state.get("grokPlugins", {}))
+    if not grok_plugins and not prior_grok_plugins:
+        return grok_plugins, None, False
+    plugins_table = config.get("plugins", {})
+    if not isinstance(plugins_table, dict):
+        raise SyncError("Grok plugins must be a table")
+    enabled_list = plugins_table.get("enabled", [])
+    disabled_list = plugins_table.get("disabled", [])
+    if (not isinstance(enabled_list, list) or not all(isinstance(x, str) for x in enabled_list)
+            or not isinstance(disabled_list, list) or not all(isinstance(x, str) for x in disabled_list)):
+        raise SyncError("Grok plugins.enabled and plugins.disabled must be lists of strings")
+    managed_names = set(prior_grok_plugins) | set(grok_plugins)
+    current_grok_plugins: dict[str, object] = {}
+    for name in sorted(managed_names):
+        en_count = enabled_list.count(name)
+        dis_count = disabled_list.count(name)
+        if en_count + dis_count > 1:
+            current_grok_plugins[name] = "conflict"
+        elif en_count == 1:
+            current_grok_plugins[name] = True
+        elif dis_count == 1:
+            current_grok_plugins[name] = False
+    # Adopt an existing clean native toggle on first sync (as claudePluginOverrides does);
+    # refuse pre-existing conflicts/duplicates instead of silently overwriting them.
+    for name in grok_plugins:
+        if name not in prior_grok_plugins and isinstance(current_grok_plugins.get(name), bool):
+            prior_grok_plugins[name] = fingerprint(current_grok_plugins[name])
+    reconciled_plugins = reconcile(current_grok_plugins, grok_plugins, prior_grok_plugins, "Grok plugin")
+    desired_plugins_table = _plan_grok_plugins(plugins_table, reconciled_plugins, managed_names)
+    return grok_plugins, desired_plugins_table, desired_plugins_table != plugins_table
+
+
+def render_grok(text: str, current: dict, servers: dict, compat: dict, plugins: dict | None = None) -> str:
+    """Edit only the owned [mcp_servers.<name>] tables, compat.claude cells, skills.ignore, and managed [plugins] entries.
 
     Grok rewrites config.toml itself, so a marked block like Codex's would not survive. tomlkit
     keeps every other key, comment and table where it was; the result is parsed again and must
@@ -424,6 +503,24 @@ def render_grok(text: str, current: dict, servers: dict, compat: dict) -> str:
         skills["ignore"] = tomlkit.array()
     if GROK_IGNORED_SKILLS not in skills["ignore"]:
         skills["ignore"].append(GROK_IGNORED_SKILLS)
+    if plugins is not None and plugins != current.get("plugins", {}):
+        current_plugins = current.get("plugins", {})
+        for field in ("enabled", "disabled"):
+            before_val = current_plugins.get(field)
+            after_val = plugins.get(field)
+            if after_val == before_val:
+                continue
+            if after_val is None:
+                if "plugins" in document and field in document["plugins"]:
+                    del document["plugins"][field]
+            else:
+                table_in(document, "plugins")
+                array = tomlkit.array()
+                for entry in after_val:
+                    array.append(entry)
+                document["plugins"][field] = array
+        if not plugins and "plugins" in document and not document["plugins"]:
+            del document["plugins"]
     rendered = tomlkit.dumps(document)
 
     def comparable(settings: dict) -> dict:
@@ -437,6 +534,11 @@ def render_grok(text: str, current: dict, servers: dict, compat: dict) -> str:
                 "compat": {**current.get("compat", {}), "claude": compat},
                 "skills": {**current.get("skills", {}),
                            "ignore": ignore if GROK_IGNORED_SKILLS in ignore else [*ignore, GROK_IGNORED_SKILLS]}}
+    if plugins is not None:
+        if plugins:
+            expected["plugins"] = plugins
+        else:
+            expected.pop("plugins", None)
     if comparable(tomllib.loads(rendered)) != comparable(expected):
         raise SyncError("Editing Grok's config.toml would change unrelated settings; nothing applied")
     return rendered
@@ -605,6 +707,7 @@ STATE_SECTIONS = (
     ("grok", "grok", False),
     ("grokClaudeCompat", "grok", False),
     ("grokSkillsIgnore", "grok", False),
+    ("grokPlugins", "grok", False),
 )
 # The sync-state keys each provider's section records.
 STATE_KEYS = {
@@ -630,10 +733,12 @@ def prepare(home: Path, registry_path: Path, problems: dict | None = None) -> tu
     change is recorded there and left untouched while the others proceed; otherwise it raises."""
     # Without a registry (public module only) there are no servers to manage; skill links still apply.
     registry = read_json(registry_path, {"mcpServers": {}})
-    if set(registry) - {"$schema", "$comment", "mcpServers", "claudePluginOverrides"}:
+    if set(registry) - {"$schema", "$comment", "mcpServers", "claudePluginOverrides", "grokPluginOverrides"}:
         raise SyncError("Unknown registry keys")
     if not isinstance(registry.get("mcpServers"), dict):
         raise SyncError("Registry must contain mcpServers")
+    if problems is None and not provider_enabled(home, "grok") and "grokPluginOverrides" in registry:
+        _plugin_overrides(registry, "grokPluginOverrides")
     state_path = home / ".agents/state/sync-state.json"
     state = read_json(state_path)
     if state and state.get("version") != 1:
@@ -682,9 +787,7 @@ def prepare(home: Path, registry_path: Path, problems: dict | None = None) -> tu
             stage(claude_path, json_bytes(claude))
 
         settings_path = home / ".claude/settings.json"
-        plugins = registry.get("claudePluginOverrides", {})
-        if not isinstance(plugins, dict) or any(not isinstance(v, bool) for v in plugins.values()):
-            raise SyncError("claudePluginOverrides must map plugin names to booleans")
+        plugins = _plugin_overrides(registry, "claudePluginOverrides")
         settings = read_json(settings_path)
         current_plugins = settings.get("enabledPlugins", {})
         prior_plugins = dict(state.get("claudePlugins", {}))
@@ -834,10 +937,12 @@ def prepare(home: Path, registry_path: Path, problems: dict | None = None) -> tu
         # Membership of one entry in a list the user may extend.
         listed = {GROK_IGNORED_SKILLS: True} if GROK_IGNORED_SKILLS in ignore else {}
         reconcile(listed, {GROK_IGNORED_SKILLS: True}, state.get("grokSkillsIgnore", {}), "Grok skills.ignore")
-        if merged != current or merged_compat != compat or not listed:
-            stage(grok_path, render_grok(grok_text, config, merged, merged_compat).encode("utf-8"))
+        grok_plugins, desired_plugins_table, plugins_changed = _reconcile_grok_plugins(config, registry, state)
+        if merged != current or merged_compat != compat or not listed or plugins_changed:
+            stage(grok_path, render_grok(grok_text, config, merged, merged_compat, desired_plugins_table).encode("utf-8"))
         return {"grok": fingerprints(desired), "grokClaudeCompat": fingerprints(GROK_CLAUDE_COMPAT),
-                "grokSkillsIgnore": fingerprints({GROK_IGNORED_SKILLS: True})}
+                "grokSkillsIgnore": fingerprints({GROK_IGNORED_SKILLS: True}),
+                "grokPlugins": fingerprints(grok_plugins)}
 
     section("claude", claude)
     section("codex", codex)

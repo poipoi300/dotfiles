@@ -96,20 +96,32 @@ state, `config.json`, `projects/`, or `skills`).
 - Antigravity's `mcp_config.json` expands no environment references. A whole `${VAR}` in a
   stdio server's `env` is dropped (the server inherits it); any other reference is refused.
   Grok expands `${VAR}` in every field, so entries pass through as in Claude.
+- `grokPluginOverrides` in `mcp.json` disables or enables explicitly named Grok plugins in
+  `~/.grok/config.toml`'s `[plugins]` (`disabled`/`enabled`) lists without disabling plugins
+  globally (for example `{"context7": false}` to stop the marketplace `context7` plugin from
+  duplicating the shared registry server). Unmanaged plugins and `[plugins].paths` are untouched,
+  and native edits to managed entries are refused as drift.
 - Hooks: both get the route guard and the model guard (rate-derived ultra-tier opt-in, Antigravity
   `3p` inheritance block, and Claude `>150k` transcript fork block) on their shell and delegation
-  calls, and Grok also gets the RTK rewrite and the route reminder after a PR
-  opens. Grok cuts the long strings of a tool input over 128 KiB but runs the whole command, so
-  a truncated shell call is denied with a reason asking for a shorter command. Antigravity gets
-  the usage snapshot at `SessionStart`. Grok discards `additionalContext` on both `SessionStart`
-  and `UserPromptSubmit`, so Grok registers a `*` `PreToolUse` matcher that injects the usage
-  snapshot once per main session (after deny guards pass; skipped for subagents and `WPO_SESSION`).
-  All hook commands end in `|| true` so a transiently missing `native.py` during an `arcus apply`
-  relink passes through instead of blocking tool calls; `native.py` always denies via JSON with
-  exit 0. Antigravity's `PreToolUse` has no "no opinion" reply (`{}` or a non-zero exit denies),
-  so its adapter prints nothing unless it denies. RTK's own `rtk hook antigravity` answers `allow`
-  to every call, which would skip Antigravity's permission checks, so it is not registered.
-  Neither gets the Impeccable design feedback, whose engine reads Claude and Codex payloads.
+  calls, and Grok also gets the RTK rewrite and the route reminder after a PR opens. Grok cuts the
+  long strings of a tool input over 128 KiB but runs the whole command, so a truncated shell call is
+  denied with a reason asking for a shorter command. Antigravity gets the usage snapshot at
+  `SessionStart`. Grok Build 1.0.92 discards `additionalContext` on both `SessionStart` and
+  `UserPromptSubmit`, so Grok registers a `*` `PreToolUse` matcher that injects the usage snapshot
+  once per main session (after deny guards pass; skipped for subagents and `WPO_SESSION`; see #9
+  for moving this to a startup hook once Grok supports it). All hook commands end in `|| true` so a
+  transiently missing `native.py` during an `arcus apply` relink passes through instead of blocking
+  tool calls; `native.py` always denies via JSON with exit 0. Antigravity's `PreToolUse` `overwrite`
+  requires an explicit `decision` (`allow`, `deny`, `ask`, or `force_ask`), with no rewrite-without-decision
+  option: `allow` skips Antigravity's permission checks (what `rtk hook antigravity` emits), and
+  `ask`/`force_ask` alters normal permission prompts, so RTK is not registered for Antigravity and
+  its `PreToolUse` adapter prints nothing unless it denies. Both providers get Impeccable design feedback
+  (`PostToolUse` on edits and `Stop`): Grok maps `search_replace`, `hashline_edit`, `write`, and
+  `apply_patch` (returning `additionalContext` directly) and runs `Stop` only on `end_turn`
+  (skipping session-end `shutdown` fires); Antigravity maps `edit_file` and `write_file`, leaves
+  `PostToolUse` stdout empty (avoiding `overwriteResult`, which replaces tool output), queues
+  per-edit feedback per conversation for the next `PreInvocation`, and delivers `Stop` deep-pass
+  findings via `decision: "continue"` with `continuationActive` preventing loops.
 
 ## Notes
 

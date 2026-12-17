@@ -25,6 +25,7 @@ from sync import SyncError, provider_enabled, sync_lock
 # Antigravity's hooks.json is shared by named hooks; this is the one these scripts own.
 ANTIGRAVITY_HOOK = "agents-common"
 GROK_SHELL = "^run_terminal_command$"
+GROK_EDITS = "^(search_replace|hashline_edit|write|apply_patch)$"
 CODEX_TRUST_ACK_FILE = "codex-trust-ack.json"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -80,9 +81,12 @@ def handlers(home: Path, provider: str) -> dict:
         # (Grok discards additionalContext on SessionStart and UserPromptSubmit) while
         # still running the shell/delegate guards and RTK rewrite.
         return {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 20}]}],
-                "PostToolUse": [{"matcher": GROK_SHELL, "hooks": [{"type": "command", "command": command, "timeout": 5}]}]}
+                "PostToolUse": [{"matcher": GROK_SHELL, "hooks": [{"type": "command", "command": command, "timeout": 5}]},
+                                {"matcher": GROK_EDITS, "hooks": [{"type": "command", "command": command, "timeout": 5}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": command, "timeout": 30}]}]}
     if provider == "antigravity":
-        # Exact tool names, one group each; PreInvocation refreshes mid-session budget when stale.
+        # Exact tool names, one group each; PreInvocation refreshes stale budget and delivers queued
+        # per-edit design feedback, and Stop runs the deep pass.
         handler = {"type": "command", "command": command, "timeout": 10}
         return {"PreToolUse": [{"matcher": tool, "hooks": [dict(handler)]}
                                for tool in ("run_command", "invoke_subagent", "send_message",
@@ -93,8 +97,11 @@ def handlers(home: Path, provider: str) -> dict:
                                             "mcp_t3-code_t3_thread_configure",
                                             "mcp_t3-code_t3_thread_transfer",
                                             *(app_router.ANTIGRAVITY_BROWSER_TOOL_MAP.keys() if app_router is not None else ()))],
+                "PostToolUse": [{"matcher": tool, "hooks": [dict(handler)]}
+                                for tool in ("edit_file", "write_file")],
                 "SessionStart": [{**handler, "timeout": 20}],
-                "PreInvocation": [{**handler, "timeout": 20}]}
+                "PreInvocation": [{**handler, "timeout": 20}],
+                "Stop": [{**handler, "timeout": 30}]}
     result = {}
     events = [
         ("SessionStart", None, 20),

@@ -77,7 +77,11 @@ the full catalog; Antigravity and Grok keep it too. Per-provider environment use
 provider only. `npx` and `uvx` are
 launched directly. Context7's redundant Claude plugin is disabled by the
 explicit `claudePluginOverrides` field, whose native flag is tracked for drift too.
-Adding an entry to that field intentionally adopts its current plugin flag on first sync.
+`grokPluginOverrides` does the same for Grok's `[plugins]` (`enabled`/`disabled`) lists in
+`~/.grok/config.toml` (matching exact string entries, so use the same short name or full plugin
+ID that Grok records, e.g. `{"context7": false}`), leaving unmanaged plugins and `[plugins].paths`
+alone. Adding an entry to either field intentionally adopts its clean native flag on first sync
+(refusing pre-existing conflicts or duplicates).
 
 Every changed native file is backed up before a sync. `backups/<timestamp>/manifest.json`
 maps originals to backups; missing-original entries are recorded as null. A failed write
