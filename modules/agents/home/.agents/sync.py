@@ -594,6 +594,37 @@ def remove_created_link(link: SkillLink) -> None:
         link.path.unlink()
 
 
+# Ordered sync-state sections: (key, provider, keep_when_empty).
+STATE_SECTIONS = (
+    ("claude", "claude", True),
+    ("codex", "codex", True),
+    ("claudePlugins", "claude", True),
+    ("claudeSkillOverrides", "claude", False),
+    ("codexDisabledSkills", "codex", False),
+    ("antigravity", "antigravity", False),
+    ("grok", "grok", False),
+    ("grokClaudeCompat", "grok", False),
+    ("grokSkillsIgnore", "grok", False),
+)
+# The sync-state keys each provider's section records.
+STATE_KEYS = {
+    provider: tuple(key for key, owner, _ in STATE_SECTIONS if owner == provider)
+    for provider in PROVIDERS
+}
+
+
+def canonical_state(sections: dict) -> dict:
+    """Order sync-state sections canonically and omit empty optional sections."""
+    return {
+        "version": 1,
+        **{
+            key: sections[key]
+            for key, _, keep_when_empty in STATE_SECTIONS
+            if key in sections and (sections[key] or keep_when_empty)
+        },
+    }
+
+
 def prepare(home: Path, registry_path: Path, problems: dict | None = None) -> tuple[list[Change], dict, Path]:
     """Stage every provider's native changes. With `problems`, a provider whose files refuse a
     change is recorded there and left untouched while the others proceed; otherwise it raises."""
@@ -814,13 +845,11 @@ def prepare(home: Path, registry_path: Path, problems: dict | None = None) -> tu
         section("antigravity", antigravity)
     if provider_enabled(home, "grok"):
         section("grok", grok)
-    order = ("claude", "codex", "claudePlugins", "claudeSkillOverrides", "codexDisabledSkills",
-             "antigravity", "grok", "grokClaudeCompat", "grokSkillsIgnore")
-    next_state = {"version": 1, **{key: owned[key] for key in order if key in owned and (owned[key] or key in
-                                                                                       ("claude", "codex", "claudePlugins"))}}
+    next_state = canonical_state(owned)
+    state_bytes = json_bytes(next_state)
     before = state_path.read_bytes() if state_path.exists() else None
-    if before != json_bytes(next_state):
-        changes.append(Change(state_path, before, json_bytes(next_state)))
+    if before != state_bytes:
+        changes.append(Change(state_path, before, state_bytes))
     return changes, next_state, state_path
 
 
@@ -875,15 +904,6 @@ def private_backup_folder(root: Path, name: str) -> Path:
     folder.mkdir(mode=0o700)
     folder.chmod(0o700)  # mkdir's mode is masked by the umask, which can drop even the owner's x
     return folder
-
-
-# The sync-state keys each provider's section records.
-STATE_KEYS = {
-    "claude": ("claude", "claudePlugins", "claudeSkillOverrides"),
-    "codex": ("codex", "codexDisabledSkills"),
-    "antigravity": ("antigravity",),
-    "grok": ("grok", "grokClaudeCompat", "grokSkillsIgnore"),
-}
 
 
 def undo(
@@ -1017,13 +1037,14 @@ def apply(home: Path, registry_path: Path, problems: dict | None = None) -> list
             written += done
             created += done_links
             removed += done_removed
+        state_bytes = json_bytes(canonical_state(next_state))
         try:
             before = state_path.read_bytes() if state_path.exists() else None
             if before != prepared_state:
                 raise SyncError(f"Concurrent edit to {state_path}; nothing applied")
-            if before != json_bytes(next_state):
-                atomic_write(state_path, json_bytes(next_state))
-                written.append(Change(state_path, before, json_bytes(next_state)))
+            if before != state_bytes:
+                atomic_write(state_path, state_bytes)
+                written.append(Change(state_path, before, state_bytes))
         except Exception:
             undo([change for change in written if change.path != state_path], created, removed)
             raise

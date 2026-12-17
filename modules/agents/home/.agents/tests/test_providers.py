@@ -341,6 +341,169 @@ class ProviderHomeTests(unittest.TestCase):
         self.assertFalse((self.home / ".claude.json").exists())
         self.assertNotIn("claude", json.loads((self.home / ".agents/state/sync-state.json").read_text()))
 
+    def _fail_write_for(self, target: Path, message: str, state_path: Path, state_writes: list[bytes]):
+        real_write = sync.atomic_write
+
+        def fake_write(path, content):
+            if path == state_path:
+                state_writes.append(content)
+            if path == target:
+                raise OSError(message)
+            real_write(path, content)
+
+        return fake_write
+
+    def test_failed_write_with_empty_state_section_stays_canonical_and_stable(self):
+        self.enable("antigravity")
+        state_path = self.home / ".agents/state/sync-state.json"
+        sync.apply(self.home, self.registry)
+        state = json.loads(state_path.read_text())
+        state_path.write_bytes(sync.json_bytes({
+            "version": 1,
+            "claude": {},
+            "codex": state["codex"],
+            "claudePlugins": {},
+            "claudeSkillOverrides": {},
+            "antigravity": state["antigravity"],
+        }))
+        (self.home / ".claude.json").write_text('{"mcpServers": {}}\n')
+        self.registry.write_text(json.dumps({"mcpServers": {
+            "sample": {"command": "sample", "args": ["--v2"], "env": {"MODE": "x"}},
+            "remote": {"type": "http", "url": "https://example.test/mcp"},
+        }}))
+
+        problems = {}
+        with mock.patch.object(
+            sync, "atomic_write", side_effect=self._fail_write_for(self.home / ".claude.json", "claude write refused", state_path, [])
+        ):
+            sync.apply(self.home, self.registry, problems)
+
+        self.assertEqual(set(problems), {"claude"})
+        self.assertIsInstance(problems["claude"], OSError)
+        self.assertIn("claude write refused", str(problems["claude"]))
+        self.assertEqual(json.loads((self.home / ".claude.json").read_text()), {"mcpServers": {}})
+        self.assertEqual(
+            json.loads((self.home / sync.ANTIGRAVITY_MCP).read_text())["mcpServers"]["sample"]["args"],
+            ["--v2"],
+        )
+        self.assertEqual(
+            tomllib.loads((self.home / ".codex/config.toml").read_text())["mcp_servers"]["sample"]["args"],
+            ["--v2"],
+        )
+        after_fail_bytes = state_path.read_bytes()
+        after_fail_state = json.loads(after_fail_bytes)
+        self.assertEqual(list(after_fail_state), ["version", "claude", "codex", "claudePlugins", "antigravity"])
+        self.assertEqual(after_fail_state["claude"], {})
+        self.assertNotEqual(after_fail_state["antigravity"], state["antigravity"])
+
+        # Next unchanged sync with the same failure leaves sync-state.json bytes alone (no rewrite).
+        problems_repeat = {}
+        state_writes: list[bytes] = []
+        with mock.patch.object(
+            sync, "atomic_write", side_effect=self._fail_write_for(self.home / ".claude.json", "claude write refused", state_path, state_writes)
+        ):
+            sync.apply(self.home, self.registry, problems_repeat)
+        self.assertEqual(set(problems_repeat), {"claude"})
+        self.assertEqual(state_writes, [])
+        self.assertEqual(state_path.read_bytes(), after_fail_bytes)
+        self.assertEqual(sync.prepare(self.home, self.registry, {"claude": problems["claude"]})[0], [])
+
+        # Subsequent successful write updates Claude in canonical order and stays stable.
+        sync.apply(self.home, self.registry)
+        self.assertEqual(
+            json.loads((self.home / ".claude.json").read_text())["mcpServers"]["sample"]["args"],
+            ["--v2"],
+        )
+        self.assertEqual(
+            list(json.loads(state_path.read_text())),
+            ["version", "claude", "codex", "claudePlugins", "antigravity"],
+        )
+        self.assertEqual(sync.prepare(self.home, self.registry)[0], [])
+
+    def test_failed_write_clearing_optional_section_preserves_canonical_order(self):
+        self.enable("antigravity")
+        state_path = self.home / ".agents/state/sync-state.json"
+        skill = self.home / ".agents/skills/skill-creator"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: skill-creator\ndescription: d\n---\n")
+        sync.apply(self.home, self.registry)
+        before_removal_bytes = state_path.read_bytes()
+        self.assertEqual(
+            list(json.loads(before_removal_bytes)),
+            ["version", "claude", "codex", "claudePlugins", "claudeSkillOverrides", "codexDisabledSkills", "antigravity"],
+        )
+        (skill / "SKILL.md").unlink()
+
+        # When only Claude is attempted (Codex skipped), exact bytes and section order survive rollback.
+        only_claude_problems = {"codex": sync.SyncError("skip codex")}
+        only_claude_writes: list[bytes] = []
+        with mock.patch.object(
+            sync,
+            "atomic_write",
+            side_effect=self._fail_write_for(self.home / ".claude/settings.json", "settings write refused", state_path, only_claude_writes),
+        ):
+            sync.apply(self.home, self.registry, only_claude_problems)
+        self.assertIn("claude", only_claude_problems)
+        self.assertEqual(only_claude_writes, [])
+        self.assertEqual(state_path.read_bytes(), before_removal_bytes)
+
+        # When Codex and Antigravity succeed while Claude fails, canonical order holds and the next
+        # unchanged sync leaves sync-state.json bytes alone.
+        self.registry.write_text(json.dumps({"mcpServers": {
+            "sample": {"command": "sample", "args": ["--v2"], "env": {"MODE": "x"}},
+            "remote": {"type": "http", "url": "https://example.test/mcp"},
+        }}))
+        mixed_problems = {}
+        with mock.patch.object(
+            sync,
+            "atomic_write",
+            side_effect=self._fail_write_for(self.home / ".claude/settings.json", "settings write refused", state_path, []),
+        ):
+            sync.apply(self.home, self.registry, mixed_problems)
+        self.assertEqual(set(mixed_problems), {"claude"})
+        self.assertIn("settings write refused", str(mixed_problems["claude"]))
+        self.assertEqual(
+            json.loads((self.home / sync.ANTIGRAVITY_MCP).read_text())["mcpServers"]["sample"]["args"],
+            ["--v2"],
+        )
+        self.assertEqual(
+            tomllib.loads((self.home / ".codex/config.toml").read_text())["mcp_servers"]["sample"]["args"],
+            ["--v2"],
+        )
+        self.assertEqual(
+            json.loads((self.home / ".claude.json").read_text())["mcpServers"]["sample"]["args"],
+            ["--flag"],
+        )
+        self.assertEqual(
+            json.loads((self.home / ".claude/settings.json").read_text())["skillOverrides"],
+            {sync.CLAUDE_SKILL_CREATOR_KEY: "off"},
+        )
+        mixed_bytes = state_path.read_bytes()
+        self.assertEqual(
+            list(json.loads(mixed_bytes)),
+            ["version", "claude", "codex", "claudePlugins", "claudeSkillOverrides", "antigravity"],
+        )
+        self.assertEqual(sync.prepare(self.home, self.registry, {"claude": mixed_problems["claude"]})[0], [])
+        mixed_state_writes: list[bytes] = []
+        mixed_repeat = {}
+        with mock.patch.object(
+            sync,
+            "atomic_write",
+            side_effect=self._fail_write_for(self.home / ".claude/settings.json", "settings write refused", state_path, mixed_state_writes),
+        ):
+            sync.apply(self.home, self.registry, mixed_repeat)
+        self.assertEqual(set(mixed_repeat), {"claude"})
+        self.assertEqual(mixed_state_writes, [])
+        self.assertEqual(state_path.read_bytes(), mixed_bytes)
+
+        # Subsequent successful write completes cleanly and stays stable.
+        sync.apply(self.home, self.registry)
+        self.assertEqual(
+            list(json.loads(state_path.read_text())),
+            ["version", "claude", "codex", "claudePlugins", "antigravity"],
+        )
+        self.assertEqual(sync.prepare(self.home, self.registry)[0], [])
+
     def test_undoing_a_file_written_through_a_dangling_link_keeps_the_link(self):
         self.enable("antigravity")
         source = self.home / ".agents/skills/alpha"
