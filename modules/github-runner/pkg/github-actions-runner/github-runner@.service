@@ -39,10 +39,15 @@ Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/lib/github-actions-runner/job-g
 # the host's loopback, so it is safe only because forge gives each run a private network
 # namespace; anything else listening there would be reachable from jobs.
 Environment=FORGE_SCREENSHOTS_PORTS=47100-47199
-# TCP to DNS, HTTP(S) and the shot range, UDP to DNS, and path sockets only under
-# resolved, userdb (DynamicUser names) and the journal; sockets a job makes itself still
-# work. See landlock-exec for the protocol filter that keeps MPTCP and SMC off loopback.
-ExecStart=/usr/lib/github-actions-runner/landlock-exec --tcp 53,80,443,47100-47199 --udp 53 --unix /run/systemd/resolve,/run/systemd/userdb,/run/systemd/journal -- %S/github-runner/%i/bin/Runner.Listener run --startuptype service
+# TCP to DNS, HTTP(S) and the shot range; TCP listeners only in the shot range or on
+# ephemeral ports, so a job cannot take over a port the owner's services use; UDP to DNS;
+# path sockets only under resolved and userdb (DynamicUser names). Sockets a job makes
+# itself still work. See landlock-exec for the socket filter that keeps MPTCP, SMC and
+# SCTP off loopback.
+ExecStart=/usr/lib/github-actions-runner/landlock-exec --tcp 53,80,443,47100-47199 --tcp-bind 47100-47199 --udp 53 --unix /run/systemd/resolve,/run/systemd/userdb -- %S/github-runner/%i/bin/Runner.Listener run --startuptype service
+# The listener's .NET diagnostic socket sits in the jobs' /tmp and domain: through it a job
+# could change the listener's environment (dropping the job guard) or load a profiler.
+Environment=DOTNET_EnableDiagnostics=0
 # SIGINT makes the listener cancel the running job and release its session.
 KillSignal=SIGINT
 KillMode=mixed
@@ -85,7 +90,8 @@ PrivateDevices=yes
 BindPaths=/dev/dri -/dev/kfd -/dev/nvidiactl -/dev/nvidia0 -/dev/nvidia-uvm -/dev/nvidia-uvm-tools -/dev/nvidia-modeset -/dev/nvidia-caps
 DeviceAllow=char-drm rw
 DeviceAllow=char-kfd rw
-# Major 195 holds nvidia0, nvidiactl and nvidia-modeset.
+# Major 195 holds nvidia0, nvidiactl and nvidia-modeset. NVIDIA's Vulkan driver
+# offers no present mode for an X window without nvidia-modeset (wgpu apps panic).
 DeviceAllow=char-nvidia rw
 DeviceAllow=char-nvidia-uvm rw
 DeviceAllow=char-nvidia-caps r

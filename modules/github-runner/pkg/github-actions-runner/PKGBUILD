@@ -21,11 +21,11 @@ source=("actions-runner-linux-x64-$pkgver.tar.gz::$url/releases/download/v$pkgve
         landlock-exec)
 sha256sums=('54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f'
             '621a1e0b6163b9d63fe780b9d6f5a7f775a5781065024a1ebf8010726c44cec1'
-            '0715c582c53c561d714acab514f959e72f7cdcffcd5c3e3e142502b5c2771e68'
+            '5f48d63ed6ef77010788b3dc7f457c670b9371b632353af7ef99bc47c42d1777'
             '2a56c0cb6be2b8c80bccd5c4cc2ac7f8173ba4429164d1c64b0f4979c7dccc59'
             '188e6b2bcca322efd3f3106699fa23cb2fa0abfc0e0f87dfc4d01f1f679c3228'
             '2b74f2b34b7383242a9a5be8357da43c5ee3cfa815e6b0be0764abfb475cd6fd'
-            '3dfedd588f5a83f0e3750de481e4f47f0f2ee97d723d84c5e36462e0a083fa84')
+            '778d33b89af392dc21d56978fa42d2b7d9ef0e723f6add5220e85352c0cd8783')
 noextract=("actions-runner-linux-x64-$pkgver.tar.gz")
 
 prepare() {

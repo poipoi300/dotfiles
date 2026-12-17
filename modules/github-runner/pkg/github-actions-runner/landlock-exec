@@ -1,14 +1,19 @@
 #!/usr/bin/python3 -I
 """Run a command confined by Landlock and a socket seccomp filter.
 
-landlock-exec [--tcp PORTS] [--udp PORTS] [--unix DIR[,DIR]...] -- COMMAND [ARG]...
+landlock-exec [--tcp PORTS] [--tcp-bind PORTS] [--udp PORTS] [--unix DIR[,DIR]...] -- COMMAND [ARG]...
 
 The command and everything it starts may:
 - connect over TCP only to --tcp ports (such as 53,80,443,47100-47199);
+- bind TCP only to --tcp-bind ports and ephemeral ones, so it cannot take over a port
+  the owner's own services listen on;
 - send UDP only to --udp ports, binding only ephemeral local ports;
 - connect to pathname unix sockets only beneath --unix directories;
-- open AF_INET/AF_INET6 sockets only for TCP, UDP and ICMP: MPTCP, SMC and other
-  protocols would reach any port, since Landlock's port rules cover TCP and UDP only;
+- open AF_INET/AF_INET6 sockets only as stream or datagram sockets for TCP, UDP and
+  ICMP: MPTCP, SMC, SCTP and other protocols would reach any port, since Landlock's
+  port rules cover TCP and UDP only;
+- open netlink sockets only for routes and device events (not sock_diag or nl80211,
+  which list the host's connections and nearby Wi-Fi networks);
 - not use io_uring, connect to abstract unix sockets made outside the domain (the
   desktop's Xwayland at @/tmp/.X11-unix/X0), or signal processes outside it.
 Sockets the command creates itself keep working, so a private compositor does.
@@ -27,6 +32,7 @@ X32_SYSCALL_BIT = 0x40000000
 
 LANDLOCK_CREATE_RULESET_VERSION = 1
 LANDLOCK_ACCESS_FS_RESOLVE_UNIX = 1 << 16
+LANDLOCK_ACCESS_NET_BIND_TCP = 1 << 0
 LANDLOCK_ACCESS_NET_CONNECT_TCP = 1 << 1
 LANDLOCK_ACCESS_NET_BIND_UDP = 1 << 2
 LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP = 1 << 3
@@ -37,10 +43,12 @@ MINIMUM_ABI = 10  # UDP port rules; RESOLVE_UNIX arrived in 9
 
 PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP, SECCOMP_MODE_FILTER = 38, 22, 2
 SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_ERRNO, SECCOMP_RET_ALLOW = 0x80000000, 0x00050000, 0x7FFF0000
-BPF_LD_W_ABS, BPF_JEQ_K, BPF_JGE_K, BPF_RET_K = 0x20, 0x15, 0x35, 0x06
-AF_INET, AF_INET6 = 2, 10
-# 0 picks the type's default protocol: TCP for SOCK_STREAM, UDP for SOCK_DGRAM.
+BPF_LD_W_ABS, BPF_JEQ_K, BPF_JGE_K, BPF_RET_K, BPF_AND_K = 0x20, 0x15, 0x35, 0x06, 0x54
+AF_INET, AF_INET6, AF_NETLINK = 2, 10, 16
+SOCK_STREAM, SOCK_DGRAM, SOCK_TYPE_MASK = 1, 2, 0xF  # the mask drops SOCK_NONBLOCK and SOCK_CLOEXEC
+# With a stream or datagram type, 0 picks TCP or UDP. (SOCK_SEQPACKET's default is SCTP.)
 ALLOWED_PROTOCOLS = (0, 1, 6, 17, 58)  # default, ICMP, TCP, UDP, ICMPv6
+NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT = 0, 15
 EPROTONOSUPPORT, ENOSYS = 93, 38
 
 
@@ -80,7 +88,8 @@ def ports(spec):
 
 
 def socket_filter():
-    """seccomp BPF: native syscalls only; AF_INET/AF_INET6 sockets only for ALLOWED_PROTOCOLS; no io_uring."""
+    """seccomp BPF: native syscalls only; inet sockets only stream or datagram for ALLOWED_PROTOCOLS;
+    netlink only for routes and device events; no io_uring."""
     program, fixups = [], []
 
     def emit(code, k, jt=0, jf=0):
@@ -103,13 +112,25 @@ def socket_filter():
     emit(BPF_RET_K, SECCOMP_RET_ALLOW)
     labels["socket"] = len(program)
     emit(BPF_LD_W_ABS, 16)  # low half of args[0], the domain
-    jump_to("protocol", AF_INET)
-    jump_to("protocol", AF_INET6)
-    emit(BPF_RET_K, SECCOMP_RET_ALLOW)
+    jump_to("inet", AF_INET)
+    jump_to("inet", AF_INET6)
+    jump_to("netlink", AF_NETLINK)
+    emit(BPF_RET_K, SECCOMP_RET_ALLOW)  # AF_UNIX; the unit's RestrictAddressFamilies refuses the rest
+    labels["inet"] = len(program)
+    emit(BPF_LD_W_ABS, 24)  # low half of args[1], the type
+    emit(BPF_AND_K, SOCK_TYPE_MASK)
+    jump_to("protocol", SOCK_STREAM)
+    jump_to("protocol", SOCK_DGRAM)
+    emit(BPF_RET_K, SECCOMP_RET_ERRNO | EPROTONOSUPPORT)
     labels["protocol"] = len(program)
     emit(BPF_LD_W_ABS, 32)  # low half of args[2], the protocol
     for protocol in ALLOWED_PROTOCOLS:
         jump_to("allow", protocol)
+    emit(BPF_RET_K, SECCOMP_RET_ERRNO | EPROTONOSUPPORT)
+    labels["netlink"] = len(program)
+    emit(BPF_LD_W_ABS, 32)
+    jump_to("allow", NETLINK_ROUTE)
+    jump_to("allow", NETLINK_KOBJECT_UEVENT)
     emit(BPF_RET_K, SECCOMP_RET_ERRNO | EPROTONOSUPPORT)
     labels["enosys"] = len(program)
     emit(BPF_RET_K, SECCOMP_RET_ERRNO | ENOSYS)
@@ -121,7 +142,7 @@ def socket_filter():
 
 
 def parse(argv):
-    options = {"--tcp": "", "--udp": "", "--unix": ""}
+    options = {"--tcp": "", "--tcp-bind": "", "--udp": "", "--unix": ""}
     args = argv[1:]
     while args and args[0] in options:
         if len(args) < 2:
@@ -140,7 +161,10 @@ def main(argv):
         sys.exit(f"landlock-exec: the kernel offers Landlock ABI {abi}, {MINIMUM_ABI} or newer is needed")
     attr = RulesetAttr(
         LANDLOCK_ACCESS_FS_RESOLVE_UNIX,
-        LANDLOCK_ACCESS_NET_CONNECT_TCP | LANDLOCK_ACCESS_NET_BIND_UDP | LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP,
+        LANDLOCK_ACCESS_NET_BIND_TCP
+        | LANDLOCK_ACCESS_NET_CONNECT_TCP
+        | LANDLOCK_ACCESS_NET_BIND_UDP
+        | LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP,
         LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL,
     )
     fd = check(libc.syscall(SYS_LANDLOCK_CREATE_RULESET, ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr)), ctypes.c_uint32(0)), "create ruleset")
@@ -151,10 +175,12 @@ def main(argv):
 
     for port in sorted(set(ports(options["--tcp"]))):
         add_port(LANDLOCK_ACCESS_NET_CONNECT_TCP, port)
+    for port in sorted(set(ports(options["--tcp-bind"]))):
+        add_port(LANDLOCK_ACCESS_NET_BIND_TCP, port)
     for port in sorted(set(ports(options["--udp"]))):
         add_port(LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP, port)
-    # Port 0 stands for the ephemeral range: sending a datagram binds the socket there.
-    add_port(LANDLOCK_ACCESS_NET_BIND_UDP, 0)
+    # Port 0 stands for the ephemeral range (bind to port 0, or a datagram's implicit bind).
+    add_port(LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_BIND_UDP, 0)
     for directory in filter(None, options["--unix"].split(",")):
         try:
             parent = os.open(directory, os.O_PATH | os.O_CLOEXEC)

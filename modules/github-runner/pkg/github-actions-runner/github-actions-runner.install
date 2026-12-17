@@ -5,7 +5,13 @@
 _stopped=/run/github-actions-runner-upgrade
 
 pre_upgrade() {
-  systemctl list-units --plain --no-legend --state=active 'github-runner@*.service' | cut -d' ' -f1 >"$_stopped"
+  # Instances waiting to restart count too. Add to the list rather than replace it: an
+  # upgrade that failed after its pre_upgrade left those instances stopped.
+  {
+    cat "$_stopped" 2>/dev/null
+    systemctl list-units --plain --no-legend --state=active,activating 'github-runner@*.service' | cut -d' ' -f1
+  } | sort -u >"$_stopped.new"
+  mv "$_stopped.new" "$_stopped"
   [ -s "$_stopped" ] && xargs -r systemctl stop <"$_stopped"
   return 0
 }
@@ -13,7 +19,8 @@ pre_upgrade() {
 post_upgrade() {
   systemctl daemon-reload
   if [ -f "$_stopped" ]; then
-    xargs -r systemctl start <"$_stopped"
+    xargs -r systemctl start <"$_stopped" ||
+      echo "  some runner instances did not start: systemctl status 'github-runner@*'"
     rm -f "$_stopped"
   fi
 }

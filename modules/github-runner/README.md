@@ -27,20 +27,27 @@ the owner's account.
 - **Internet only.** The listener runs under Landlock and a seccomp filter
   (`landlock-exec`):
   - TCP connections are allowed to ports 53, 80 and 443 only, plus
-    47100–47199, where a screenshot's own services listen. That range is on
-    the host's loopback too: forge gives each run its own network namespace,
-    but anything else listening there would be reachable. UDP may only go to
+    47100–47199, where a screenshot's own services listen. UDP may only go to
     port 53. The desktop's other loopback services cannot be reached.
+  - A job may bind only ports 47100–47199 and ephemeral ports, so it cannot
+    take over a port a desktop service listens on. forge gives each run its
+    own network namespace, so its services never touch the host's loopback.
+    Anything else on the host that listens in 47100–47199 would be reachable
+    by a job, so keep that range free.
   - Internet sockets are limited to TCP, UDP and ICMP. MPTCP, SMC and the
     rest would slip past the port rules, and fail with
     `EPROTONOSUPPORT`. io_uring is unavailable.
-  - Unix sockets on disk are reachable only under `/run/systemd/resolve`,
-    `/run/systemd/userdb` and `/run/systemd/journal`, so D-Bus, the SSH
-    agent and libvirt are not. Abstract unix sockets created outside the job
+  - Unix sockets on disk are reachable only under `/run/systemd/resolve` and
+    `/run/systemd/userdb`, so D-Bus, the journal, the SSH agent and libvirt
+    are not. .NET's diagnostic socket is turned off. Abstract unix sockets created outside the job
     cannot be reached either, so the desktop's Xwayland at
     `@/tmp/.X11-unix/X0` is off limits. Sockets a job creates itself work.
   - Processes outside the job cannot be signalled.
   - `IPAddressDeny` blocks the LAN, link-local and multicast addresses.
+  - Netlink is limited to routing and device events.
+  - A Landlock domain refuses every mount, even inside a job's own mount
+    namespace. forge screenshots needs none when `/tmp` is private, as it is
+    here.
 - **Push and manual runs only.** A job-started hook (`job-guard.sh`) fails every
   job that was not started by a push to the default branch or by
   `workflow_dispatch`. That covers a fork PR whose workflow file targets this
@@ -70,6 +77,10 @@ the owner's account.
    the job-writable state directory.
 
 The instance gets the labels `self-hosted`, `Linux`, `X64` and `gpu`.
+
+If a job may have been compromised, treat the instance as tainted: its
+registration lives in the state directory a job can write. Remove the
+instance as below and register a new one.
 
 To remove an instance:
 
