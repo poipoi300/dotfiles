@@ -17,6 +17,8 @@ Enforces model-agnostic checks without hardcoding model version slugs:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import ipaddress
 import json
@@ -57,6 +59,7 @@ TRANSCRIPT_TAIL_BYTES = 131_072
 TRANSCRIPT_HEAD_MAX_BYTES = 1024 * 1024
 TRANSCRIPT_MAX_TAIL_BYTES = 4 * 1024 * 1024
 NATIVE_HISTORY_RETENTION_SECONDS = 7 * 86400
+NATIVE_HISTORY_VERSION = 4
 DELEGATE_ROLE_RETENTION_SECONDS = 14 * 86400
 DELEGATE_ROLE_MAX_ENTRIES = 500
 ULTRA_OPT_IN = re.compile(r"\[ultra:\s*\S[^\]]*\]", re.IGNORECASE)
@@ -208,7 +211,7 @@ BODY_ROUND_DECLARATION_RE = re.compile(
     re.IGNORECASE,
 )
 REPO_OR_ISSUE_RE = re.compile(
-    r"(?:^|[\s(/_-])(?:([a-z0-9][a-z0-9._-]{1,40})#(\d+)|(?:pr|pull\s+request|issue)\s*#?\s*(\d+)|#(\d+))\b",
+    r"(?:^|[\s(/_-])(?:([a-z0-9][a-z0-9._-]{0,40})#(\d+)|(?:pr|pull\s+request|issue)\s*#?\s*(\d+)|#(\d+))\b",
     re.IGNORECASE,
 )
 EXPLICIT_WAVE_RE = re.compile(
@@ -291,9 +294,27 @@ SPECIALTY_SUFFIX = re.compile(
 # Antigravity invoke_subagent/send_message, and T3 delegation/thread tools.
 MATCHER = (
     r"^(Agent|Task|SendMessage|spawn_agent|followup_task|send_input|invoke_subagent|send_message|"
-    r"mcp__t3[-_]code__(?:delegate_task|t3_thread_launch|create_threads|"
+    r"mcp__t3[-_]code(?:[-_]direct)?__(?:delegate_task|t3_thread_launch|create_threads|"
     r"t3_thread_send|t3_thread_configure|t3_thread_transfer))$"
 )
+_T3_TOOL_ALIAS_RE = re.compile(
+    r"^(?:mcp__t3[-_]code(?:[-_]direct)?__|mcp_t3[-_]code(?:[-_]direct)?_|t3[-_]code(?:[-_]direct)?__)"
+    r"(delegate_task|t3_thread_launch|create_threads|t3_thread_send|t3_thread_configure|t3_thread_transfer)$"
+)
+REVIEW_EXTENSION_TEXT_KEYS = ("task", "prompt", "brief", "message", "content", "input")
+REVIEW_EXTENSION_METADATA = {
+    "mcp__t3-code__delegate_task": ("title",),
+    "Agent": ("description",),
+    "Task": ("description",),
+}
+
+
+def canonical_tool_name(tool: object) -> str:
+    """Normalize standard and direct T3 MCP tool aliases onto `mcp__t3-code__<tool>`."""
+    if not isinstance(tool, str):
+        return ""
+    match = _T3_TOOL_ALIAS_RE.match(tool)
+    return f"mcp__t3-code__{match.group(1)}" if match else tool
 DELEGATION_TOOLS = {
     "Agent",
     "Task",
@@ -1004,6 +1025,11 @@ def _has_leading_extension_opt_in(
     return False
 
 
+def _review_extension_approved(tool: str, unit: dict) -> bool:
+    keys = REVIEW_EXTENSION_TEXT_KEYS + REVIEW_EXTENSION_METADATA.get(canonical_tool_name(tool), ())
+    return _has_leading_extension_opt_in(unit, "extend-review", keys)
+
+
 def _statev2_completed_run_count(thread_id: str, home: Path) -> int:
     """Count completed runs for one thread in T3's read-only statev2 projection."""
     db_path = home / ".t3/userdata/statev2.sqlite"
@@ -1024,6 +1050,31 @@ def _statev2_completed_run_count(thread_id: str, home: Path) -> int:
     return int(row[0]) if row and isinstance(row[0], int) else 0
 
 
+_NATIVE_REVIEW_LABEL_RE = re.compile(r"seat_([a-z2-7]+)")
+_GENERATED_REVIEW_SLUG_RE = re.compile(
+    r"(?P<target>[a-z0-9]+(?:[._-][a-z0-9]+)*|[a-z0-9][a-z0-9._-]*--issue-[0-9]+(?:-[a-z0-9.-]+)?)"
+    r"--(?P<kind>council|review|adversary)-r(?P<round>[1-9][0-9]{0,2})-[a-z0-9]+(?:-[a-z0-9]+)*"
+    r"(?:--try[1-9][0-9]?)?(?:--p[0-9a-f]{12})?"
+)
+
+
+def native_review_label(slug: str) -> str:
+    """Make a schema-safe native seat name without a readable round in the label."""
+    return "seat_" + base64.b32encode(slug.encode("ascii")).decode("ascii").rstrip("=").lower()
+
+
+def _native_review_slug(label: str) -> str | None:
+    match = _NATIVE_REVIEW_LABEL_RE.fullmatch(label)
+    if not match:
+        return None
+    encoded = match.group(1).upper()
+    try:
+        slug = base64.b32decode(encoded + "=" * (-len(encoded) % 8)).decode("ascii")
+    except (binascii.Error, UnicodeDecodeError):
+        return None
+    return slug if _GENERATED_REVIEW_SLUG_RE.fullmatch(slug) else None
+
+
 def _extract_slug(identifier: str) -> str:
     raw = identifier.strip()
     if "delegate-task%3A" in raw:
@@ -1032,16 +1083,20 @@ def _extract_slug(identifier: str) -> str:
         raw = raw.split("delegate-task:", 1)[1].strip()
     if raw.startswith("/root/"):
         raw = raw[len("/root/"):].strip()
-    return raw
+    return _native_review_slug(raw) or raw
 
 
 def _review_lane(slug: str, title: str, body: str = "") -> str:
-    clean_slug = REVIEW_FINDINGS_SLUG_RE.sub("", _extract_slug(slug))
-    head = title.split(":", 1)[0]
-    tail = title.split(":", 1)[1] if ":" in title else ""
+    raw_slug = _extract_slug(slug)
+    if generated := _GENERATED_REVIEW_SLUG_RE.fullmatch(raw_slug):
+        return "adversary" if generated["kind"] == "adversary" else "review"
+    clean_slug = REVIEW_FINDINGS_SLUG_RE.sub("", raw_slug)
+    clean_title = _strip_leading_directives(title).strip()
+    head = clean_title.split(":", 1)[0]
+    tail = clean_title.split(":", 1)[1] if ":" in clean_title else ""
     if ADVERSARY_LANE_RE.search(clean_slug) or ADVERSARY_LANE_RE.search(head):
         return "adversary"
-    if ADVERSARY_PAREN_RE.search(title):
+    if ADVERSARY_PAREN_RE.search(clean_title):
         return "adversary"
     if tail and re.match(r"^\s*(?:(?:independent|delta|final)\s+)*adversar\w*\b", tail, re.IGNORECASE):
         return "adversary"
@@ -1057,8 +1112,10 @@ def classify_thread_role(slug: str, title: str, *, body: str = "") -> str:
     and loop/builder watchdog alerts always agree. Explicit title and builder/research role
     declarations take precedence over incidental keywords (e.g. `Fix #42 adversary findings`).
     """
-    title_s = title.strip()
+    title_s = _strip_leading_directives(title).strip()
     clean_slug = _extract_slug(slug)
+    if generated := _GENERATED_REVIEW_SLUG_RE.fullmatch(clean_slug):
+        return "adversary" if generated["kind"] == "adversary" else "review"
 
     if title_s:
         if REVIEW_TITLE_RE.search(title_s):
@@ -1128,7 +1185,10 @@ def _encode_loop_key(raw_key: str | None) -> dict[str, str] | None:
     """Represent a persisted loop key as a typed digest object (never an overloaded string)."""
     if not raw_key:
         return None
-    return {"d": _digest_str(raw_key)}
+    # Named topic slugs and legacy titles use different separators.
+    # Keep punctuation in repository-qualified issue keys significant.
+    key = re.sub(r"\s+", "-", raw_key) if "#" not in raw_key else raw_key
+    return {"d": _digest_str(key)}
 
 
 def _is_encoded_key(val: object) -> bool:
@@ -1476,6 +1536,8 @@ def _split_top_level_colon(text: str) -> tuple[str, str] | None:
 def _extract_review_round(slug: str, title: str, body: str = "") -> int | None:
     """Extract a round number only from the launch's own round declaration (ignoring historical references)."""
     clean_slug = _extract_slug(slug)
+    if generated := _GENERATED_REVIEW_SLUG_RE.fullmatch(clean_slug):
+        return int(generated["round"])
     slug_round: int | None = None
     slug_no_findings = REVIEW_FINDINGS_SLUG_RE.sub("", clean_slug)
     if clean_slug and REVIEW_OR_ADVERSARY_SLUG_RE.search(slug_no_findings):
@@ -1493,7 +1555,7 @@ def _extract_review_round(slug: str, title: str, body: str = "") -> int | None:
                 slug_round = val
                 break
 
-    title_s = title.strip()
+    title_s = _strip_leading_directives(title).strip()
     title_round: int | None = None
     if title_s:
         colon_parts = _split_top_level_colon(title_s)
@@ -1578,7 +1640,7 @@ def _normalize_loop_target(raw: str) -> str | None:
 
 
 def _extract_title_loop_key(title: str) -> str | None:
-    title_s = title.strip()
+    title_s = _strip_leading_directives(title).strip()
     if not title_s:
         return None
     if title_s.startswith("/root/"):
@@ -1628,6 +1690,10 @@ def _extract_slug_loop_key(slug: str) -> str | None:
     clean_slug = _extract_slug(slug)
     if not clean_slug or UUID_RE.fullmatch(clean_slug) or OPAQUE_SUBAGENT_RE.match(clean_slug):
         return None
+    if generated := _GENERATED_REVIEW_SLUG_RE.fullmatch(clean_slug):
+        repo, _, target = generated["target"].rpartition("--")
+        key = _slug_target_key(target)
+        return repo + key if key else None
     slug_no_findings = REVIEW_FINDINGS_SLUG_RE.sub("", clean_slug)
     if not REVIEW_OR_ADVERSARY_SLUG_RE.search(slug_no_findings):
         return None
@@ -1653,12 +1719,20 @@ def _extract_slug_loop_key(slug: str) -> str | None:
         stem,
         flags=re.IGNORECASE,
     )
-    stem = stem.strip("_-:/ ").lower()
+    return _slug_target_key(stem.strip("_-:/ ").lower())
+
+
+def _slug_target_key(stem: str) -> str | None:
     if not stem or UUID_RE.fullmatch(stem):
         return None
     pr_match = re.fullmatch(r"(?:pr|issue)[_-]?(\d+)", stem)
     if pr_match:
         return f"#{pr_match.group(1)}"
+    pr_wave_match = re.match(r"^(?:pr|issue)[_-]?(\d+)[_-]+(.+)$", stem)
+    if pr_wave_match:
+        m_wave = EXPLICIT_WAVE_RE.fullmatch(pr_wave_match.group(2))
+        if m_wave:
+            return f"#{pr_wave_match.group(1)} {m_wave.group(1).lower()} {m_wave.group(2).lower()}"
     if len(stem) < 3 or stem in GENERIC_LOOP_KEYS:
         return None
     return stem
@@ -1666,24 +1740,34 @@ def _extract_slug_loop_key(slug: str) -> str | None:
 
 def review_loop_keys(slug: str, title: str, body: str = "") -> tuple[str | None, str | None]:
     """Return `(title_key, slug_key)` for a review loop; structured `#N`/wave targets take precedence."""
-    title_key = _extract_title_loop_key(title)
-    if title_key is None and body:
-        stripped = _strip_leading_directives(body)
-        for line in [ln.strip() for ln in stripped[:600].splitlines() if ln.strip()][:5]:
-            title_key = _extract_title_loop_key(line)
-            if title_key is not None:
-                break
-            m = BODY_TARGET_ISSUE_RE.search(line[:240])
-            if m:
-                _, wave = _extract_issue_and_wave(line[:240])
-                title_key = f"{m.group(1).lower()} {wave}" if wave else m.group(1).lower()
-                break
     slug_key = _extract_slug_loop_key(slug)
+    if slug_key and _GENERATED_REVIEW_SLUG_RE.fullmatch(_extract_slug(slug)):
+        return slug_key, slug_key
+
+    title_key = _extract_title_loop_key(title)
+    has_issue = any(key and "#" in key for key in (title_key, slug_key))
+    if body and not has_issue:
+        stripped = _strip_leading_directives(body)
+        lines = [ln.strip() for ln in stripped[:600].splitlines() if ln.strip()][:5]
+        if title_key and lines:
+            # A direct first-line assignment can clarify a descriptive title.
+            # Issue references in the rest of the brief are review evidence.
+            subject = re.match(r"^(?:review|audit|council)\s+(?:only\s+)?(?:(?:for|of|on)\s+)?", lines[0], re.IGNORECASE)
+            if subject and REPO_OR_ISSUE_RE.match(lines[0][subject.end():]):
+                title_key = _extract_title_loop_key(lines[0]) or title_key
+        elif not title_key:
+            for line in lines:
+                if title_key := _extract_title_loop_key(line):
+                    break
+                if m := BODY_TARGET_ISSUE_RE.search(line[:240]):
+                    _, wave = _extract_issue_and_wave(line[:240])
+                    title_key = f"{m.group(1).lower()} {wave}" if wave else m.group(1).lower()
+                    break
     # If the slug names an explicit `#N` PR/issue while the title is descriptive without `#N`,
     # anchor the canonical key on `#N` (preserving any explicit wave from the title).
     if slug_key and slug_key.startswith("#") and title_key and "#" not in title_key:
         _, wave = _extract_issue_and_wave(title_key)
-        title_key = f"{slug_key} {wave}" if wave else slug_key
+        title_key = f"{slug_key} {wave}" if (wave and wave not in slug_key) else slug_key
     return title_key, slug_key
 
 
@@ -2391,12 +2475,14 @@ def _current_parent_thread(payload: dict) -> str | None:
 
 
 def _unit_slug_title_body(unit: dict) -> tuple[str, str, str]:
-    slug = _extract_slug(str(unit.get("clientRequestId") or unit.get("task_name") or unit.get("name") or ""))
+    role_label = str(unit.get("Role") or "")
+    native_slug = _native_review_slug(role_label)
+    slug = _extract_slug(str(unit.get("clientRequestId") or unit.get("task_name") or unit.get("name") or native_slug or ""))
     title = str(
         unit.get("title")
         or unit.get("description")
         or unit.get("summary")
-        or unit.get("Role")
+        or (slug if native_slug else role_label)
         or unit.get("task_name")
         or ""
     )
@@ -2409,6 +2495,12 @@ def _unit_slug_title_body(unit: dict) -> tuple[str, str, str]:
         "",
     )
     return slug, title, body
+
+
+def _review_launch_units(tool: str, inputs: dict) -> list[dict]:
+    batch_key = {"invoke_subagent": "Subagents", "mcp__t3-code__create_threads": "threads"}.get(tool)
+    batch = inputs.get(batch_key) if batch_key else None
+    return [item for item in batch if isinstance(item, dict)] if isinstance(batch, list) else [inputs]
 
 
 def classify_launch_role(
@@ -2577,7 +2669,7 @@ _HISTORY_SCAN_RE = re.compile(
     rb'conversationId|conversation_id'
 )
 _AGENT_ID_TEXT_RE = re.compile(r"\bagentId\s*[:=]\s*[\"']?([A-Za-z0-9_-]{4,})", re.IGNORECASE)
-_CONV_ID_TEXT_RE = re.compile(r"\bconversationId[\"'\s:=]+([A-Za-z0-9_-]{6,})", re.IGNORECASE)
+_CONV_ID_TEXT_RE = re.compile(r"\bconversation_?id[\"'\s:=]+([A-Za-z0-9_-]{6,})", re.IGNORECASE)
 _DENIED_OUTPUT_RE = re.compile(
     r"(?:permissionDecision[\"'\s:]+deny|hook\s+(?:denied|blocked)|denied\s+by|review\s+round\s+(?:cap|\d+\s+exceeds))",
     re.IGNORECASE,
@@ -2591,6 +2683,15 @@ def _normalize_native_target(target: object) -> str:
     if cleaned.startswith("/root/"):
         cleaned = cleaned[len("/root/"):].strip()
     return cleaned.lower()
+
+
+def _antigravity_response_rows(content: str) -> list[dict]:
+    """Read the structured seat results when the tool returned JSON."""
+    try:
+        value = json.loads(content)
+    except (ValueError, RecursionError):
+        return []
+    return [row for row in (value if isinstance(value, list) else [value]) if isinstance(row, dict)]
 
 
 def _continuation_target(tool_name: str, unit: dict) -> str:
@@ -2624,7 +2725,7 @@ def _make_compact_event(call_id: str, tool: str, inp: dict) -> dict:
         lane = "adversary" if role == "adversary" else "review"
         tkey, skey = review_loop_keys(slug, title, body) if role in ("review", "adversary") else (None, None)
         rd = _extract_review_round(slug, title, body) if role in ("review", "adversary") else None
-        for k in ("task_name", "name"):
+        for k in ("task_name", "name", "Role"):
             a = _normalize_native_target(inp.get(k))
             if a:
                 aliases.add(_digest_str(a))
@@ -2683,7 +2784,8 @@ def _native_transcript_history(
     current_tool_use_id: str | None = None,
     current_tool_name: str | None = None,
     current_tool_input: dict | None = None,
-) -> tuple[dict[str, dict], list[dict]]:
+    write_cache: bool = True,
+) -> tuple[dict[str, list[dict]], list[dict]]:
     """Scan full transcript history incrementally (with prompt-free offset cache) across Claude/Codex/Antigravity."""
     if not isinstance(transcript_path, str) or not transcript_path.strip():
         return {}, []
@@ -2717,7 +2819,7 @@ def _native_transcript_history(
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
             if (
                 isinstance(cached, dict)
-                and cached.get("v") == 3
+                and cached.get("v") == NATIVE_HISTORY_VERSION
                 and cached.get("ino") == st.st_ino
                 and cached.get("head_hash") == head_hash
                 and isinstance(cached.get("offset"), int)
@@ -2733,12 +2835,11 @@ def _native_transcript_history(
         start_offset = 0
         last_open_agy_call_id_hash = None
 
-    calls_by_id: dict[str, dict] = {
-        str(ev.get("call_id_hash")): ev
-        for ev in events
-        if isinstance(ev.get("call_id_hash"), str) and ev.get("call_id_hash")
-    }
-    last_open_agy_spawn = calls_by_id.get(last_open_agy_call_id_hash) if last_open_agy_call_id_hash else None
+    calls_by_id: dict[str, list[dict]] = {}
+    for ev in events:
+        if cid_hash := ev.get("call_id_hash"):
+            calls_by_id.setdefault(cid_hash, []).append(ev)
+    last_open_agy_spawns = calls_by_id.get(last_open_agy_call_id_hash or "", [])
 
     def add_alias(rec: dict, alias: str) -> None:
         if not alias:
@@ -2753,11 +2854,11 @@ def _native_transcript_history(
         events.append(rec)
         cid_hash = rec.get("call_id_hash")
         if isinstance(cid_hash, str) and cid_hash:
-            calls_by_id[cid_hash] = rec
+            calls_by_id.setdefault(cid_hash, []).append(rec)
         return rec
 
     def process_line(raw_line: bytes) -> None:
-        nonlocal last_open_agy_spawn
+        nonlocal last_open_agy_spawns
         if not _HISTORY_SCAN_RE.search(raw_line):
             return
         try:
@@ -2791,9 +2892,10 @@ def _native_transcript_history(
                     if not isinstance(part, dict) or part.get("type") != "tool_result":
                         continue
                     raw_cid = str(part.get("tool_use_id") or "")
-                    rec = calls_by_id.get(_digest_str(raw_cid)) if raw_cid else None
-                    if rec is None:
+                    records = calls_by_id.get(_digest_str(raw_cid), [])
+                    if not records:
                         continue
+                    rec = records[-1]
                     rec["has_result"] = True
                     if part.get("is_error") is True:
                         rec["failed"] = True
@@ -2833,8 +2935,9 @@ def _native_transcript_history(
                         record_call(str(pl.get("call_id") or ""), name, inp)
             elif ptype == "function_call_output":
                 raw_cid = str(pl.get("call_id") or "")
-                rec = calls_by_id.get(_digest_str(raw_cid)) if raw_cid else None
-                if rec is not None:
+                records = calls_by_id.get(_digest_str(raw_cid), [])
+                if records:
+                    rec = records[-1]
                     rec["has_result"] = True
                     out = pl.get("output")
                     out_text = out if isinstance(out, str) else ""
@@ -2871,28 +2974,47 @@ def _native_transcript_history(
                         inp = raw_args
                     else:
                         inp = {}
-                    if isinstance(inp, dict):
-                        cid = str(tc.get("id") or tc.get("call_id") or f"agy-{entry.get('step_index', len(events))}-{idx}")
-                        rec = record_call(cid, name, inp)
-                        if name == "invoke_subagent":
-                            last_open_agy_spawn = rec
+                    if not isinstance(inp, dict):
+                        continue
+                    cid = str(tc.get("id") or tc.get("call_id") or f"agy-{entry.get('step_index', len(events))}-{idx}")
+                    records = [record_call(cid, name, unit) for unit in _review_launch_units(name, inp)]
+                    if name == "invoke_subagent":
+                        last_open_agy_spawns = records
         else:
             raw_cid = str(entry.get("tool_call_id") or entry.get("call_id") or "")
-            rec = calls_by_id.get(_digest_str(raw_cid)) if raw_cid else None
+            records = calls_by_id.get(_digest_str(raw_cid), [])
             content_str = entry.get("content") if isinstance(entry.get("content"), str) else ""
-            if rec is None and last_open_agy_spawn is not None and content_str and _CONV_ID_TEXT_RE.search(content_str):
-                rec = last_open_agy_spawn
-            if rec is not None:
+            if not records and last_open_agy_spawns and _CONV_ID_TEXT_RE.search(content_str):
+                records = last_open_agy_spawns
+            if not records:
+                return
+            targets: dict[str, set[str]] = {m.group(1).lower(): set() for m in _CONV_ID_TEXT_RE.finditer(content_str)}
+            rows = _antigravity_response_rows(content_str)
+            batch_failed = str(entry.get("status") or "").upper() == "ERROR"
+            for row in rows:
+                target = _normalize_native_target(row.get("conversationId") or row.get("conversation_id"))
+                label = _normalize_native_target(row.get("Role") or row.get("role"))
+                label_hash = _digest_str(label) if label else ""
+                if target:
+                    roles = targets.setdefault(target, set())
+                    if label_hash:
+                        roles.add(label_hash)
+                if row.get("error") or str(row.get("status") or "").lower() in ("failed", "error", "denied", "cancelled"):
+                    for rec in records:
+                        if len(records) == 1 or label_hash in rec["aliases"]:
+                            rec["failed"] = True
+            if (len(records) == 1 or not rows) and _DENIED_OUTPUT_RE.search(content_str[:400]):
+                batch_failed = True
+            for rec in records:
                 rec["has_result"] = True
-                if str(entry.get("status") or "").upper() == "ERROR" or (
-                    content_str and _DENIED_OUTPUT_RE.search(content_str[:400])
-                ):
-                    rec["failed"] = True
-                if content_str:
-                    for m in _CONV_ID_TEXT_RE.finditer(content_str):
-                        add_alias(rec, m.group(1).lower())
-                if rec is last_open_agy_spawn:
-                    last_open_agy_spawn = None
+                rec["failed"] |= batch_failed
+            for target, roles in targets.items():
+                matches = [rec for rec in records if roles.intersection(rec["aliases"])]
+                # Without an explicit match, every seat in the batch is possible.
+                for rec in matches or records:
+                    add_alias(rec, target)
+            if last_open_agy_spawns and records[0] is last_open_agy_spawns[0]:
+                last_open_agy_spawns = []
 
     committed_offset = start_offset
     trailing_partial: bytes | None = None
@@ -2913,13 +3035,13 @@ def _native_transcript_history(
     except OSError:
         return {}, []
 
-    if committed_offset > start_offset:
+    if write_cache and committed_offset > start_offset:
         _atomic_write_json(cache_path, {
-            "v": 3,
+            "v": NATIVE_HISTORY_VERSION,
             "ino": st.st_ino,
             "head_hash": head_hash,
             "offset": committed_offset,
-            "last_open_agy_call_id_hash": last_open_agy_spawn["call_id_hash"] if last_open_agy_spawn else None,
+            "last_open_agy_call_id_hash": last_open_agy_spawns[0]["call_id_hash"] if last_open_agy_spawns else None,
             "events": events,
             "at": time.time(),
         })
@@ -2930,23 +3052,22 @@ def _native_transcript_history(
         process_line(trailing_partial)
 
     # Exclude the current in-flight PreToolUse call itself if the harness flushed it to transcript first.
-    excluded_idx: int | None = None
+    excluded_call: str | None = None
     if current_tool_use_id:
-        cur_cid_hash = _digest_str(current_tool_use_id)
-        for idx in range(len(events) - 1, -1, -1):
-            if events[idx].get("call_id_hash") == cur_cid_hash:
-                excluded_idx = idx
-                break
-    elif events and current_tool_name:
+        excluded_call = _digest_str(current_tool_use_id)
+    elif events and current_tool_name and isinstance(current_tool_input, dict):
         last = events[-1]
-        cur_hash = _canonical_input_hash(current_tool_input)
-        if not last.get("has_result") and last.get("tool") == current_tool_name and last.get("input_hash") == cur_hash:
-            excluded_idx = len(events) - 1
+        group = calls_by_id.get(last.get("call_id_hash"), [])
+        unit_hashes = [_canonical_input_hash(unit) for unit in _review_launch_units(current_tool_name, current_tool_input)]
+        if last.get("tool") == current_tool_name and group and not any(ev["has_result"] for ev in group):
+            if [ev["input_hash"] for ev in group] == unit_hashes:
+                excluded_call = last["call_id_hash"]
 
-    agents: dict[str, dict] = {}
+    agents: dict[str, list[dict]] = {}
+    alias_calls: dict[str, str] = {}
     spawns: list[dict] = []
-    for idx, ev in enumerate(events):
-        if idx == excluded_idx or ev.get("failed"):
+    for ev in events:
+        if (excluded_call and ev.get("call_id_hash") == excluded_call) or ev.get("failed"):
             continue
         is_continuation = bool(ev.get("is_continuation"))
         aliases = [str(a) for a in ev.get("aliases", []) if isinstance(a, str) and a]
@@ -2965,16 +3086,22 @@ def _native_transcript_history(
                 "turns": 1,
                 "numbered": {rd} if rd is not None else set(),
                 "unnumbered": 0 if rd is not None else 1,
+                "shared_turns": set(),
             }
             spawns.append(agent_rec)
             for alias in aliases:
-                agents[alias] = agent_rec
+                call = ev["call_id_hash"]
+                if call and alias_calls.get(alias) == call:
+                    agents[alias].append(agent_rec)
+                else:
+                    agents[alias] = [agent_rec]
+                alias_calls[alias] = call
         else:
             target_hash = str(ev.get("target_hash") or "")
             if not target_hash:
                 continue
-            agent_rec = agents.get(target_hash)
-            if agent_rec is None:
+            matches = agents.get(target_hash, [])
+            if not matches:
                 inferred = str(ev.get("role") or "builder")
                 if inferred in ("review", "adversary"):
                     tkey = ev.get("title_key") if _is_encoded_key(ev.get("title_key")) else None
@@ -2987,23 +3114,29 @@ def _native_transcript_history(
                         "turns": 0,
                         "numbered": set(),
                         "unnumbered": 0,
+                        "shared_turns": set(),
                     }
-                    agents[target_hash] = agent_rec
+                    matches = [agent_rec]
+                    agents[target_hash] = matches
                     spawns.append(agent_rec)
                 else:
                     continue
-            agent_rec["turns"] += 1
-            if agent_rec["role"] in ("review", "adversary"):
-                rd = ev.get("declared_round") if isinstance(ev.get("declared_round"), int) else None
-                if rd is not None:
+            rd = ev.get("declared_round")
+            ev_tkey = ev.get("title_key")
+            for agent_rec in matches:
+                agent_rec["turns"] += 1
+                if agent_rec["role"] not in ("review", "adversary"):
+                    continue
+                if len(matches) > 1:
+                    agent_rec["shared_turns"].add(ev["call_id_hash"] or ev["input_hash"])
+                elif isinstance(rd, int):
                     agent_rec["numbered"].add(rd)
                 else:
                     agent_rec["unnumbered"] += 1
-                ev_tkey = ev.get("title_key") if _is_encoded_key(ev.get("title_key")) else None
-                if agent_rec["title_key"] is None and ev_tkey:
+                if agent_rec["title_key"] is None and _is_encoded_key(ev_tkey):
                     agent_rec["title_key"] = ev_tkey
             for alias in aliases:
-                agents[alias] = agent_rec
+                agents[alias] = matches
     return agents, spawns
 
 
@@ -3029,25 +3162,74 @@ def _native_loop_rounds(
             continue
         g_num: set[int] = set()
         g_un = 0
+        shared_turns: set[str] = set()
         for rec in group:
             if rec is probe:
                 continue
             rec_num = rec["numbered"]
-            if isinstance(rec_num, set):
-                g_num.update(rec_num)
-            extra = max(int(rec["unnumbered"]), int(rec["turns"]) - len(rec_num if isinstance(rec_num, set) else ()))
+            g_num.update(rec_num)
+            shared = rec.get("shared_turns", set())
+            shared_turns.update(shared)
+            extra = max(int(rec["unnumbered"]), int(rec["turns"]) - len(rec_num) - len(shared))
             g_un += max(0, extra)
+        g_un += len(shared_turns)
         eff = effective_review_rounds(g_num, g_un)
         if eff > best_eff:
             best_num, best_un, best_eff = g_num, g_un, eff
     return best_num, best_un
 
 
+def extract_review_round(slug: str, title: str, body: str = "") -> int | None:
+    """Extract a declared review round from launch metadata (or body fallback when unnumbered)."""
+    return _extract_review_round(slug, title, body)
+
+
+def review_round_cap() -> int:
+    """Return the active review-round cap (honoring AGENTS_MAX_REVIEW_ROUNDS)."""
+    return _configured_positive_int("AGENTS_MAX_REVIEW_ROUNDS", DEFAULT_MAX_REVIEW_ROUNDS)
+
+
+def query_review_rounds(
+    home: Path,
+    *,
+    title_key: object,
+    slug_key: object,
+    lane: str,
+    parent_thread: str | None = None,
+    transcript_path: object = None,
+    now_ts: float | None = None,
+) -> tuple[set[int], int]:
+    """Read-only combined review-round count across T3 statev2 and an optional native transcript."""
+    s_num, s_un = _review_rounds_in_statev2(
+        home,
+        parent_thread=parent_thread,
+        title_key=title_key,
+        slug_key=slug_key,
+        lane=lane,
+        now_ts=now_ts,
+    )
+    n_num: set[int] = set()
+    n_un = 0
+    if isinstance(transcript_path, str) and transcript_path.strip():
+        _, spawns = _native_transcript_history(
+            transcript_path,
+            home=home,
+            write_cache=False,
+        )
+        n_num, n_un = _native_loop_rounds(
+            spawns,
+            title_key=title_key,
+            slug_key=slug_key,
+            lane=lane,
+        )
+    return s_num | n_num, s_un + n_un
+
+
 def _deny_review_cap(reason: str) -> dict:
     return _deny(
         f"{reason} Stop looping, quarantine this PR, summarize open/disputed findings for the user, "
-        "and wait for explicit approval (or start the prompt with [extend-review: <reason>] only if "
-        "the user explicitly authorized more rounds)."
+        "and wait for explicit user approval. For an approved fresh review, use the caller's "
+        "[extend-review: <reason>] metadata described in the agent-roles skill."
     )
 
 
@@ -3071,16 +3253,16 @@ def _check_native_continuation(
         current_tool_name=tool_name,
         current_tool_input=unit,
     )
-    agent_rec = agents.get(_digest_str(target)) if target else None
+    matches = agents.get(_digest_str(target), []) if target else []
 
-    if agent_rec is None:
+    if not matches:
         inferred = classify_thread_role(target, summary, body=body) if (target or summary) else "builder"
         if inferred not in ("review", "adversary"):
             if body and REVIEW_SEND_MSG_RE.search(_strip_leading_directives(body)):
                 inferred = _review_lane(target, summary, body)
             else:
                 return None
-        if _has_leading_extension_opt_in(unit, "extend-review"):
+        if _review_extension_approved(tool_name, unit):
             return None
         declared_round = _extract_review_round(target, summary, body)
         if declared_round is not None and declared_round > review_cap:
@@ -3101,47 +3283,48 @@ def _check_native_continuation(
                 )
         return None
 
-    role = agent_rec["role"]
-    if role == "research":
-        return None
-    if role == "builder":
-        if _has_leading_extension_opt_in(unit, "extend-builder"):
-            return None
-        turns = int(agent_rec["turns"])
-        if turns >= builder_cap:
-            return _deny(
-                f"Native builder subagent {target!r} already has {turns} turns (cap {builder_cap}). "
-                "Apply small edits directly, quarantine and escalate to the user, or start a fresh "
-                "builder with a concise handoff (or start the message with [extend-builder: <reason>] "
-                "only if the user explicitly authorized extending)."
-            )
-        return None
+    for agent_rec in matches:
+        role = agent_rec["role"]
+        if role == "research":
+            continue
+        if role == "builder":
+            if _has_leading_extension_opt_in(unit, "extend-builder"):
+                continue
+            turns = int(agent_rec["turns"])
+            if turns >= builder_cap:
+                return _deny(
+                    f"Native builder subagent {target!r} already has {turns} turns (cap {builder_cap}). "
+                    "Apply small edits directly, quarantine and escalate to the user, or start a fresh "
+                    "builder with a concise handoff (or start the message with [extend-builder: <reason>] "
+                    "only if the user explicitly authorized extending)."
+                )
+            continue
 
-    # Reviewer or adversary continuation.
-    if _has_leading_extension_opt_in(unit, "extend-review"):
-        return None
-    lane = agent_rec["lane"]
-    declared_round = _extract_review_round("", summary, body)
-    if declared_round is not None and declared_round > review_cap:
-        return _deny_review_cap(
-            f"Review round {declared_round} exceeds the {review_cap}-round cap "
-            f"(agent-roles budget: 3 default, {review_cap} max)."
+        # Reviewer or adversary continuation.
+        if _review_extension_approved(tool_name, unit):
+            continue
+        lane = agent_rec["lane"]
+        declared_round = _extract_review_round("", summary, body)
+        if declared_round is not None and declared_round > review_cap:
+            return _deny_review_cap(
+                f"Review round {declared_round} exceeds the {review_cap}-round cap "
+                f"(agent-roles budget: 3 default, {review_cap} max)."
+            )
+        cur_tkey, cur_skey = review_loop_keys("", summary, body)
+        tkey = agent_rec["title_key"] or cur_tkey
+        skey = agent_rec["slug_key"] or cur_skey
+        s_num, s_un = _review_rounds_in_statev2(
+            home, parent_thread=parent_thread, title_key=tkey, slug_key=skey, lane=lane,
         )
-    cur_tkey, cur_skey = review_loop_keys("", summary, body)
-    tkey = agent_rec["title_key"] or cur_tkey
-    skey = agent_rec["slug_key"] or cur_skey
-    s_num, s_un = _review_rounds_in_statev2(
-        home, parent_thread=parent_thread, title_key=tkey, slug_key=skey, lane=lane,
-    )
-    n_num, n_un = _native_loop_rounds(spawns, title_key=tkey, slug_key=skey, lane=lane)
-    combined_rounds = effective_review_rounds(s_num | n_num, s_un + n_un)
-    effective_prior = max(int(agent_rec["turns"]), combined_rounds)
-    if effective_prior >= review_cap:
-        label = cur_tkey or cur_skey or target or "this loop"
-        return _deny_review_cap(
-            f"Review round cap reached for {label!r} ({lane} lane already has {effective_prior} "
-            f"completed/active rounds, cap {review_cap})."
-        )
+        n_num, n_un = _native_loop_rounds(spawns, title_key=tkey, slug_key=skey, lane=lane)
+        combined_rounds = effective_review_rounds(s_num | n_num, s_un + n_un)
+        effective_prior = max(int(agent_rec["turns"]), combined_rounds)
+        if effective_prior >= review_cap:
+            label = cur_tkey or cur_skey or target or "this loop"
+            return _deny_review_cap(
+                f"Review round cap reached for {label!r} ({lane} lane already has {effective_prior} "
+                f"completed/active rounds, cap {review_cap})."
+            )
     return None
 
 
@@ -3175,7 +3358,7 @@ def _check_review_round_cap_unit(
     declared_round = _extract_review_round(slug, title, body)
     lane = role
 
-    if _has_leading_extension_opt_in(unit, "extend-review"):
+    if _review_extension_approved(tool_name, unit):
         if batch_entries is not None:
             batch_entries.append((lane, title_key, slug_key, declared_round))
         return None
@@ -3199,7 +3382,7 @@ def _check_review_round_cap_unit(
         home=home,
         current_tool_use_id=cur_id,
         current_tool_name=tool_name,
-        current_tool_input=unit,
+        current_tool_input=_unwrap_input(payload) if tool_name == "invoke_subagent" else unit,
     )
     n_num, n_un = _native_loop_rounds(spawns, title_key=title_key, slug_key=slug_key, lane=lane)
     b_num: set[int] = set()
@@ -3254,38 +3437,28 @@ def _check_review_round_cap(payload: dict, home: Path | None = None) -> dict | N
             builder_cap=builder_cap,
         )
 
-    if tool_name in ("mcp__t3-code__create_threads", "mcp__t3_code__create_threads") and isinstance(tool_input.get("threads"), list):
-        batch_entries: list[tuple[str, str | None, str | None, int | None]] = []
-        for item in tool_input["threads"]:
-            if not isinstance(item, dict):
-                continue
-            denied = _check_review_round_cap_unit(
-                item,
-                tool_name=tool_name,
-                payload=payload,
-                parent_thread=parent_thread,
-                home=root_home,
-                cap=cap,
-                builder_cap=builder_cap,
-                batch_entries=batch_entries,
-            )
-            if denied:
-                return denied
-        return None
-
-    return _check_review_round_cap_unit(
-        tool_input,
-        tool_name=tool_name,
-        payload=payload,
-        parent_thread=parent_thread,
-        home=root_home,
-        cap=cap,
-        builder_cap=builder_cap,
-    )
+    batch_entries: list[tuple[str, str | None, str | None, int | None]] = []
+    for item in _review_launch_units(tool_name, tool_input):
+        denied = _check_review_round_cap_unit(
+            item,
+            tool_name=tool_name,
+            payload=payload,
+            parent_thread=parent_thread,
+            home=root_home,
+            cap=cap,
+            builder_cap=builder_cap,
+            batch_entries=batch_entries,
+        )
+        if denied:
+            return denied
+    return None
 
 
 def guard(payload: dict, home: Path | None = None) -> dict | None:
-    tool = payload.get("tool_name")
+    raw_tool = payload.get("tool_name")
+    tool = canonical_tool_name(raw_tool)
+    if tool != raw_tool:
+        payload = {**payload, "tool_name": tool}
     if tool in THREAD_TRANSFER_TOOLS:
         return _check_child_no_delegation(payload, home=home)
     if tool not in TOOLS:

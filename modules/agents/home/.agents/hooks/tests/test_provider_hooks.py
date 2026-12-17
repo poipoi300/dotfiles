@@ -483,6 +483,34 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(denied_send["decision"], "deny")
         self.assertIn("fresh delegate_task", denied_send["reason"])
 
+        # Direct T3 MCP tool aliases (Codex `mcp__t3_code_direct__*` / Claude `mcp__t3-code-direct__*`)
+        # match `model_guard.MATCHER` and enforce identical guards through `native.dispatch`.
+        for provider, tool_name in (
+            ("codex", "mcp__t3_code_direct__delegate_task"),
+            ("claude", "mcp__t3-code-direct__delegate_task"),
+        ):
+            self.assertRegex(tool_name, model_guard.MATCHER)
+            denied_direct = native.dispatch(provider, {
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool_name,
+                "tool_input": {
+                    "task": "build feature",
+                    "target": {"providerInstanceId": "claudeAgent", "model": "claude-opus-5-5", "options": {"effort": "max"}},
+                },
+            })
+            self.assertEqual(denied_direct.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", (provider, tool_name))
+        for provider, send_tool in (
+            ("codex", "mcp__t3_code_direct__t3_thread_send"),
+            ("claude", "mcp__t3-code-direct__t3_thread_send"),
+        ):
+            self.assertRegex(send_tool, model_guard.MATCHER)
+            denied_direct_send = native.dispatch(provider, {
+                "hook_event_name": "PreToolUse",
+                "tool_name": send_tool,
+                "tool_input": {"threadId": "thread:delegated-task:review-105-r1", "message": "Round 2 review of #171"},
+            })
+            self.assertEqual(denied_direct_send.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", (provider, send_tool))
+
         # Antigravity native send_message enforces the 5-round cap on spawned reviewer subagents,
         # while ignoring failed TOOL_RESPONSE status=ERROR turns so a retry of round 5 succeeds (R12).
         with tempfile.TemporaryDirectory(prefix="agy-rev-cont-") as td:

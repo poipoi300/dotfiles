@@ -49,7 +49,10 @@ provider, model, and effort only if exposed.
 If the host already runs that provider and you need no extra settings, use
 the native subagent (T3's native-tool rule). Otherwise in T3, use
 `delegate_task` every round (`role: "review"`, `mode: "async"`). Save
-`taskId`. New `clientRequestId` per round. `childThreadId` is storage, not
+`taskId`. Generate each round's `clientRequestId` / native launch metadata with
+`agent-roles` "Coordinator-side round identity" (`scripts/review_round.py`,
+sharing the open round with parallel sidecars and timeout restarts while keeping
+round bookkeeping out of the reviewer prompt). `childThreadId` is storage, not
 the next target. Do not use `t3_thread_send`, `create_threads`, or
 `t3_thread_launch` for review.
 
@@ -66,17 +69,18 @@ disclose a same-family review in the report and the PR line.
 Do not edit scoped files while review runs. Wait for the notice. Do not
 poll or start a second reviewer. Timeout, error, or no reply is not
 approval. If the reviewer fails to start, times out, errors, or gives no
-reply: cancel it, verify it stopped, and restart once with the ledger. If
+reply: cancel it, verify it stopped, and launch one fresh task with the same
+artifact brief and a new seat attempt on the open round. If
 that fails too, ask the user. Under full-send or full-stop, leave the PR
 unmerged.
 
-Round 1 brief (T3 children get no history). Resolve `~` and pass the
-absolute path of `~/.agents/roles/reviewer.md` for severities and format:
+Use this brief for each fresh review. Resolve `~` and pass the absolute
+path of `~/.agents/roles/reviewer.md` for severities and format:
 
 ```
 Review only. Do not edit, commit, push, comment on PRs, or start subagents.
 Repo: <abs path> Base: <sha> Intent: <intent> Out of scope: <scope> Checks: <results>
-User's requirements, verbatim: <quote>
+User's artifact requirements, verbatim: <quote>
 See: git diff <base> [-- <paths>]; git status --short (read untracked).
 Read surrounding code. Find bugs, broken callers, mismatch with intent.
 Skip style unless it hides a bug. Hold to the smallest change. Flag code,

@@ -148,11 +148,10 @@ clones that differ only by renaming.
 Return plain text, one hypothesis per line, as
 `<garbled path>:<line> <hypothesis>`.
 
-**Phase 2.** You receive your hypotheses with the real names restored, and the
-real code. For each hypothesis, write a witness, or withdraw it as an advisory
-entry with the reason. A common witness: the name or docstring promises what
-the body does not do; cite it as the intent. Do not rewrite a hypothesis to fit
-what the names suggest.
+**Behavior verification.** Inspect the named code locations and run the
+scoped scenarios against the real artifact. Write witnesses for the behavior
+you observe. A name or docstring can establish the expected behavior when it
+makes a concrete promise about what the implementation does.
 
 ### security (blocks when in scope)
 

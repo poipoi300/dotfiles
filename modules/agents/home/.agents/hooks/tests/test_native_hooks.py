@@ -1213,6 +1213,46 @@ class ModelGuardTests(unittest.TestCase):
                 ],
             }), {})
 
+    def test_generated_review_metadata_takes_precedence_over_task_prose(self):
+        slug = "issue-42--council-r1-correctness"
+        self.assertEqual(
+            model_guard.review_loop_keys(slug, "Correctness check", "Check fix for #99."),
+            ("#42", "#42"),
+        )
+        for tool, metadata in (
+            ("mcp__t3-code__delegate_task", {"role": "review"}),
+            ("Agent", {"subagent_type": "reviewer"}),
+        ):
+            self.assertEqual(
+                model_guard.classify_launch_role(
+                    tool, metadata, slug, "Council #42 (correctness)",
+                    "Inspect changes to the roles/adversary.md template.",
+                ),
+                "review",
+            )
+
+        for slug in (
+            "fix-auth--council-r1-data-structures",
+            "fix-auth--council-r1-a-try2",
+            "research-api--council-r1-data-structures-try2",
+        ):
+            self.assertEqual(model_guard.classify_thread_role(slug, ""), "review", slug)
+        label = model_guard.native_review_label("review-round--council-r1-a")
+        self.assertEqual(model_guard.extract_review_round(label, ""), 1)
+        self.assertEqual(model_guard.review_loop_keys(label, "", "Check fix for #99."), ("review-round", "review-round"))
+        self.assertEqual(
+            model_guard.review_loop_keys("issue-42-wave-a--council-r1-a", ""),
+            ("#42 wave a", "#42 wave a"),
+        )
+        self.assertEqual(
+            model_guard.review_loop_keys("issue-42-council-r1-correctness", "Correctness check", "Check fix for #99."),
+            (None, "#42"),
+        )
+        self.assertEqual(
+            model_guard.review_loop_keys("brand-new-id-review", "", "Review only for #42."),
+            ("#42", "brand-new-id"),
+        )
+
     def test_native_reviewer_continuations_enforced_across_codex_claude_and_antigravity(self):
         # 1) Codex spawn_agent + 4 followup_task turns (= 5 rounds) blocks the 5th followup_task (Round 6).
         codex_tr = self.home / "codex-review.jsonl"
