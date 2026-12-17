@@ -7,6 +7,12 @@ directory links (Codex ignores per-file symlinked `SKILL.md` files under `~/.age
 so `sync.py` links each such skill directory to its real source directory in `~/.codex/skills`).
 There is no copied library to keep in sync. The module README covers how Antigravity and Grok are wired.
 
+The deterministic router reads `APP.md` from `~/.agents/apps/<id>/` and from opted-in
+`~/.agents/skills/<id>/` bundles. The presence of a skill's `APP.md` is the opt-in.
+Blender modeling uses this path without a native `SKILL.md` entry. Its scripts and
+references stay in their existing directory. See `skills/skill-creator/SKILL.md` for
+the authoring convention and the `apps` skill for manual lookup.
+
 `~/.agents/AGENTS.md` is the common instruction source, linked into the providers' native
 global instruction paths. Project `AGENTS.md` files remain project-owned. Changing shared
 instructions or skills does not rewrite a currently running conversation's loaded context;

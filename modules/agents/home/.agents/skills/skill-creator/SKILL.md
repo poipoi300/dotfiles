@@ -67,8 +67,14 @@ description: When the user asks to write or test a skill.
 ```
 
 ### Local Placement
-- Shared personal skills live in `~/dotfiles/modules/agents/home/.agents/skills/<skill-name>/` (deployed via `arcus` to `~/.agents/skills/` and linked into Claude/Antigravity by `sync.py`; Codex and Grok discover `~/.agents/skills/` natively). Load the `system-changes` skill before adding or changing dotfiles-managed skills.
+- Shared personal skills live in `~/dotfiles/modules/agents/home/.agents/skills/<skill-name>/` and deploy via `arcus` to `~/.agents/skills/`. Claude and Codex use links managed by `sync.py`. Antigravity and Grok read the shared directory directly. Load the `system-changes` skill before adding or changing dotfiles-managed skills.
 - Project-local skills live in `<repo>/.agents/skills/<skill-name>/` (with a `.claude/skills/<skill-name>` symlink when needed).
+
+### Router-Gated Shared Skills
+- Keep shared policy and workflow skills discoverable through `SKILL.md`. Use `~/.agents/apps/<id>/APP.md` for site or app playbooks with account-specific instructions.
+- For a tool-scoped shared skill, opt in with `~/.agents/skills/<skill-name>/APP.md`. Put the procedure in the body and put `id` (matching the folder), `description`, and `[triggers]` in `+++`-delimited TOML frontmatter. Define at least one trigger. Use distinctive exact phrases, domains or binary names for full injection. Use weaker phrases or dot-prefixed extensions such as `.blend` for candidate hints. Keep scripts and references beside the playbook.
+- Use the description form `Auto-injected by the router hook on <signals>. Load manually only when <condition> and the playbook is not already in context.` The discoverable `apps` skill provides manual lookup. To retain a native skill entry, use the same description form in portable `SKILL.md` YAML and link `APP.md` from its body. Omit `SKILL.md` when the playbook should leave the native skill list.
+- Private integrations can use the same layout in `agents-private`. Keep account overlays and private context in that module.
 
 ## 3. Authoring Workflow
 
@@ -95,11 +101,19 @@ Pass `--openai-yaml` (or `--interface key=value`) only when Codex UI metadata or
 - Keep supporting references self-contained, 1 level deep, and linked with relative Markdown paths.
 
 ### Step 4: Validate Structure & Metadata
-Run the validator on every new or edited skill:
+Run the native validator for each new or edited bundle that includes `SKILL.md`:
 ```bash
 python3 -I -B ~/.agents/skills/skill-creator/scripts/quick_validate.py <skill-dir>
 ```
 Fix every reported frontmatter, nested `SKILL.md`, or unfinished `[TODO:...]` failure before testing or deploying.
+
+For a router-gated card, run the manifest, portable-content, and local provider hook checks from the dotfiles checkout's `modules/agents/home/.agents` directory:
+
+```bash
+python3 -I -B -m unittest discover -s tests -p test_app_manifests.py
+python3 -I -B -m unittest discover -s tests -p test_portable_content.py
+python3 -I -B -m unittest discover -s hooks/tests -p test_app_router.py
+```
 
 ## 4. Risk-Matched Testing & Iteration
 
@@ -112,7 +126,7 @@ Pick the lightest verification mode that matches the skill's failure risk. Do no
 | **Mode C: TDD Pressure Testing (Iron Law)** | Discipline & guardrail skills (rules agents rationalize skipping under time, sunk-cost, or authority pressure) | Rule compliance holds under combined realistic pressures; loopholes closed |
 
 ### Mode A — Quick Validation & Independent Forward-Test
-1. Run `quick_validate.py` and any bundled script unit tests (`python3 -I -B -m unittest ...`).
+1. Run the checks in Step 4 and any bundled script unit tests (`python3 -I -B -m unittest ...`).
 2. When non-trivial behavior changed, run a clean blind subagent trial: give it only the skill and raw inputs (never your conclusions or expected answer) and inspect whether it produces the right outcome.
 
 ### Mode B — Output Evals & Benchmark Loop
@@ -154,8 +168,8 @@ Before shipping any skill with a new or edited `description`, test it against **
 
 ## 5. Deployment Checklist
 
-- [ ] `python3 -I -B ~/.agents/skills/skill-creator/scripts/quick_validate.py <skill-dir>` passes.
+- [ ] The playbook or native skill passes its Step 4 checks.
 - [ ] All bundled script unit tests pass (using temporary directories only; zero dirty repo artifacts).
-- [ ] Every relative Markdown link in `SKILL.md` and `references/` resolves to an existing file, and no dead/placeholder references remain.
+- [ ] Every relative Markdown link in the skill card and its `references/` resolves to an existing file.
 - [ ] Appropriate testing mode (A, B, or C) + trigger check completed for the skill's risk level.
 - [ ] For dotfiles-managed skills: follow `system-changes` (`arcus plan` -> `arcus apply -y < /dev/null` -> `python3 -I -B ~/.agents/launch.py sync` -> `python3 -I -B ~/.agents/sync.py check`), update `modules/agents/home/.agents/tests/test_portable_content.py` and READMEs when adding/renaming a shared skill, and verify discovery in a fresh provider session.

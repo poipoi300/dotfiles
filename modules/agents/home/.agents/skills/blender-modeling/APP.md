@@ -1,8 +1,14 @@
----
-name: blender-modeling
-description: Use when creating, editing, fitting, auditing, or rendering 3D models, characters, assemblies, or scenes in Blender — through the Blender MCP, Python scripts, or headless Blender CLI.
-license: GPL-2.0-or-later
----
++++
+id = "blender-modeling"
+description = "Auto-injected by the router hook on Blender matches. Load manually only when working in Blender and the playbook is not already in context."
+
+[triggers]
+exact = ["blender", "blender-cli", "bpy", "bl_shape"]
+weak = [".blend", "blend file"]
+binaries = ["blender", "blender-cli"]
++++
+
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 
 # Blender Modeling
 
