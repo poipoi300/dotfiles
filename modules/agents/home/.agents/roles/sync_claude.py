@@ -6,12 +6,15 @@ import argparse
 import hashlib
 import json
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 import tomllib
+
+STATE_FILE = "claude-adapter-state.json"
 
 
 def digest(content: bytes) -> str:
@@ -148,25 +151,98 @@ def agent_files(agents_dir: Path, suffix: str, *, follow_links: bool) -> Iterato
 
 
 def refuse_shadowing(agents_dir: Path, adapters: dict[Path, str], suffix: str,
-                     declared_name: Callable[[Path], str], *, follow_links: bool) -> None:
+                     declared_name: Callable[[Path], str], *, follow_links: bool,
+                     ignored: Iterable[Path] = ()) -> None:
     """Refuse when another agent file in the folder declares a role's name.
 
     Providers resolve agents by declared name, not by file name, so a hand-written agent (or an
-    adapter left behind by a renamed brief) would win over the generated one, or lose to it,
-    while the check reports the adapters current. Names compare case-insensitively, the way the
-    catalog keeps role names unique. Nested folders are searched for every provider, as Claude,
-    Codex and Antigravity read them; where a provider does not, this only refuses a file it
-    would have ignored. `follow_links` says whether the provider's loader enters linked folders
-    (see README.md)."""
+    edited or untracked adapter left behind by a renamed brief) would win over the generated one,
+    or lose to it, while the check reports the adapters current. Names compare case-insensitively,
+    the way the catalog keeps role names unique. Nested folders are searched for every provider,
+    as Claude, Codex and Antigravity read them; where a provider does not, this only refuses a
+    file it would have ignored. `follow_links` says whether the provider's loader enters linked
+    folders (see README.md). Paths in `ignored` are unmodified stale adapters queued for removal."""
     roles = {name.casefold(): name for name in adapters.values()}
+    skipped = {path.absolute() for path in (*adapters, *ignored)}
     for path in agent_files(agents_dir, suffix, follow_links=follow_links):
         relative = path.relative_to(agents_dir)
-        if path in adapters:
+        if path.absolute() in skipped:
             continue
         role = roles.get(declared_name(path).casefold())
         if role is not None:
             raise ValueError(f"{relative.as_posix()} also declares the {role} role; rename or remove it "
                              "so the generated adapter is the only agent with that name")
+
+
+def read_regular_file(path: Path) -> bytes | None:
+    """Read `path` only when it is a regular file, without following a final symlink."""
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        with os.fdopen(descriptor, "rb") as stream:
+            descriptor = -1
+            return stream.read()
+    except OSError:
+        return None
+    finally:
+        if descriptor != -1:
+            os.close(descriptor)
+
+
+def load_state(state_path: Path) -> dict[str, str]:
+    if state_path.is_symlink():
+        # A link, dangling or not, would read or write state outside the roles folder.
+        raise ValueError(f"Refusing to write a role adapter or its state through a symlink: {state_path.name}")
+    if not state_path.exists():
+        return {}
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    if not isinstance(state, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in state.items()):
+        raise ValueError(f"Invalid role adapter state: {state_path.name}")
+    return state
+
+
+def stale_adapters(agents_dir: Path, targets: Iterable[Path], previous: dict[str, str], suffix: str) -> dict[Path, str]:
+    """Previously generated adapters in `agents_dir` no longer targeted whose bytes still match state."""
+    agents_abs = agents_dir.absolute()
+    target_keys = {str(path.absolute()) for path in targets}
+    stale: dict[Path, str] = {}
+    for recorded, expected in sorted(previous.items()):
+        if recorded in target_keys:
+            continue
+        path = Path(recorded)
+        if (not path.is_absolute() or path.parent != agents_abs
+                or path.name in ("", ".", "..") or path.name.startswith(".") or not path.name.endswith(suffix)):
+            continue
+        local = agents_dir / path.name
+        if str(local.absolute()) != recorded:
+            continue
+        content = read_regular_file(local)
+        if content is not None and digest(content) == expected:
+            stale[local] = expected
+    return stale
+
+
+def remove_stale_adapter(path: Path, expected: str) -> bool:
+    """Re-verify `path` is still an unmodified regular file matching `expected` before unlinking.
+
+    Returns True when unlinked, False when already absent, and raises ValueError if modified,
+    replaced, or unreadable so the file and adapter state stay preserved for recovery."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    content = read_regular_file(path)
+    if content is None or digest(content) != expected:
+        raise ValueError(f"Refusing to remove a modified or replaced adapter: {path.name}")
+    path.unlink(missing_ok=True)
+    return True
 
 
 def replace_file(path: Path, content: bytes) -> None:
@@ -181,19 +257,26 @@ def replace_file(path: Path, content: bytes) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def write_adapters(outputs: dict[Path, bytes], state_path: Path, label: str, *, write: bool,
-                   recognized: dict[str, str] | None = None) -> int:
-    """Write changed adapters, refusing to replace a file this generator did not write last.
+def write_adapters(agents_dir: Path, targets: dict[Path, dict], outputs: dict[Path, bytes], state_path: Path,
+                   label: str, suffix: str, declared_name: Callable[[Path], str], *, follow_links: bool,
+                   write: bool, recognized: dict[str, str] | None = None) -> int:
+    """Write changed adapters and remove unmodified stale ones recorded in state.
 
-    `recognized` maps file names to extra digests that may be replaced (pre-migration files)."""
+    Validates symlinks, shadowing (excluding stale adapters that will be removed), and overwrite
+    safety before changing any file. `recognized` maps file names to extra digests that may be
+    replaced (pre-migration files)."""
     for path in (*outputs, state_path):
         if path.is_symlink():
             # A link, dangling or not, would make the write land outside the agents folder.
             raise ValueError(f"Refusing to write a role adapter or its state through a symlink: {path.name}")
+    previous = load_state(state_path)
+    stale = stale_adapters(agents_dir, outputs, previous, suffix)
+    refuse_shadowing(agents_dir, {path: role["name"] for path, role in targets.items()}, suffix, declared_name,
+                     follow_links=follow_links, ignored=stale)
     changed = {path: content for path, content in outputs.items() if not path.exists() or path.read_bytes() != content}
     state = {str(path.absolute()): digest(content) for path, content in outputs.items()}
     state_bytes = (json.dumps(state, indent=2) + "\n").encode("utf-8")
-    if not changed:
+    if not changed and not stale:
         # Files identical to the generated output are this generator's; record them if a
         # previous run wrote the adapters but not its state.
         if write and (state_path.read_bytes() if state_path.exists() else None) != state_bytes:
@@ -201,30 +284,41 @@ def write_adapters(outputs: dict[Path, bytes], state_path: Path, label: str, *, 
         print(f"All {len(outputs)} {label} role adapters are current.")
         return 0
     if not write:
-        print(f"{label} role adapters need regeneration: " + ", ".join(path.name for path in changed))
+        parts = []
+        if changed:
+            parts.append(", ".join(path.name for path in changed))
+        if stale:
+            parts.append("remove " + ", ".join(path.name for path in stale))
+        print(f"{label} role adapters need regeneration: " + "; ".join(parts))
         return 1
-    previous = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     for path in changed:
         accepted = {previous.get(str(path.absolute())), (recognized or {}).get(path.name)}
         if path.exists() and digest(path.read_bytes()) not in accepted:
             raise ValueError(f"Refusing to overwrite an unrecognized or edited adapter: {path.name}")
     for path, content in changed.items():
         replace_file(path, content)
+    removed = sum(remove_stale_adapter(path, expected) for path, expected in stale.items())
     replace_file(state_path, state_bytes)
-    print(f"Regenerated {len(changed)} {label} role adapters.")
+    if changed and removed:
+        print(f"Regenerated {len(changed)} and removed {removed} stale {label} role adapters.")
+    elif changed:
+        print(f"Regenerated {len(changed)} {label} role adapters.")
+    elif removed:
+        print(f"Removed {removed} stale {label} role adapters.")
+    else:
+        print(f"All {len(outputs)} {label} role adapters are current.")
     return 0
 
 
 def synchronize(roles_dir: Path, agents_dir: Path, *, write: bool = False) -> int:
     targets = {agents_dir / role["brief"]: role for role in load_catalog(roles_dir)}
     outputs = {path: render_adapter(role, roles_dir) for path, role in targets.items()}
-    # Claude enters linked folders (see README.md).
-    refuse_shadowing(agents_dir, {path: role["name"] for path, role in targets.items()}, ".md", markdown_agent_name,
-                     follow_links=True)
     # Digests of pre-migration hand-written agents that may be replaced; absent on a fresh machine.
     baseline_path = roles_dir / "migration-baseline.json"
     legacy = json.loads(baseline_path.read_text(encoding="utf-8")).get("legacyAgents", {}) if baseline_path.exists() else {}
-    return write_adapters(outputs, roles_dir / "claude-adapter-state.json", "Claude", write=write, recognized=legacy)
+    # Claude enters linked folders (see README.md).
+    return write_adapters(agents_dir, targets, outputs, roles_dir / STATE_FILE, "Claude", ".md", markdown_agent_name,
+                          follow_links=True, write=write, recognized=legacy)
 
 
 def main() -> int:

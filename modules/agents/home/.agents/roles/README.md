@@ -46,9 +46,13 @@ python3 -I -B ~/.agents/roles/sync_grok.py --write
 
 The check is read-only (0 current, 1 regeneration needed, 2 invalid input).
 Writes refuse files changed outside the renderer; reconcile those edits first.
-Checks and writes also refuse (2) while another agent in the same folder declares a role's
-name, such as a hand-written `my-reviewer.md` with `name: reviewer` or an adapter left behind by
-a renamed brief: the provider would load one of them by name. Rename or remove it.
+When a brief is renamed or a role is removed from `catalog.json`, `--write` removes any stale
+adapter inside that agents folder recorded in `*-adapter-state.json` whose digest still matches
+(never following symlinks or deleting paths outside the folder); check mode reports 1 without
+deleting it. Checks and writes still refuse (2) while another agent in the same folder declares
+a role's name, such as a hand-written `my-reviewer.md` with `name: reviewer` or an edited or
+untracked adapter left behind by a renamed brief: the provider would load one of them by name.
+Rename or remove it.
 The search covers nested folders for every provider, and linked folders for those whose loader
 enters them, with each real folder read once and unreadable folders or unstatable, broken, or
 looping links skipped so link cycles end. Observed with throwaway, network-less fixture homes

@@ -647,6 +647,292 @@ class RoleAdapterTests(unittest.TestCase):
                 finally:
                     filelink.unlink()
 
+    def copy_roles_fixture(self, name: str) -> Path:
+        roles = self.out / name
+        shutil.copytree(self.roles, roles, ignore=shutil.ignore_patterns("archive", "*-state.json", "__pycache__"))
+        return roles
+
+    def rename_brief(self, roles: Path, role_name: str, new_brief: str) -> None:
+        catalog_path = roles / "catalog.json"
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        role = next(entry for entry in catalog["roles"] if entry["name"] == role_name)
+        (roles / role["brief"]).rename(roles / new_brief)
+        role["brief"] = new_brief
+        catalog_path.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+
+    def test_renaming_a_brief_removes_unmodified_old_adapter_and_refuses_edited_one(self):
+        for renderer, suffix in (("sync_claude", ".md"), ("sync_codex", ".toml"),
+                                 ("sync_grok", ".md"), ("sync_antigravity", ".md")):
+            with self.subTest(renderer=renderer), mock.patch("sys.stdout", new_callable=StringIO):
+                roles = self.copy_roles_fixture(f"roles-{renderer}-rename")
+                module = load(f"copied_{renderer}_rename", roles / f"{renderer}.py")
+                agents = self.out / f"{renderer}-rename"
+                self.assertEqual(module.synchronize(roles, agents, write=True), 0)
+                old = agents / f"reviewer{suffix}"
+                new = agents / f"code-reviewer{suffix}"
+                self.assertTrue(old.is_file())
+                self.rename_brief(roles, "reviewer", "code-reviewer.md")
+                # Read-only check reports regeneration needed without deleting the old adapter.
+                self.assertEqual(module.synchronize(roles, agents), 1)
+                self.assertTrue(old.is_file())
+                self.assertFalse(new.exists())
+                # Writing removes the unmodified old adapter and creates the new one.
+                self.assertEqual(module.synchronize(roles, agents, write=True), 0)
+                self.assertFalse(old.exists())
+                self.assertTrue(new.is_file())
+                self.assertEqual(module.synchronize(roles, agents), 0)
+                # An edited old adapter is refused and preserved when its brief is renamed again.
+                unmodified_bytes = new.read_bytes()
+                edited_text = new.read_text(encoding="utf-8") + "\n# local edit\n"
+                new.write_text(edited_text, encoding="utf-8")
+                self.rename_brief(roles, "reviewer", "final-reviewer.md")
+                final = agents / f"final-reviewer{suffix}"
+                for write in (False, True):
+                    with self.assertRaisesRegex(ValueError, "also declares the reviewer role"):
+                        module.synchronize(roles, agents, write=write)
+                self.assertEqual(new.read_text(encoding="utf-8"), edited_text)
+                self.assertFalse(final.exists())
+                # An unmodified adapter that is absent from state (untracked) is also refused and preserved.
+                new.write_bytes(unmodified_bytes)
+                state_path = roles / module.STATE_FILE
+                state_path.unlink()
+                for write in (False, True):
+                    with self.assertRaisesRegex(ValueError, "also declares the reviewer role"):
+                        module.synchronize(roles, agents, write=write)
+                self.assertEqual(new.read_bytes(), unmodified_bytes)
+                self.assertFalse(final.exists())
+
+    def test_rename_refusals_preserve_unmodified_old_adapter_and_conflicting_files(self):
+        roles = self.copy_roles_fixture("roles-rename-conflicts")
+        claude = load("copied_sync_claude_conflicts", roles / "sync_claude.py")
+        agents = self.out / "claude-conflicts"
+        with mock.patch("sys.stdout", new_callable=StringIO):
+            self.assertEqual(claude.synchronize(roles, agents, write=True), 0)
+            old = agents / "reviewer.md"
+            old_bytes = old.read_bytes()
+            state_path = roles / claude.STATE_FILE
+            state_bytes = state_path.read_bytes()
+            self.rename_brief(roles, "reviewer", "code-reviewer.md")
+            new = agents / "code-reviewer.md"
+            # 1. Another untracked agent declaring the same role blocks removal and writes.
+            shadow = agents / "hand-reviewer.md"
+            shadow.write_text("---\nname: reviewer\ndescription: mine\n---\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "hand-reviewer.md also declares the reviewer role"):
+                claude.synchronize(roles, agents, write=True)
+            self.assertEqual(old.read_bytes(), old_bytes)
+            self.assertFalse(new.exists())
+            self.assertEqual(state_path.read_bytes(), state_bytes)
+            shadow.unlink()
+            # 2. An unrecognized file already at the new target path blocks removal and writes.
+            new.write_text("---\nname: custom\ndescription: mine\n---\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unrecognized or edited adapter"):
+                claude.synchronize(roles, agents, write=True)
+            self.assertEqual(old.read_bytes(), old_bytes)
+            self.assertEqual(new.read_text(encoding="utf-8"), "---\nname: custom\ndescription: mine\n---\n")
+            self.assertEqual(state_path.read_bytes(), state_bytes)
+            new.unlink()
+            # 3. A symlink at the new target path blocks removal and writes without touching its target.
+            external = self.out / "external-target.md"
+            new.symlink_to(external)
+            with self.assertRaisesRegex(ValueError, "through a symlink"):
+                claude.synchronize(roles, agents, write=True)
+            self.assertEqual(old.read_bytes(), old_bytes)
+            self.assertTrue(new.is_symlink())
+            self.assertFalse(external.exists())
+            new.unlink()
+            # 4. A symlinked state file is refused before reading or deleting anything.
+            saved_state = self.out / "saved-state.json"
+            saved_state.write_bytes(state_bytes)
+            state_path.unlink()
+            state_path.symlink_to(saved_state)
+            with self.assertRaisesRegex(ValueError, "through a symlink"):
+                claude.synchronize(roles, agents, write=True)
+            self.assertEqual(old.read_bytes(), old_bytes)
+            self.assertEqual(saved_state.read_bytes(), state_bytes)
+            state_path.unlink()
+            state_path.write_bytes(state_bytes)
+            # 5. Malformed state fails cleanly without removing anything.
+            state_path.write_text("[]\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid role adapter state"):
+                claude.synchronize(roles, agents, write=True)
+            self.assertEqual(old.read_bytes(), old_bytes)
+
+    def test_stale_cleanup_never_follows_symlinks_or_deletes_external_paths(self):
+        roles = self.copy_roles_fixture("roles-rename-symlinks")
+        claude = load("copied_sync_claude_symlinks", roles / "sync_claude.py")
+        agents = self.out / "claude-symlinks"
+        with mock.patch("sys.stdout", new_callable=StringIO):
+            self.assertEqual(claude.synchronize(roles, agents, write=True), 0)
+            old = agents / "reviewer.md"
+            old_bytes = old.read_bytes()
+            state_path = roles / claude.STATE_FILE
+            # Replace the tracked adapter with a symlink to an external file carrying the exact same bytes.
+            outside = self.out / "outside-reviewer.md"
+            outside.write_bytes(old_bytes)
+            old.unlink()
+            old.symlink_to(outside)
+            self.rename_brief(roles, "reviewer", "code-reviewer.md")
+            with self.assertRaisesRegex(ValueError, "reviewer.md also declares the reviewer role"):
+                claude.synchronize(roles, agents, write=True)
+            self.assertTrue(old.is_symlink())
+            self.assertEqual(outside.read_bytes(), old_bytes)
+            # A dangling or non-shadowing symlink at a formerly tracked path is preserved, not unlinked.
+            old.unlink()
+            dangling_target = self.out / "missing-target.md"
+            old.symlink_to(dangling_target)
+            # Inject paths outside agents_dir (sibling, traversal, nested) with matching digests into state.
+            sibling = self.out / "outside-keep.md"
+            sibling.write_text("keep outside\n", encoding="utf-8")
+            nested = agents / "nested" / "keep.md"
+            nested.parent.mkdir()
+            nested.write_text("keep nested\n", encoding="utf-8")
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            state[str(sibling.absolute())] = claude.digest(sibling.read_bytes())
+            state[f"{agents.absolute()}/../{sibling.name}"] = claude.digest(sibling.read_bytes())
+            state[str(nested.absolute())] = claude.digest(nested.read_bytes())
+            state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            self.assertEqual(claude.synchronize(roles, agents, write=True), 0)
+            self.assertTrue(old.is_symlink())
+            self.assertFalse(dangling_target.exists())
+            self.assertTrue((agents / "code-reviewer.md").is_file())
+            self.assertEqual(sibling.read_text(encoding="utf-8"), "keep outside\n")
+            self.assertEqual(nested.read_text(encoding="utf-8"), "keep nested\n")
+
+    def test_rename_recovers_from_interrupted_writes_and_handles_removed_roles(self):
+        roles = self.copy_roles_fixture("roles-rename-interrupted")
+        claude = load("copied_sync_claude_interrupted", roles / "sync_claude.py")
+        agents = self.out / "claude-interrupted"
+        with mock.patch("sys.stdout", new_callable=StringIO):
+            self.assertEqual(claude.synchronize(roles, agents, write=True), 0)
+            old = agents / "reviewer.md"
+            new = agents / "code-reviewer.md"
+            state_path = roles / claude.STATE_FILE
+            self.rename_brief(roles, "reviewer", "code-reviewer.md")
+            real_replace = claude.replace_file
+
+            # 1. Crash while writing the new adapter: old adapter stays intact, retry finishes cleanly.
+            def fail_new(path: Path, content: bytes) -> None:
+                if path == new:
+                    raise OSError("disk full")
+                real_replace(path, content)
+
+            with mock.patch.object(claude, "replace_file", side_effect=fail_new), self.assertRaises(OSError):
+                claude.synchronize(roles, agents, write=True)
+            self.assertTrue(old.is_file())
+            self.assertFalse(new.exists())
+            self.assertIn(str(old.absolute()), json.loads(state_path.read_text(encoding="utf-8")))
+
+            # 2. Crash after writing the new adapter, before removing the old one and updating state.
+            real_unlink = Path.unlink
+
+            def fail_old_unlink(path: Path, *args, **kwargs) -> None:
+                if path == old:
+                    raise OSError("interrupted before unlink")
+                real_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", autospec=True, side_effect=fail_old_unlink), \
+                 self.assertRaises(OSError):
+                claude.synchronize(roles, agents, write=True)
+            self.assertTrue(new.is_file())
+            self.assertTrue(old.is_file())
+            self.assertIn(str(old.absolute()), json.loads(state_path.read_text(encoding="utf-8")))
+            # Check mode sees the leftover stale adapter as needing cleanup (exit 1), without deleting it.
+            self.assertEqual(claude.synchronize(roles, agents), 1)
+            self.assertTrue(old.is_file())
+
+            # 3. Crash after removing the old adapter, before updating the state file.
+            def fail_state(path: Path, content: bytes) -> None:
+                if path == state_path:
+                    raise OSError("interrupted before state")
+                real_replace(path, content)
+
+            with mock.patch.object(claude, "replace_file", side_effect=fail_state), self.assertRaises(OSError):
+                claude.synchronize(roles, agents, write=True)
+            self.assertTrue(new.is_file())
+            self.assertFalse(old.exists())
+            self.assertIn(str(old.absolute()), json.loads(state_path.read_text(encoding="utf-8")))
+            # Final retry repairs the state file and returns current.
+            self.assertEqual(claude.synchronize(roles, agents, write=True), 0)
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertNotIn(str(old.absolute()), state)
+            self.assertIn(str(new.absolute()), state)
+            self.assertEqual(claude.synchronize(roles, agents), 0)
+
+            # 4. Removing a role from the catalog cleans up its unmodified adapter, and preserves an edited one.
+            catalog_path = roles / "catalog.json"
+            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+            edited_removed = agents / "verifier.md"
+            edited_removed.write_text(edited_removed.read_text(encoding="utf-8") + "\n# keep\n", encoding="utf-8")
+            catalog["roles"] = [r for r in catalog["roles"] if r["name"] not in ("reviewer", "verifier")]
+            catalog_path.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+            self.assertEqual(claude.synchronize(roles, agents), 1)
+            self.assertTrue(new.is_file())
+            self.assertEqual(claude.synchronize(roles, agents, write=True), 0)
+            self.assertFalse(new.exists())
+            self.assertTrue(edited_removed.is_file())
+            self.assertEqual(claude.synchronize(roles, agents), 0)
+
+    def test_intervening_edit_or_symlink_during_write_refuses_stale_removal(self):
+        roles = self.copy_roles_fixture("roles-rename-intervening")
+        claude = load("copied_sync_claude_intervening", roles / "sync_claude.py")
+        agents = self.out / "claude-intervening"
+        with mock.patch("sys.stdout", new_callable=StringIO):
+            self.assertEqual(claude.synchronize(roles, agents, write=True), 0)
+            old = agents / "reviewer.md"
+            old_bytes = old.read_bytes()
+            new = agents / "code-reviewer.md"
+            state_path = roles / claude.STATE_FILE
+            state_bytes = state_path.read_bytes()
+            self.rename_brief(roles, "reviewer", "code-reviewer.md")
+            real_replace = claude.replace_file
+
+            # 1. Genuine edit arrives at the stale adapter while the new adapter is being written.
+            edited_text = old_bytes.decode("utf-8") + "\n# concurrent edit\n"
+
+            def edit_old_during_write(path: Path, content: bytes) -> None:
+                real_replace(path, content)
+                if path == new:
+                    old.write_text(edited_text, encoding="utf-8")
+
+            with mock.patch.object(claude, "replace_file", side_effect=edit_old_during_write), \
+                 self.assertRaisesRegex(ValueError, "modified or replaced adapter"):
+                claude.synchronize(roles, agents, write=True)
+            self.assertTrue(new.is_file())
+            self.assertEqual(old.read_text(encoding="utf-8"), edited_text)
+            self.assertEqual(state_path.read_bytes(), state_bytes)
+            # Subsequent check/write still refuses and preserves the edited file.
+            for write in (False, True):
+                with self.assertRaisesRegex(ValueError, "also declares the reviewer role"):
+                    claude.synchronize(roles, agents, write=write)
+            self.assertEqual(old.read_text(encoding="utf-8"), edited_text)
+
+            # 2. Replacing the stale adapter with a symlink (even with identical target bytes) during write is refused.
+            new.unlink()
+            old.write_bytes(old_bytes)
+            outside = self.out / "intervening-outside.md"
+            outside.write_bytes(old_bytes)
+
+            def symlink_old_during_write(path: Path, content: bytes) -> None:
+                real_replace(path, content)
+                if path == new:
+                    old.unlink()
+                    old.symlink_to(outside)
+
+            with mock.patch.object(claude, "replace_file", side_effect=symlink_old_during_write), \
+                 self.assertRaisesRegex(ValueError, "modified or replaced adapter"):
+                claude.synchronize(roles, agents, write=True)
+            self.assertTrue(old.is_symlink())
+            self.assertEqual(outside.read_bytes(), old_bytes)
+            self.assertEqual(state_path.read_bytes(), state_bytes)
+
+            # 3. Once the conflict is restored to unmodified bytes, a normal retry recovers cleanly.
+            old.unlink()
+            old.write_bytes(old_bytes)
+            self.assertEqual(claude.synchronize(roles, agents, write=True), 0)
+            self.assertFalse(old.exists())
+            self.assertTrue(new.is_file())
+            self.assertEqual(claude.synchronize(roles, agents), 0)
+
 
 class LaunchTests(unittest.TestCase):
     def setUp(self):
