@@ -72,8 +72,21 @@ network-less fixture homes (2026-12, issue #23):
 The check walks linked folders (including linked dot folders) for Claude, Codex and Antigravity,
 and not for Grok. Codex's behaviour is also read from its source at `rust-v0.177.3`
 (`agent-roles/src/discovery.rs` walks recursively without a cycle guard via
-`exec-server/src/local_file_system.rs`, whose `read_directory` stats each symlink). Grok also
-reads `~/.claude/agents` (see #30).
+`exec-server/src/local_file_system.rs`, whose `read_directory` stats each symlink).
+
+Static inspection of Grok Build 1.0.92 (`discovery.rs` and `definition_candidates.rs`) shows that
+Grok searches project folders first (`.grok/agents`, then `.claude/agents`), then user folders
+(`$GROK_HOME/agents`, `~/.grok/agents` if distinct, then `~/.claude/agents`), then bundled folders.
+Subagent discovery keeps the first definition with an exact, case-sensitive declared `name`.
+Named primary sessions search for `<name>.md` in the same folder order. The current catalog uses
+that filename for every role. Of the two generated user adapters, Grok therefore loads its own
+from `~/.grok/agents`. If the Grok copy is absent and no earlier definition loads, Grok can use
+the Claude copy. Unique Claude-only user agents are still available.
+Built-in names such as `explore` are reserved at user scope. The catalog's `Explore` is distinct.
+
+Grok Build 1.0.92 has no config switch or path ignore list for `~/.claude/agents`.
+`[compat.claude] agents` (also `GROK_CLAUDE_AGENTS_ENABLED`) controls `CLAUDE*.md` instruction files.
+
 The provider launchers (`launch.py`, via `bin/agent-claude` and `bin/agent-codex`) regenerate
 both adapter sets and the hook registrations on every start, after the MCP sync; a failure is
 reported on stderr and does not block the provider. `launch.py sync` does the same once.

@@ -201,6 +201,28 @@ class ProviderHomeTests(unittest.TestCase):
         self.assertEqual(path.read_text(), "[compat.claude]\nmcps = true\n")
 
     @needs_tomlkit
+    def test_grok_compat_claude_agents_is_unowned(self):
+        # compat.claude.agents gates CLAUDE*.md instruction files, not ~/.claude/agents, so sync.py
+        # must leave it unowned (never written, never colliding, and never treated as drift).
+        self.enable("grok")
+        path = self.home / sync.GROK_CONFIG
+        state_path = self.home / ".agents/state/sync-state.json"
+        sync.apply(self.home, self.registry)
+        self.assertEqual(tomllib.loads(path.read_text())["compat"]["claude"], {"mcps": False})
+        self.assertEqual(set(json.loads(state_path.read_text())["grokClaudeCompat"]), {"mcps"})
+
+        # A user-managed agents = true cell is preserved without collision or overwrite.
+        path.write_text("[compat.claude]\nagents = true\n")
+        state_path.unlink()
+        sync.apply(self.home, self.registry)
+        self.assertEqual(tomllib.loads(path.read_text())["compat"]["claude"], {"agents": True, "mcps": False})
+        self.assertEqual(set(json.loads(state_path.read_text())["grokClaudeCompat"]), {"mcps"})
+
+        # Flipping the user-managed cell later causes neither changes nor drift.
+        path.write_text(path.read_text().replace("agents = true", "agents = false"))
+        self.assertEqual(sync.prepare(self.home, self.registry)[0], [])
+
+    @needs_tomlkit
     def test_grok_keeps_its_other_ignored_skills_and_inline_tables(self):
         self.enable("grok")
         path = self.home / sync.GROK_CONFIG
@@ -815,6 +837,40 @@ class RoleAdapterTests(unittest.TestCase):
                 metadata, body = self.header(self.grok.render_adapter(role, self.roles))
                 self.assertEqual(metadata, {"name": role["name"], "description": role["description"]})
                 self.assertIn((self.roles / role["brief"]).as_posix(), body)
+
+    def test_grok_and_claude_adapters_share_exact_names_and_filenames(self):
+        # Grok searches its own folder first and deduplicates subagents by exact declared name.
+        roles = self.copy_roles_fixture("roles-grok-claude-parity")
+        claude = load("copied_sync_claude_parity", roles / "sync_claude.py")
+        grok = load("copied_sync_grok_parity", roles / "sync_grok.py")
+        claude_dir = self.out / "claude-parity"
+        grok_dir = self.out / "grok-parity"
+        with mock.patch("sys.stdout", new_callable=StringIO):
+            self.assertEqual(claude.synchronize(roles, claude_dir, write=True), 0)
+            self.assertEqual(grok.synchronize(roles, grok_dir, write=True), 0)
+        catalog = claude.load_catalog(roles)
+        # Named primary sessions also require the filename to match the declared name.
+        roles_by_filename = {f"{role['name']}.md": role for role in catalog}
+        grok_entries = list(grok_dir.iterdir())
+        claude_entries = list(claude_dir.iterdir())
+        self.assertTrue(all(entry.is_file() and entry.suffix == ".md" for entry in grok_entries))
+        self.assertTrue(all(entry.is_file() and entry.suffix == ".md" for entry in claude_entries))
+        self.assertEqual({entry.name for entry in grok_entries}, set(roles_by_filename))
+        self.assertEqual({entry.name for entry in claude_entries}, set(roles_by_filename))
+        # Exercise a mixed-case name, such as Explore.
+        self.assertTrue(any(role["name"] != role["name"].lower() for role in catalog))
+        for filename, role in roles_by_filename.items():
+            with self.subTest(role=role["name"]):
+                grok_file = grok_dir / filename
+                claude_file = claude_dir / filename
+                grok_meta, _ = self.header(grok_file.read_bytes())
+                claude_meta, _ = self.header(claude_file.read_bytes())
+                self.assertEqual(grok_meta["name"], role["name"])
+                self.assertEqual(claude_meta["name"], role["name"])
+                self.assertEqual(claude.markdown_agent_name(grok_file), role["name"])
+                self.assertEqual(claude.markdown_agent_name(claude_file), role["name"])
+                self.assertNotIn("tools", grok_meta)
+                self.assertIn("tools", claude_meta)
 
     def test_antigravity_adapters_are_subagents_with_mapped_tools(self):
         reviewer = next(role for role in self.catalog if role["name"] == "reviewer")
