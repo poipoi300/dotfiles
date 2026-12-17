@@ -1,0 +1,36 @@
+{"group":"draft-review","prompt":"Open Orchard desk and find the unresolved draft.","gold":["postbox","postbox/orchard"]}
+{"group":"draft-review","prompt":"In the orchard mail, show the drafts in review.","gold":["postbox","postbox/orchard"]}
+{"group":"draft-review","prompt":"Pull the latest Orchard draft out of review.","gold":["postbox","postbox/orchard"]}
+{"group":"dispatch-summary","prompt":"Show the Quarry desk dispatch messages.","gold":["postbox","postbox/quarry"]}
+{"group":"dispatch-summary","prompt":"Summarize the quarry inbox backlog.","gold":["postbox","postbox/quarry"]}
+{"group":"dispatch-summary","prompt":"Read the dispatch thread for Quarry.","gold":["postbox","postbox/quarry"]}
+{"group":"ordinary-mail","prompt":"Open Postbox and list unread mail.","gold":["postbox"]}
+{"group":"ordinary-mail","prompt":"Count unread messages in the inbox.","gold":["postbox"]}
+{"group":"ordinary-mail","prompt":"Which messages arrived in my mail this morning?","gold":["postbox"]}
+{"group":"calendar-free","prompt":"Use Daybook to check availability next week.","gold":["daybook"]}
+{"group":"calendar-free","prompt":"Find a free afternoon on my calendar.","gold":["daybook"]}
+{"group":"calendar-free","prompt":"Am I free after the afternoon meeting?","gold":["daybook"]}
+{"group":"revision","prompt":"Proofread the newsletter for spelling and punctuation.","gold":["skill:proofread"]}
+{"group":"revision","prompt":"Fix grammar mistakes in the announcement above.","gold":["skill:proofread"]}
+{"group":"revision","prompt":"Correct typos in the wording of the release note.","gold":["skill:proofread"]}
+{"group":"mail-plus-edit","prompt":"Proofread the text of the Orchard desk mail draft.","gold":["postbox","postbox/orchard","skill:proofread"]}
+{"group":"mail-plus-edit","prompt":"In Quarry desk, correct grammar in the outgoing dispatch draft.","gold":["postbox","postbox/quarry","skill:proofread"]}
+{"group":"mail-plus-edit","prompt":"Check spelling in the draft we left in Postbox.","gold":["postbox","skill:proofread"]}
+{"group":"continuation-a","previous":"Use Orchard desk for this mail review.","prompt":"Keep going with my inbox update.","gold":["postbox","postbox/orchard"]}
+{"group":"continuation-a","previous":"Use Quarry desk for this dispatch.","prompt":"Keep going with my inbox update.","gold":["postbox","postbox/quarry"]}
+{"group":"continuation-a","previous":"I need a generic inbox overview.","prompt":"Keep going with my inbox update.","gold":["postbox"]}
+{"group":"repo-triage","cwd":"/routing-fixture/orchard/tools","prompt":"List the queued incoming items for this workspace.","gold":["postbox","postbox/orchard"]}
+{"group":"repo-triage","cwd":"/routing-fixture/quarry/scratch","prompt":"Triage this workspace's queued items.","gold":["postbox","postbox/quarry"]}
+{"group":"repo-triage","cwd":"/routing-fixture/other","prompt":"Move the frontend workspace into packages.","gold":[]}
+{"group":"queue-code","prompt":"Make the dispatch queue safe under concurrent calls.","gold":[]}
+{"group":"queue-code","prompt":"The inbox component overflows the viewport. Fix its CSS.","gold":[]}
+{"group":"queue-code","prompt":"Profile the schedule function in the thread pool.","gold":[]}
+{"group":"switch-topic-a","previous":"Let's review Quarry mail first.","prompt":"Switch topics and update the lexer test snapshots.","gold":[]}
+{"group":"switch-topic-a","previous":"We have Postbox open for Orchard.","prompt":"For a different task, find Wednesday's free calendar slot.","gold":["daybook"]}
+{"group":"switch-topic-a","previous":"Look at the Daybook calendar for today.","prompt":"New topic: fix my essay's grammar.","gold":["skill:proofread"]}
+{"group":"joint-accounts-a","prompt":"Open Orchard desk and Quarry desk, showing unread mail for each.","gold":["postbox","postbox/orchard","postbox/quarry"]}
+{"group":"joint-accounts-a","prompt":"Compare the Orchard and Quarry inbox counts side by side.","gold":["postbox","postbox/orchard","postbox/quarry"]}
+{"group":"joint-accounts-a","prompt":"Look in both Orchard desk and Quarry desk for the report.","gold":["postbox","postbox/orchard","postbox/quarry"]}
+{"group":"meeting-plus-mail-a","prompt":"Check my calendar and look for the invitation in Postbox.","gold":["daybook","postbox"]}
+{"group":"meeting-plus-mail-a","prompt":"Find the event on Daybook and its confirmation mail in Quarry desk.","gold":["daybook","postbox","postbox/quarry"]}
+{"group":"meeting-plus-mail-a","prompt":"Show unread inbox messages and my next meeting.","gold":["daybook","postbox"]}

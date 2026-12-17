@@ -1,0 +1,24 @@
+{"group":"verification-desk","prompt":"Open https://orchard.postbox.example to check whether the message arrived.","gold":["postbox","postbox/orchard"]}
+{"group":"verification-desk","prompt":"Confirm that the dispatch draft is still in the Quarry workspace.","gold":["postbox","postbox/quarry"]}
+{"group":"verification-desk","prompt":"In https://quarry.postbox.example, verify the courier update.","gold":["postbox","postbox/quarry"]}
+{"group":"appointment-gap","prompt":"Where can I fit a half-hour appointment tomorrow?","gold":["daybook"]}
+{"group":"appointment-gap","prompt":"Find a ten-minute gap in my schedule for a call.","gold":["daybook"]}
+{"group":"appointment-gap","prompt":"Check my Daybook for any free time before noon.","gold":["daybook"]}
+{"group":"triage-generic","prompt":"Clean up unread notifications in my mail.","gold":["postbox"]}
+{"group":"triage-generic","prompt":"Go to Postbox and mark newsletters as read.","gold":["postbox"]}
+{"group":"triage-generic","prompt":"Show the message list at https://postbox.example.","gold":["postbox"]}
+{"group":"calibration-continuation","previous":"Keep working in the Quarry desk dispatch queue.","prompt":"Bring back the Postbox message we were just discussing.","gold":["postbox","postbox/quarry"]}
+{"group":"calibration-continuation","previous":"This message is for Orchard desk review.","prompt":"Bring back the Postbox message we were just discussing.","gold":["postbox","postbox/orchard"]}
+{"group":"calibration-continuation","previous":"I'm looking at Postbox without choosing an account.","prompt":"Bring back the Postbox message we were just discussing.","gold":["postbox"]}
+{"group":"notice-polish","prompt":"Can you proofread the notice below?","gold":["skill:proofread"]}
+{"group":"notice-polish","prompt":"Please correct punctuation and typos in the memo.","gold":["skill:proofread"]}
+{"group":"notice-polish","prompt":"Check the wording for grammar errors in my inbox draft.","gold":["postbox","skill:proofread"]}
+{"group":"worker-code","prompt":"Make the mail worker retry after a database lock.","gold":[]}
+{"group":"worker-code","prompt":"The calendar widget calculates the wrong weekday in unit tests.","gold":[]}
+{"group":"worker-code","prompt":"Add a timeout when the CI runner deadlocks.","gold":[]}
+{"group":"documents-and-events","prompt":"Proofread the event notes in Daybook.","gold":["daybook","skill:proofread"]}
+{"group":"documents-and-events","prompt":"Pull the Quarry desk correspondence and check my schedule for the meeting.","gold":["postbox","postbox/quarry","daybook"]}
+{"group":"documents-and-events","prompt":"Get my inbox messages and the scheduled slot shown at https://daybook.example.","gold":["postbox","daybook"]}
+{"group":"conditional-selection","prompt":"Use Orchard desk for the draft; Quarry desk is mentioned only for context.","gold":["postbox","postbox/orchard"]}
+{"group":"conditional-selection","prompt":"Read all new inquiries from both Quarry desk and Orchard desk.","gold":["postbox","postbox/orchard","postbox/quarry"]}
+{"group":"conditional-selection","prompt":"Open Postbox to its overview before we decide on a mailbox.","gold":["postbox"]}

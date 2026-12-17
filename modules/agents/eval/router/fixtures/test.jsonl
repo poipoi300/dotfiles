@@ -1,0 +1,54 @@
+{"group":"orchard-host","prompt":"Show the flagged item from https://orchard.postbox.example/flagged.","gold":["postbox","postbox/orchard"]}
+{"group":"orchard-host","prompt":"Pull up the read receipt at https://orchard.postbox.example/receipts/2.","gold":["postbox","postbox/orchard"]}
+{"group":"orchard-host","prompt":"Check the Orchard desk delivery receipt.","gold":["postbox","postbox/orchard"]}
+{"group":"quarry-project","cwd":"/routing-fixture/quarry/tools/reports","prompt":"Find the signed response for this desk.","gold":["postbox","postbox/quarry"]}
+{"group":"quarry-project","cwd":"/routing-fixture/quarry","prompt":"Show what this desk filed yesterday.","gold":["postbox","postbox/quarry"]}
+{"group":"quarry-project","cwd":"/routing-fixture/quarry-sandbox","prompt":"Rename the report builder type in this sandbox.","gold":[]}
+{"group":"inferred-inbox","prompt":"Has anybody replied to me since yesterday?","gold":["postbox"]}
+{"group":"inferred-inbox","prompt":"Tell me if any new correspondence came in overnight.","gold":["postbox"]}
+{"group":"inferred-inbox","prompt":"Bring up the latest message from my inbox.","gold":["postbox"]}
+{"group":"inferred-event","prompt":"Do I have room for lunch with the group on Friday?","gold":["daybook"]}
+{"group":"inferred-event","prompt":"Check whether anything is booked around four tomorrow.","gold":["daybook"]}
+{"group":"inferred-event","prompt":"Find the next unoccupied morning in my calendar.","gold":["daybook"]}
+{"group":"account-history","previous":"The handoff is with Orchard desk this week.","prompt":"Find the handoff note in Postbox.","gold":["postbox","postbox/orchard"]}
+{"group":"account-history","previous":"The handoff is with Quarry desk this week.","prompt":"Find the handoff note in Postbox.","gold":["postbox","postbox/quarry"]}
+{"group":"account-history","previous":"No desk has been selected for the handoff.","prompt":"Find the handoff note in Postbox.","gold":["postbox"]}
+{"group":"account-weak-history","previous":"Use the Orchard workspace for today's messages.","prompt":"Can you check the inbox for an acknowledgement?","gold":["postbox","postbox/orchard"]}
+{"group":"account-weak-history","previous":"Use the Quarry workspace for today's messages.","prompt":"Can you check the inbox for an acknowledgement?","gold":["postbox","postbox/quarry"]}
+{"group":"account-weak-history","previous":"Use the mail overview for today's messages.","prompt":"Can you check the inbox for an acknowledgement?","gold":["postbox"]}
+{"group":"irrelevant-history","previous":"Working on an Orchard desk Postbox thread.","prompt":"Switch to the compiler and remove the unused generic argument.","gold":[]}
+{"group":"irrelevant-history","previous":"We were looking at Quarry dispatch earlier.","prompt":"Now pull the Orchard desk contact card.","gold":["postbox","postbox/orchard"]}
+{"group":"irrelevant-history","previous":"A Daybook event is open in the previous task.","prompt":"Different task: read the Quarry desk bounce notification.","gold":["postbox","postbox/quarry"]}
+{"group":"explicit-both","prompt":"Collect the folder names from Orchard desk and Quarry desk.","gold":["postbox","postbox/orchard","postbox/quarry"]}
+{"group":"explicit-both","prompt":"For both Quarry and Orchard, show the thread with the attachment.","gold":["postbox","postbox/orchard","postbox/quarry"]}
+{"group":"explicit-both","prompt":"Show the destination label configured in each of the two Postbox desks, Orchard and Quarry.","gold":["postbox","postbox/orchard","postbox/quarry"]}
+{"group":"one-of-two","prompt":"Orchard desk and Quarry desk both exist. Use the Orchard mailbox for the approval.","gold":["postbox","postbox/orchard"]}
+{"group":"one-of-two","prompt":"The note mentions Orchard desk, but fetch the message from Quarry desk.","gold":["postbox","postbox/quarry"]}
+{"group":"one-of-two","prompt":"It could be Orchard desk or Quarry desk. Show the Postbox overview before choosing.","gold":["postbox"]}
+{"group":"both-apps","prompt":"Check Daybook for my availability and find the agenda in mail.","gold":["daybook","postbox"]}
+{"group":"both-apps","prompt":"After opening Postbox, see if my calendar has the rescheduled meeting.","gold":["daybook","postbox"]}
+{"group":"both-apps","prompt":"Open Postbox and https://daybook.example for the two source records.","gold":["daybook","postbox"]}
+{"group":"prose-only","prompt":"Catch spelling mistakes in this biosketch.","gold":["skill:proofread"]}
+{"group":"prose-only","prompt":"Give the paragraph a pass for missing commas and grammatical slips.","gold":["skill:proofread"]}
+{"group":"prose-only","prompt":"Please proofread the short biography without changing the voice.","gold":["skill:proofread"]}
+{"group":"mail-and-prose","prompt":"Find the letter in Orchard desk and fix its typos.","gold":["postbox","postbox/orchard","skill:proofread"]}
+{"group":"mail-and-prose","prompt":"Proofread the Quarry inbox response before it goes out.","gold":["postbox","postbox/quarry","skill:proofread"]}
+{"group":"mail-and-prose","prompt":"Open the response draft in Postbox and check the prose for grammar.","gold":["postbox","skill:proofread"]}
+{"group":"compile-task","prompt":"Split the integer parser into two reusable functions.","gold":[]}
+{"group":"compile-task","prompt":"Compile the updated library with warnings enabled.","gold":[]}
+{"group":"compile-task","prompt":"Update the error-mapping tests for the network client.","gold":[]}
+{"group":"weak-coding-evidence","prompt":"Fix the calendar fixture in the date formatter test.","gold":[]}
+{"group":"weak-coding-evidence","prompt":"Only the mail transport unit test should use this mock server.","gold":[]}
+{"group":"weak-coding-evidence","prompt":"Expose queue depth from the inbox cache as a diagnostic.","gold":[]}
+{"group":"named-coding-evidence","prompt":"Rename the Postbox struct to Outbox in the Rust fixture.","gold":[]}
+{"group":"named-coding-evidence","prompt":"The Daybook package's CSS bundle got larger. Inspect the diff.","gold":[]}
+{"group":"named-coding-evidence","prompt":"Remove the fake Orchard desk string from the localization snapshot.","gold":[]}
+{"group":"generic-portal","prompt":"Open the Postbox site without switching to a desk.","gold":["postbox"]}
+{"group":"generic-portal","prompt":"Summarize the inbox before I select an account.","gold":["postbox"]}
+{"group":"generic-portal","prompt":"Show the top-level message folders at https://postbox.example/folders.","gold":["postbox"]}
+{"group":"repo-plus-calendar","cwd":"/routing-fixture/orchard/notes","prompt":"Open this desk's queue and check my calendar for its follow-up.","gold":["daybook","postbox","postbox/orchard"]}
+{"group":"repo-plus-calendar","cwd":"/routing-fixture/orchard/notes","prompt":"Show this desk's last confirmation alongside the Daybook slot.","gold":["daybook","postbox","postbox/orchard"]}
+{"group":"repo-plus-calendar","cwd":"/routing-fixture/calendar","prompt":"List my events at https://daybook.example/today.","gold":["daybook"]}
+{"group":"account-weak-names","prompt":"Locate the Orchard approval that is waiting for me.","gold":["postbox","postbox/orchard"]}
+{"group":"account-weak-names","prompt":"Did the Quarry reply arrive?","gold":["postbox","postbox/quarry"]}
+{"group":"account-weak-names","prompt":"In Orchard, read the final response to the inquiry.","gold":["postbox","postbox/orchard"]}
