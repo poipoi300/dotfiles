@@ -912,9 +912,85 @@ class RoleAdapterTests(unittest.TestCase):
                             (agents / "notes.md").write_text(content)
                             self.assertEqual(module.synchronize(roles, agents), 0)
                     (agents / "notes.md").unlink()
-                hidden = agents / ".drafts" / f"hand{suffix}"  # editor and VCS folders are not agents
-                hidden.parent.mkdir()
-                hidden.write_text(contents[0])
+
+    def test_dot_entries_that_shadow_a_role_are_refused_while_editor_artifacts_stay_ignored(self):
+        # Every provider loads dot entries (recorded in roles/README.md); normal editor/VCS
+        # artifacts do not end in a regular agent file and must stay untouched.
+        cases = {
+            "sync_claude": (".md", "---\nname: reviewer\ndescription: mine\n---\n",
+                            "---\nname: my-notes\ndescription: mine\n---\n"),
+            "sync_codex": (".toml", 'name = "reviewer"\ndescription = "mine"\n',
+                           'name = "my-notes"\ndescription = "mine"\n'),
+            "sync_grok": (".md", "---\nname: reviewer\ndescription: mine\n---\n",
+                          "---\nname: my-notes\ndescription: mine\n---\n"),
+            "sync_antigravity": (".md", "---\nname: reviewer\ndescription: mine\n---\n",
+                                 "---\nname: my-notes\ndescription: mine\n---\n"),
+        }
+        roles = self.copy_roles_fixture("roles-dot-entries")
+        for renderer, (suffix, shadow_content, other_content) in cases.items():
+            module = load(f"copied_{renderer}_dot", roles / f"{renderer}.py")
+            agents = self.out / f"{renderer}-dot"
+            with mock.patch("sys.stdout", new_callable=StringIO):
+                self.assertEqual(module.synchronize(roles, agents, write=True), 0)
+                # Documented editor and VCS artifacts plus non-shadowing dot entries stay ignored and intact.
+                ignored_files = {
+                    agents / f".reviewer{suffix}.swp": shadow_content,
+                    agents / f"reviewer{suffix}~": shadow_content,
+                    agents / f".reviewer{suffix}~": shadow_content,
+                    agents / f"#reviewer{suffix}#": shadow_content,
+                    agents / f".reviewer{suffix}.tmp123.tmp": shadow_content,
+                    agents / ".DS_Store": shadow_content,
+                    agents / ".vscode" / "settings.json": shadow_content,
+                    agents / ".git" / "HEAD": "ref: refs/heads/main\n",
+                    agents / ".git" / "config": shadow_content,
+                    agents / f".notes{suffix}": other_content,
+                    agents / f".reviewer{suffix}": "No front matter; stem is .reviewer, not reviewer.\n"
+                    if suffix == ".md" else "# No name key; stem is .reviewer, not reviewer.\n",
+                    agents / ".drafts" / f"other{suffix}": other_content,
+                }
+                for path, text in ignored_files.items():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text, encoding="utf-8")
+                # Emacs lockfile: dangling symlink whose name still ends in the agent suffix.
+                emacs_lock = agents / f".#reviewer{suffix}"
+                emacs_lock.symlink_to("user@host.12345")
+                self.assertEqual(module.synchronize(roles, agents), 0)
+                self.assertEqual(module.synchronize(roles, agents, write=True), 0)
+                for path, text in ignored_files.items():
+                    self.assertEqual(path.read_text(encoding="utf-8"), text)
+                self.assertTrue(emacs_lock.is_symlink())
+
+                # Same-name agents in dot files and dot folders are refused (and preserved untouched).
+                places = [
+                    (agents / f".hidden{suffix}", shadow_content, rf"^\.hidden\{suffix} also declares the reviewer role"),
+                    (agents / suffix, shadow_content, rf"^\{suffix} also declares the reviewer role"),
+                    (agents / ".drafts" / f"hand{suffix}", shadow_content,
+                     rf"^\.drafts/hand\{suffix} also declares the reviewer role"),
+                    (agents / ".drafts" / f"Reviewer{suffix}", "" if suffix == ".toml" else "Stem-only.\n",
+                     rf"^\.drafts/Reviewer\{suffix} also declares the reviewer role"),
+                    (agents / ".hidden" / ".deep" / f"x{suffix}", shadow_content,
+                     rf"^\.hidden/\.deep/x\{suffix} also declares the reviewer role"),
+                    (agents / ".git" / f"x{suffix}", shadow_content,
+                     rf"^\.git/x\{suffix} also declares the reviewer role"),
+                ]
+                if suffix == ".md":
+                    places.extend([
+                        (agents / ".hiddenform" / "agent.md", shadow_content,
+                         r"^\.hiddenform/agent\.md also declares the reviewer role"),
+                        (agents / ".hiddenform" / "AGENT.MD", shadow_content,
+                         r"^\.hiddenform/AGENT\.MD also declares the reviewer role"),
+                    ])
+                for place, text, pattern in places:
+                    with self.subTest(renderer=renderer, place=place.relative_to(agents).as_posix()):
+                        place.parent.mkdir(parents=True, exist_ok=True)
+                        place.write_text(text, encoding="utf-8")
+                        try:
+                            for write in (False, True):
+                                with self.assertRaisesRegex(ValueError, pattern):
+                                    module.synchronize(roles, agents, write=write)
+                            self.assertEqual(place.read_text(encoding="utf-8"), text)
+                        finally:
+                            place.unlink()
                 self.assertEqual(module.synchronize(roles, agents), 0)
 
     def test_a_same_name_agent_behind_a_linked_folder_is_refused_where_the_provider_follows_links(self):
@@ -958,6 +1034,16 @@ class RoleAdapterTests(unittest.TestCase):
                 (noexec / f"hidden-by-mode{suffix}").write_text(content)
                 noexec.chmod(0o444)
                 self.addCleanup(noexec.chmod, 0o755)
+                # Hidden broken, looping, and unreadable entries must end cleanly too.
+                (agents / ".up").symlink_to(agents, target_is_directory=True)
+                (agents / ".self").symlink_to(".self")
+                (agents / f".self{suffix}").symlink_to(f".self{suffix}")
+                (agents / ".dangling").symlink_to(self.out / "missing", target_is_directory=True)
+                hidden_locked = agents / ".locked"
+                hidden_locked.mkdir()
+                (hidden_locked / f"secret{suffix}").write_text(content)
+                hidden_locked.chmod(0)
+                self.addCleanup(hidden_locked.chmod, 0o755)
                 self.assertEqual(module.synchronize(roles, agents), 0)
                 # Antigravity loads `<folder>/agent.md` from a direct (or linked) subfolder.
                 for place in (elsewhere / f"agent{suffix}", elsewhere / "deeper" / f"hand{suffix}"):
@@ -972,20 +1058,37 @@ class RoleAdapterTests(unittest.TestCase):
                                     self.assertEqual(module.synchronize(roles, agents, write=write), 0)
                         finally:
                             place.unlink()
+                # Linked dot folders follow the same per-provider link rule as visible linked folders.
                 hidden = agents / ".linked"
                 hidden.symlink_to(elsewhere, target_is_directory=True)
-                (elsewhere / f"hand{suffix}").write_text(content)
                 (agents / "linked").unlink()
                 (agents / "twice").unlink()
-                self.assertEqual(module.synchronize(roles, agents), 0)  # dot folders stay skipped
-                # Top-level linked files are loaded by every provider, including Grok.
-                filelink = agents / f"filelink{suffix}"
-                filelink.symlink_to(elsewhere / f"hand{suffix}")
-                try:
-                    with self.assertRaisesRegex(ValueError, r"^filelink\..*also declares the reviewer role"):
-                        module.synchronize(roles, agents)
-                finally:
-                    filelink.unlink()
+                for place in (elsewhere / f"agent{suffix}", elsewhere / f"hand{suffix}"):
+                    with self.subTest(renderer=renderer, hidden_link=place.name):
+                        place.write_text(content)
+                        try:
+                            for write in (False, True):
+                                if follows_links:
+                                    with self.assertRaisesRegex(ValueError, r"^\.linked/.*also declares the reviewer role"):
+                                        module.synchronize(roles, agents, write=write)
+                                else:
+                                    self.assertEqual(module.synchronize(roles, agents, write=write), 0)
+                        finally:
+                            place.unlink()
+                hidden.unlink()
+                # Top-level linked files (visible and hidden) are loaded by every provider, including Grok.
+                (elsewhere / f"hand{suffix}").write_text(content)
+                for link_name, pattern in ((f"filelink{suffix}", r"^filelink\..*also declares the reviewer role"),
+                                           (f".filelink{suffix}", r"^\.filelink\..*also declares the reviewer role")):
+                    with self.subTest(renderer=renderer, filelink=link_name):
+                        filelink = agents / link_name
+                        filelink.symlink_to(elsewhere / f"hand{suffix}")
+                        try:
+                            for write in (False, True):
+                                with self.assertRaisesRegex(ValueError, pattern):
+                                    module.synchronize(roles, agents, write=write)
+                        finally:
+                            filelink.unlink()
 
     def copy_roles_fixture(self, name: str) -> Path:
         roles = self.out / name
