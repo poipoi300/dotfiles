@@ -7,6 +7,7 @@
 #     "tree-sitter-javascript==0.25.0",
 #     "tree-sitter-typescript==0.23.2",
 #     "tree-sitter-rust==0.24.2",
+#     "tree-sitter-wgsl-bevy==0.1.4",
 # ]
 # ///
 """Unit and integration tests for scripts/garble.py.
@@ -397,12 +398,81 @@ impl<'a> ZqxEngine<'a> {
 }
 """
 
+LEAK_WGSL = """// comment zqxcomment
+/* block zqxblock /* nested zqxnested */ still zqxblock */
+struct ZqxVertexOut {
+    @builtin(position) zqx_clip: vec4<f32>,
+    @location(0) zqx_uv: vec2<f32>,
+};
+type ZqxPalette = array<vec3<f32>, 4>;
+@id(0) override zqx_block: u32 = 64u;
+@group(0) @binding(0) var<uniform> zqx_camera: mat4x4<f32>;
+@group(0) @binding(1) var zqx_tex: texture_2d<f32>;
+@group(0) @binding(2) var zqx_sampler: sampler;
+@group(0) @binding(3) var<storage, read_write> zqx_buffer: array<u32>;
+var<private> zqx_counter: i32;
+var<workgroup> zqx_tile: array<f32, 64>;
+fn zqx_helper(zqx_input: f32, zqx_out_ptr: ptr<function, f32>) -> f32 {
+    let zqx_doubled = zqx_input * 2.0;
+    var zqx_acc = zqx_doubled;
+    for (var zqx_i: i32 = 0; zqx_i < 4; zqx_i++) { zqx_acc += f32(zqx_i); }
+    loop { if zqx_acc > 10.0 { break; } zqx_acc = zqx_acc + 1.0; continuing { break if zqx_acc > 5.0; } }
+    switch zqx_counter { case 1, 2: { zqx_acc = 0.0; } default: {} }
+    *zqx_out_ptr = zqx_acc;
+    return max(zqx_acc, 0.0);
+}
+@vertex
+fn zqx_vs(@builtin(vertex_index) zqx_idx: u32, zqx_model: ZqxVertexOut) -> ZqxVertexOut {
+    var zqx_result: ZqxVertexOut;
+    zqx_result.zqx_clip = zqx_camera * vec4<f32>(zqx_model.zqx_uv, 0.0, 1.0);
+    zqx_result.zqx_uv = zqx_model.zqx_uv.xy;
+    var zqx_tmp = f32(zqx_idx);
+    _ = zqx_helper(1.0, &zqx_tmp);
+    return zqx_result;
+}
+@fragment
+fn zqx_fs(zqx_in: ZqxVertexOut) -> @location(0) vec4<f32> {
+    return textureSample(zqx_tex, zqx_sampler, zqx_in.zqx_uv);
+}
+@compute @workgroup_size(8, 8, 1)
+fn zqx_cs(@builtin(global_invocation_id) zqx_gid: vec3<u32>) {
+    let zqx_len = arrayLength(&zqx_buffer);
+    let zqx_p: ZqxPalette = ZqxPalette();
+    zqx_tile[zqx_gid.x] = f32(zqx_block) + zqx_p[0].r;
+    zqx_buffer[zqx_gid.x] = select(1u, 2u, zqx_gid.y > 0u);
+}
+"""
+
+# Current WGSL the published grammar predates (const, alias, atomic<T>, call
+# statements, ...): the file parses with errors.
+WGSL_MODERN_SYNTAX = """enable f16;
+diagnostic(off, derivative_uniformity);
+const zqx_scale: f32 = 2.0; // zqx_error_region_line_comment
+alias /* zqx_error_region_block */ ZqxVec = vec3<f32>;
+const_assert zqx_scale > 1.0;
+var<workgroup> zqx_hits: atomic<u32>;
+struct ZqxCounters { zqx_total: atomic<u32>, zqx_mean: f32 }
+fn zqx_bump(zqx_ptr: ptr<workgroup, atomic<u32>>) -> u32 {
+    const zqx_local = 3;
+    let zqx_arr = array(1, 2, zqx_local);
+    var zqx_n = 0;
+    zqx_n--;
+    let zqx_v: ZqxVec = ZqxVec(zqx_scale);
+    let zqx_frac = frexp(zqx_v.x).fract;
+    workgroupBarrier();
+    zqx_store(zqx_n);
+    return atomicAdd(zqx_ptr, 1u);
+}
+fn zqx_store(zqx_value: i32) {}
+"""
+
 LEAK_FILES: dict[str, str] = {
     "zqxpkg/zqxbilling.py": LEAK_PY,
     "zqxapp/zqxtypes.ts": LEAK_TS,
     "zqxui/zqxwidget.tsx": LEAK_TSX,
     "zqxlib/zqxcjs.jsx": LEAK_JSX,
     "zqxcrate/zqxengine.rs": LEAK_RS,
+    "zqxshaders/zqxblur.wgsl": LEAK_WGSL,
 }
 
 
@@ -1228,11 +1298,7 @@ class GarbleLeakRegressionTests(unittest.TestCase):
     """A blind reviewer sees only ``--out``: nothing real may be readable there."""
 
     def test_no_secret_survives_in_any_supported_language(self) -> None:
-        secrets = sorted({
-            word
-            for text in LEAK_FILES.values()
-            for word in re.findall(r"[A-Za-z0-9_]*[Zz]qx[A-Za-z0-9_]*", text)
-        })
+        secrets = sorted({word for text in LEAK_FILES.values() for word in zqx_secrets(text)})
         self.assertGreater(len(secrets), 100)
         with tempfile.TemporaryDirectory() as tmp:
             run = garble_files(Path(tmp), LEAK_FILES, base_files={"unrelated.py": "value = 1\n"})
@@ -1490,6 +1556,7 @@ class GarbleRobustnessTests(unittest.TestCase):
             "big.py": "total = " + " + ".join(["1"] * terms) + "\n",
             "big.ts": "export const total = " + " + ".join(["1"] * terms) + ";\n",
             "big.rs": "pub fn total() -> i64 { " + " + ".join(["1"] * terms) + " }\n",
+            "big.wgsl": "fn total() -> i32 { return " + " + ".join(["1"] * terms) + "; }\n",
         }
         self.assertGreater(terms, sys.getrecursionlimit())
         with tempfile.TemporaryDirectory() as tmp:
@@ -1607,6 +1674,548 @@ class GarbleRoundTwoTests(unittest.TestCase):
         revealed = garble.reveal_text("f.py:1 s1 end", map_data)
         self.assertEqual(revealed.splitlines(), [revealed])
         self.assertEqual(revealed, "f.py:1 alpha\\nbeta\\ngamma\\ndelta\\n end")
+
+
+def zqx_secrets(text: str) -> list[str]:
+    """Return every distinct marker-carrying word in ``text``."""
+    return sorted(set(re.findall(r"[A-Za-z0-9_]*[Zz]qx[A-Za-z0-9_]*", text)))
+
+
+class GarbleWgslTests(unittest.TestCase):
+    """WGSL shaders garble like the other supported languages."""
+
+    def test_wgsl_is_supported_and_not_reported_unsupported(self) -> None:
+        self.assertEqual(garble.SUPPORTED_EXTENSIONS[".wgsl"], "wgsl")
+        self.assertNotIn(".wgsl", garble.UNSUPPORTED_EXTENSIONS)
+        self.assertFalse(garble.get_parser("wgsl").parse(LEAK_WGSL.encode("utf-8")).root_node.has_error)
+        with tempfile.TemporaryDirectory() as tmp:
+            run = garble_files(Path(tmp), {"shaders/Blur.WGSL": LEAK_WGSL})
+            self.assertEqual(run.summary["supported"], {"wgsl": 1})
+            self.assertEqual(run.summary["unsupported"], {})
+            self.assertEqual(run.summary["unsupported_changed"], {})
+            self.assertEqual(run.exit_code, 0)
+
+    def test_definitions_are_collected_by_category(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = garble_files(Path(tmp), {"s.wgsl": LEAK_WGSL})
+            idents = run.map_data["identifiers"]
+            for name in ("zqx_helper", "zqx_vs", "zqx_fs", "zqx_cs"):
+                self.assertTrue(idents[name].startswith("f"), name)
+            for name in ("ZqxVertexOut", "ZqxPalette"):
+                self.assertTrue(idents[name].startswith("t"), name)
+            for name in ("zqx_clip", "zqx_block", "zqx_camera", "zqx_buffer", "zqx_i", "zqx_out_ptr", "zqx_gid"):
+                self.assertTrue(idents[name].startswith("v"), name)
+
+    def test_builtins_attributes_and_swizzles_stay_readable(self) -> None:
+        files = {
+            "s.wgsl": LEAK_WGSL,
+            "imm.wgsl": (
+                "requires immediate_address_space, texel_buffers;\n"
+                "enable subgroups_f16;\n"
+                "var<immediate> zqx_imm: vec4<f32>;\n"
+                "var<push_constant> zqx_pc: vec4<f32>;\n"
+                "@group(0) @binding(1) var zqx_tb: texel_buffer<rgba8unorm, read>;\n"
+                "@vertex fn zqx_view(@builtin(view_index) zqx_vi: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n"
+            ),
+            # Same-named project definitions in other languages must not rename WGSL built-ins.
+            "clash.py": (
+                "def textureSample(): pass\n"
+                "xy = 1\nr = 2\nimmediate = 3\npush_constant = 4\n"
+                "texel_buffer = 5\nimmediate_address_space = 6\nview_index = 7\nsubgroups_f16 = 8\n"
+            ),
+            "clash.js": "function arrayLength() {}\nexport const select = 1;\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            run = garble_files(Path(tmp), files)
+            self.assertEqual(run.summary["garble_errors"], [])
+            text = run.read("s.wgsl")
+            for kept in (
+                "@builtin(position)",
+                "@location(0)",
+                "@id(0) override",
+                "@group(0) @binding(0) var<uniform>",
+                "var<storage, read_write>",
+                "var<private>",
+                "var<workgroup>",
+                "vec4<f32>",
+                "mat4x4<f32>",
+                "texture_2d<f32>",
+                ": sampler;",
+                "ptr<function, f32>",
+                "@builtin(vertex_index)",
+                "@builtin(global_invocation_id)",
+                "@vertex",
+                "@fragment",
+                "@compute @workgroup_size(8, 8, 1)",
+                "max(",
+                "textureSample(",
+                "arrayLength(&",
+                "select(1u, 2u,",
+                ".xy;",
+                ".x]",
+                ".y > 0u",
+                "[0].r;",
+            ):
+                self.assertIn(kept, text)
+            imm_text = run.read("imm.wgsl")
+            self.assertIn("var<immediate>", imm_text)
+            self.assertIn("var<push_constant>", imm_text)
+            self.assertIn("texel_buffer<rgba8unorm, read>", imm_text)
+            self.assertIn("requires immediate_address_space, texel_buffers;", imm_text)
+            self.assertIn("enable subgroups_f16;", imm_text)
+            self.assertIn("@builtin(view_index)", imm_text)
+            for name in (
+                "textureSample", "arrayLength", "select", "xy", "r",
+                "immediate", "push_constant", "texel_buffer",
+                "immediate_address_space", "view_index", "subgroups_f16",
+            ):
+                self.assertNotIn(name, run.map_data["identifiers"])
+
+    def test_swizzle_names_rename_normally_without_wgsl_member_access(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = garble_files(Path(tmp), {"m.py": "xy = 1\nr = xy\n"})
+            self.assertIn("xy", run.map_data["identifiers"])
+            self.assertIn("r", run.map_data["identifiers"])
+
+    def test_modern_syntax_is_garbled_without_leaks_despite_parse_errors(self) -> None:
+        secrets = zqx_secrets(WGSL_MODERN_SYNTAX)
+        self.assertGreater(len(secrets), 10)
+        with tempfile.TemporaryDirectory() as tmp:
+            run = garble_files(Path(tmp), {"modern.wgsl": WGSL_MODERN_SYNTAX})
+            self.assertEqual(run.summary["parse_errors"], ["modern.wgsl"])
+            self.assertEqual(run.summary["garble_errors"], [])
+            self.assertEqual(run.exit_code, 0)
+            text = run.read("modern.wgsl")
+            for secret in secrets:
+                self.assertNotIn(secret, text)
+            self.assertEqual(WGSL_MODERN_SYNTAX.count("\n"), text.count("\n"))
+            self.assertEqual(len(WGSL_MODERN_SYNTAX.splitlines()), len(text.splitlines()))
+            for kept in (
+                "enable f16;",
+                "diagnostic(off, derivative_uniformity);",
+                "const_assert ",
+                "atomic<u32>",
+                "array(1, 2,",
+                "frexp(",
+                ".x).fract;",
+                "atomicAdd(",
+                "workgroupBarrier();",
+            ):
+                self.assertIn(kept, text)
+            self.assertTrue(run.token("ZqxVec").startswith("t"))
+            self.assertTrue(run.token("zqx_bump").startswith("f"))
+
+    def test_f16_literal_suffix_not_corrupted_when_h_is_defined(self) -> None:
+        same_file = (
+            "enable f16;\n"
+            "const zqx_c1: f16 = 1.0h;\n"
+            "const_assert 1.5h > 0.5h;\n"
+            "struct ZqxBox { h: f16 }\n"
+            "fn zqx_noop(zqx_v: f16) {}\n"
+            "fn zqx_half(h: f16, zqx_box1: ZqxBox) -> f16 {\n"
+            "    let zqx_a = array(0h, 1.0h, 1.h, .5h, 1e2h, 1E2h, 0x1.fp+3h, 0X1.Fp+3h, 0x1p0h);\n"
+            "    zqx_noop(11.0h);\n"
+            "    return zqx_c1 + zqx_a[0] + zqx_box1.h * h;\n"
+            "}\n"
+        )
+        cross_base = {
+            "shaders/zqx_pass.wgsl": "enable f16;\nconst zqx_gain: f16 = 0.5h;\nfn zqx_f() -> f16 { return zqx_gain; }\n",
+            "src/lib.rs": "pub fn compute(h: f32) -> f32 { h * 2.0 }\n",
+        }
+        cross_cand = {
+            "shaders/zqx_pass.wgsl": "enable f16;\nconst zqx_gain: f16 = 0.75h;\nfn zqx_f() -> f16 { return zqx_gain; }\n",
+            "src/lib.rs": "pub fn compute(h: f32) -> f32 { h * 2.0 }\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            run = garble_files(Path(tmp), {"s.wgsl": same_file})
+            self.assertEqual(run.summary["garble_errors"], [])
+            self.assertEqual(run.exit_code, 0)
+            h_tok = run.token("h")
+            box_tok = run.token("zqx_box1")
+            text = run.read("s.wgsl")
+            for lit in ("0h", "1.0h", "1.5h", "0.5h", "1.h", ".5h", "1e2h", "1E2h", "0x1.fp+3h", "0X1.Fp+3h", "0x1p0h", "11.0h"):
+                self.assertIn(lit, text)
+            self.assertIn(f"({h_tok}: f16,", text)
+            self.assertIn(f"{box_tok}.{h_tok} * {h_tok};", text)
+            self.assertNotIn(f"1.0{h_tok}", text)
+            self.assertNotIn(f"1.5{h_tok}", text)
+            self.assertNotIn(f"11.0{h_tok}", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            run = garble_files(Path(tmp), cross_cand, base_files=cross_base)
+            self.assertEqual(run.summary["garble_errors"], [])
+            self.assertEqual(run.exit_code, 0)
+            self.assertIn("h", run.map_data["identifiers"])
+            diff = (run.out_dir / "change.diff").read_text(encoding="utf-8")
+            self.assertIn("= 0.5h;", diff)
+            self.assertIn("= 0.75h;", diff)
+            revealed = garble.reveal_text(diff, run.map_data)
+            self.assertIn("const zqx_gain: f16 = 0.5h;", revealed)
+            self.assertIn("const zqx_gain: f16 = 0.75h;", revealed)
+
+    def test_switch_case_selectors_are_not_definitions(self) -> None:
+        source = (
+            "fn zqx_pick(zqx_k: u32) -> u32 {\n"
+            "    const zqx_local = 1;\n"
+            "    switch zqx_k {\n"
+            "        case EXT_CONST: { let zqx_inner: u32 = 1u; return zqx_inner; }\n"
+            "        case EXT_A, EXT_B: { return 2u; }\n"
+            "        case EXT_C { return 4u; }\n"
+            "        case bevy_pbr::flags::EXTERNAL_FLAG: @diagnostic(off, derivative_uniformity) { return 3u; }\n"
+            "        case bevy_pbr::SINGLE_EXT: @diagnostic(off, derivative_uniformity) { return 5u; }\n"
+            "        case bevy_pbr::EXT_D, EXT_E: @diagnostic(off, derivative_uniformity) { return 6u; }\n"
+            "        default: { return 0u; }\n"
+            "    }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            run = garble_files(Path(tmp), {"s.wgsl": source})
+            self.assertEqual(run.summary["garble_errors"], [])
+            for ext in (
+                "EXT_CONST", "EXT_A", "EXT_B", "EXT_C", "EXT_D", "EXT_E",
+                "bevy_pbr", "flags", "EXTERNAL_FLAG", "SINGLE_EXT",
+            ):
+                self.assertNotIn(ext, run.map_data["identifiers"])
+            self.assertIn("zqx_inner", run.map_data["identifiers"])
+            text = run.read("s.wgsl")
+            self.assertIn("case EXT_CONST:", text)
+            self.assertIn("case EXT_A, EXT_B:", text)
+            self.assertIn("case EXT_C {", text)
+            self.assertIn("case bevy_pbr::flags::EXTERNAL_FLAG:", text)
+            self.assertIn("case bevy_pbr::SINGLE_EXT:", text)
+            self.assertIn("case bevy_pbr::EXT_D, EXT_E:", text)
+
+    def test_path_qualified_names_and_bevy_directives(self) -> None:
+        files = {
+            "lib.wgsl": (
+                "#define_import_path zqx_crate::zqx_mod\n"
+                "fn zqx_helper() -> f32 { return 1.0; }\n"
+            ),
+            "zqx-shaders/zqx-blur-pass.wgsl": "fn zqx_blur() -> f32 { return 1.0; }\n",
+            "b.wgsl": (
+                "#import bevy_pbr::mesh_functions as zqx_mesh_alias\n"
+                "#ifdef SOME_FLAG\n"
+                "#import bevy_pbr::{\n"
+                "    pbr_functions as zqx_pbr_fn,\n"
+                "    forward_io::VertexOutput as ZqxVOut,\n"
+                "}\n"
+                "#import bevy_pbr::utils::{foo, bar as zqx_bar_alias, baz as zqx_baz_alias}\n"
+                "#endif\n"
+                "#import zqx_crate::zqx_mod::zqx_helper\n"
+                '#import "zqx-shaders/zqx-blur-pass.wgsl"\n'
+                '#import "./zqx-blur-pass.wgsl" as zqx_rel\n'
+                '#import "bevy_pbr/ext_shader.wgsl"\n'
+                "fn zqx_shade(zqx_in: ZqxVOut) -> f32 {\n"
+                "    let w = bevy_pbr::mesh_functions::get_model(0u);\n"
+                "    return w + zqx_mesh_alias::get_pos() + zqx_pbr_fn::run(zqx_in)\n"
+                "        + zqx_bar_alias() + zqx_baz_alias() + zqx_helper() + zqx_rel::zqx_blur();\n"
+                "}\n"
+            ),
+            "host.py": "wgsl = 'shader'\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            run = garble_files(Path(tmp), files)
+            self.assertEqual(run.summary["garble_errors"], [])
+            self.assertEqual(run.exit_code, 0)
+            for name in ("bevy_pbr", "mesh_functions", "get_model", "pbr_functions", "forward_io", "VertexOutput", "utils", "foo", "bar", "baz", "get_pos", "run"):
+                self.assertNotIn(name, run.map_data["identifiers"])
+            for local in (
+                "zqx_mesh_alias", "zqx_pbr_fn", "ZqxVOut", "zqx_bar_alias", "zqx_baz_alias",
+                "zqx_rel", "zqx_crate", "zqx_mod", "zqx_helper",
+            ):
+                self.assertIn(local, run.map_data["identifiers"])
+            b_text = run.read("b.wgsl")
+            lib_text = run.read("lib.wgsl")
+            self.assertIn("bevy_pbr::mesh_functions::get_model(0u)", b_text)
+            self.assertIn(f"as {run.token('zqx_mesh_alias')}", b_text)
+            self.assertIn(f"{run.token('zqx_mesh_alias')}::get_pos()", b_text)
+            self.assertIn(f"pbr_functions as {run.token('zqx_pbr_fn')}", b_text)
+            self.assertIn(f"VertexOutput as {run.token('ZqxVOut')}", b_text)
+            self.assertIn(f"bar as {run.token('zqx_bar_alias')}, baz as {run.token('zqx_baz_alias')}", b_text)
+            path_tok = f"{run.token('zqx_crate')}::{run.token('zqx_mod')}"
+            self.assertIn(f"#define_import_path {path_tok}", lib_text)
+            self.assertIn(f"#import {path_tok}::{run.token('zqx_helper')}", b_text)
+            self.assertIn(f'#import "{run.token("zqx-shaders")}/{run.token("zqx-blur-pass")}.wgsl"', b_text)
+            self.assertIn(f'#import "./{run.token("zqx-blur-pass")}.wgsl" as {run.token("zqx_rel")}', b_text)
+            self.assertIn('#import "bevy_pbr/ext_shader.wgsl"', b_text)
+            self.assertEqual(zqx_secrets(b_text), [])
+            self.assertEqual(zqx_secrets(lib_text), [])
+
+    def test_embedded_scheme_quoted_imports_and_malformed_define_import_path(self) -> None:
+        files = {
+            "zqx_dir/zqx_mod.wgsl": (
+                "fn zqx_helper() -> f32 { return 1.0; }\n"
+                "fn zqx_beta() -> f32 { return 2.0; }\n"
+            ),
+            "shaders/filter/zqx_pass.WGSL": "fn zqx_pass_fn() -> f32 { return 1.0; }\n",
+            "shaders/position/zqx_other.wgsl": "fn zqx_other_fn() -> f32 { return 2.0; }\n",
+            "shaders/main.wgsl": (
+                '// #import "zqx_dir/zqx_mod.wgsl" as zqx_commented\n'
+                '#import "embedded://zqx_dir/zqx_mod.wgsl" as zqx_local_alias // zqx_tail_comment\n'
+                '#import "embedded://zqx_dir/zqx_mod.wgsl"::zqx_helper\n'
+                '#import "embedded://zqx_dir/zqx_mod.wgsl"::{zqx_beta as zqx_b}\n'
+                '#import "embedded://zqx_dir/zqx_mod.wgsl" /* zqx_inline_secret */ as zqx_inline_alias\n'
+                '#import "embedded://zqx_dir/zqx_mod.wgsl" as/*zqx_spaceless*/zqx_spaceless_alias\n'
+                '#import "embedded://zqx_dir/zqx_mod.wgsl"::{zqx_helper/*zqx_c1*/as/*zqx_c2*/zqx_compact}//zqx_c3\n'
+                '#import "embedded://zqx_dir/zqx_mod.wgsl" as zqx_multi_alias /* zqx_block1\n'
+                'fn ext_lib_fn() -> f32 { return clamp(0.0, 0.0, 1.0); }\n'
+                '// zqx_block2 */ fn zqx_after_comment() -> f32 { return zqx_multi_alias::zqx_helper(); }\n'
+                '#import "embedded://bevy_pbr/pbr.wgsl" as zqx_pbr_alias\n'
+                '#import "embedded://bevy_pbr/pbr.wgsl"::{v1 as zqx_v1_alias}\n'
+                '#import "embedded://bevy_pbr/v1/f1/s1.wgsl"\n'
+                '#import "shaders/filter/zqx_pass.WGSL" as zqx_p\n'
+                '#import "shaders/position/zqx_other.wgsl"\n'
+                '#import "../missing_zqx_asset.wgsl"\n'
+                "@vertex fn zqx_vs() -> @builtin(position) vec4f {\n"
+                "    return vec4f(zqx_local_alias::zqx_helper() + zqx_helper() + zqx_b()\n"
+                "        + zqx_inline_alias::zqx_helper() + zqx_spaceless_alias::zqx_helper() + zqx_compact()\n"
+                "        + zqx_after_comment() + zqx_pbr_alias::pbr() + zqx_v1_alias() + zqx_p::zqx_pass_fn());\n"
+                "}\n"
+            ),
+            "lib.rs": "pub fn zqx_call_ext() { external_crate::embedded::load(); }\n",
+            "src/position/zqx_ts_helper.ts": "export function zqxMakePos() { return 1; }\n",
+            "src/zqx_app.ts": 'import { zqxMakePos } from "./position/zqx_ts_helper";\nexport const zqxOut = zqxMakePos();\n',
+            "quoted_only.wgsl": (
+                '#import "bevy_pbr/clamp/helper.wgsl"\n'
+                "fn zqx_q() -> f32 { return 0.0; }\n"
+            ),
+            "host.py": (
+                "import thirdparty\n"
+                "def clamp(v):\n"
+                '    zqx_msg = "hello secret"\n'
+                "    return thirdparty.ext_lib_fn(v, zqx_msg)\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            run = garble_files(Path(tmp), files)
+            self.assertEqual(run.exit_code, 0)
+            self.assertEqual(run.summary["garble_errors"], [])
+            # ``embedded`` inside quoted import and ``ext_lib_fn`` inside multiline comment stay external.
+            self.assertNotIn("embedded", run.map_data["identifiers"])
+            self.assertNotIn("ext_lib_fn", run.map_data["identifiers"])
+            self.assertIn("external_crate::embedded::load();", run.read("lib.rs"))
+            self.assertIn("thirdparty.ext_lib_fn(", run.read("host.py"))
+            # ``clamp`` inside a quoted import or multiline comment must not suppress Python renaming.
+            self.assertIn("clamp", run.map_data["identifiers"])
+            # External ``v1``/``f1``/``s1`` on ``embedded://`` paths/tails enter kept_names so reveal never collides.
+            for reserved in ("v1", "f1", "s1"):
+                self.assertNotIn(reserved, run.map_data["identifiers"].values())
+                self.assertNotIn(reserved, run.map_data["strings"].values())
+            main_text = run.read("shaders/main.wgsl")
+            self.assertEqual(zqx_secrets(main_text), [])
+            # Scheme-prefixed internal & external quoted imports, item lists, spaceless/multiline comments.
+            emb_mod = f'embedded://{run.token("zqx_dir")}/{run.token("zqx_mod")}.wgsl'
+            self.assertIn(f'#import "{emb_mod}" as {run.token("zqx_local_alias")}', main_text)
+            self.assertIn(f'#import "{emb_mod}"::{run.token("zqx_helper")}', main_text)
+            self.assertIn(f'#import "{emb_mod}"::{{{run.token("zqx_beta")} as {run.token("zqx_b")}}}', main_text)
+            self.assertIn(f'#import "{emb_mod}"   as {run.token("zqx_inline_alias")}', main_text)
+            self.assertIn(f'#import "{emb_mod}" as {run.token("zqx_spaceless_alias")}', main_text)
+            self.assertIn(f'#import "{emb_mod}"::{{{run.token("zqx_helper")} as {run.token("zqx_compact")}}}', main_text)
+            self.assertIn(f'#import "{emb_mod}" as {run.token("zqx_multi_alias")}', main_text)
+            self.assertIn(f'fn {run.token("zqx_after_comment")}()', main_text)
+            self.assertIn(f'#import "embedded://bevy_pbr/pbr.wgsl" as {run.token("zqx_pbr_alias")}', main_text)
+            self.assertIn(f'#import "embedded://bevy_pbr/pbr.wgsl"::{{v1 as {run.token("zqx_v1_alias")}}}', main_text)
+            self.assertIn('#import "embedded://bevy_pbr/v1/f1/s1.wgsl"', main_text)
+            revealed_main = garble.reveal_text(main_text, run.map_data)
+            self.assertIn('#import "embedded://bevy_pbr/pbr.wgsl"::{v1 as zqx_v1_alias}', revealed_main)
+            self.assertIn('#import "embedded://bevy_pbr/v1/f1/s1.wgsl"', revealed_main)
+            self.assertIn('#import "embedded://zqx_dir/zqx_mod.wgsl" as zqx_spaceless_alias', revealed_main)
+            self.assertIn('#import "embedded://zqx_dir/zqx_mod.wgsl"::{zqx_helper as zqx_compact}', revealed_main)
+            # Quoted internal imports with NEVER_RENAME / language_required dirs match paths_map.
+            self.assertIn(f'#import "{run.map_data["paths"]["shaders/filter/zqx_pass.WGSL"]}" as {run.token("zqx_p")}', main_text)
+            self.assertIn(f'#import "{run.map_data["paths"]["shaders/position/zqx_other.wgsl"]}"', main_text)
+            # Sibling TS imports through a WGSL language_required dir stay aligned with paths_map.
+            self.assertIn(f'from "./position/{run.token("zqx_ts_helper")}"', run.read("src/zqx_app.ts"))
+            # Missing relative import falls back to string token without leaking.
+            self.assertIn(f'#import "{run.map_data["strings"]["../missing_zqx_asset.wgsl"]}"', main_text)
+
+        # Malformed #define_import_path must not bleed across lines or eat following declarations.
+        malformed_lines = (
+            "#define_import_path zqx_a::\n"
+            "const_assert EXT_X > 0;\n"
+            "#define_import_path zqx_b::zqx_c alias ZqxT = f32;\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            run = garble_files(Path(tmp), {"m.wgsl": malformed_lines})
+            self.assertNotIn("EXT_X", run.map_data["identifiers"])
+            for seg in ("zqx_a", "zqx_b", "zqx_c"):
+                self.assertIn(seg, run.map_data["identifiers"])
+            self.assertTrue(run.token("ZqxT").startswith("t"))
+
+    def test_wgsl_specifier_matching_rules(self) -> None:
+        internal = garble.InternalModules([
+            "shaders/post/blur.wgsl",
+            "shaders/filter/pass.WGSL",
+            "src/app.py",
+        ])
+        for spec in (
+            "./blur.wgsl",
+            "../post/blur.wgsl",
+            "/shaders/post/blur.wgsl",
+            "shaders/post/blur.wgsl",
+            "post/blur.wgsl",
+            "blur.wgsl",
+            "shaders/filter/pass.WGSL",
+            "embedded://shaders/post/blur.wgsl",
+            "embedded://post/blur.wgsl",
+        ):
+            self.assertTrue(internal.is_internal_wgsl_specifier(spec), spec)
+        for spec in (
+            "",
+            "embedded://",
+            "bevy_pbr/pbr.wgsl",
+            "embedded://bevy_pbr/pbr.wgsl",
+            "lur.wgsl",
+            "src/app.py",
+        ):
+            self.assertFalse(internal.is_internal_wgsl_specifier(spec), spec)
+
+    def test_wgsl_diff_reveal_determinism_and_cli_file_issues(self) -> None:
+        base_files = {
+            "shaders/zqx_modern.wgsl": WGSL_MODERN_SYNTAX,
+            "shaders/zqx_unchanged.wgsl": "const zqx_stay: f32 = 1.0;\n",
+            "shaders/zqx_old.wgsl": "fn zqx_removed() -> f32 { return 1.0; }\n",
+            "shaders/zqx_shared.wgsl": "struct ZqxUniforms { zqx_exposure: f32 }\n",
+            "src/zqx_host.rs": "pub struct ZqxUniforms { pub zqx_exposure: f32 }\n",
+            "shaders/zqx_legacy.glsl": "void main() {}\n",
+        }
+        cand_files = {
+            "shaders/zqx_modern.wgsl": WGSL_MODERN_SYNTAX.replace(
+                "const zqx_local = 3;",
+                "const zqx_local = 4;",
+            ),
+            "shaders/zqx_unchanged.wgsl": "const zqx_stay: f32 = 1.0;\n",
+            "shaders/zqx_shared.wgsl": "struct ZqxUniforms { zqx_exposure: f32, zqx_gamma: f32 }\n",
+            "src/zqx_host.rs": "pub struct ZqxUniforms { pub zqx_exposure: f32, pub zqx_gamma: f32 }\n",
+            "shaders/zqx_added.wgsl": "requires sized_binding_array;\nfn zqx_new(zqx_v: vec3f) -> mat4x4f { return mat4x4f(); }\n",
+            "shaders/zqx_legacy.glsl": "void main() { int x = 1; }\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            run1 = garble_files(Path(tmp1), cand_files, base_files=base_files)
+            run2 = garble_files(Path(tmp2), cand_files, base_files=base_files)
+            self.assertEqual(run1.exit_code, 0)
+            self.assertEqual(
+                run1.summary["parse_errors"],
+                ["shaders/zqx_added.wgsl", "shaders/zqx_modern.wgsl", "shaders/zqx_unchanged.wgsl"],
+            )
+            self.assertEqual(run1.summary["garble_errors"], [])
+            self.assertEqual(run1.summary["unsupported_changed"], {"GLSL": {"extensions": [".glsl"], "files": 1}})
+            self.assertEqual(output_texts(run1.out_dir), output_texts(run2.out_dir))
+            self.assertEqual(run1.map_data, run2.map_data)
+            self.assertEqual(run1.summary, run2.summary)
+            # Shared Rust + WGSL symbols receive identical tokens across both files.
+            self.assertIn(f"struct {run1.token('ZqxUniforms')}", run1.read("shaders/zqx_shared.wgsl"))
+            self.assertIn(f"pub struct {run1.token('ZqxUniforms')}", run1.read("src/zqx_host.rs"))
+            self.assertIn(run1.token("zqx_gamma"), run1.read("shaders/zqx_shared.wgsl"))
+            self.assertIn(run1.token("zqx_gamma"), run1.read("src/zqx_host.rs"))
+            diff = (run1.out_dir / "change.diff").read_text(encoding="utf-8")
+            self.assertNotIn(run1.token("zqx_unchanged"), diff)
+            self.assertIn(f"const {run1.token('zqx_local')} = 3;", diff)
+            self.assertIn(f"const {run1.token('zqx_local')} = 4;", diff)
+            self.assertIn(f"fn {run1.token('zqx_removed')}()", diff)
+            self.assertIn(f"fn {run1.token('zqx_new')}(", diff)
+            self.assertIn("requires sized_binding_array;", diff)
+            self.assertEqual(zqx_secrets(diff), [])
+            revealed = garble.reveal_text(diff, run1.map_data)
+            self.assertIn("shaders/zqx_modern.wgsl", revealed)
+            self.assertIn("shaders/zqx_old.wgsl", revealed)
+            self.assertIn("shaders/zqx_added.wgsl", revealed)
+            self.assertIn("shaders/zqx_shared.wgsl", revealed)
+            self.assertIn("src/zqx_host.rs", revealed)
+            self.assertIn("const zqx_local = 4;", revealed)
+            self.assertIn("fn zqx_removed()", revealed)
+            self.assertIn("fn zqx_new(", revealed)
+            allocated_tokens = set(run1.map_data["identifiers"].values()) | set(run1.map_data["strings"].values())
+            remaining_tokens = set(garble.TOKEN_RE.findall(revealed)) & allocated_tokens
+            self.assertEqual(remaining_tokens, set())
+
+            # CLI end-to-end: --file-issues files only GLSL (never WGSL), and reveal CLI works.
+            root = Path(tmp1) / "cli"
+            script = script_copy_with_origin(root, "https://github.com/example/repo.git")
+            base_repo = init_git_repo(root / "base", base_files)
+            cand_repo = init_git_repo(root / "cand", cand_files)
+            out_dir = root / "out"
+            map_path = root / "map.json"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            log_file = root / "gh.log"
+            write_fake_gh(bin_dir, log_file, [], "https://github.com/example/repo/issues/999")
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+            proc = run_cli(
+                [
+                    "garble",
+                    "--base", str(base_repo),
+                    "--candidate", str(cand_repo),
+                    "--out", str(out_dir),
+                    "--map", str(map_path),
+                    "--file-issues",
+                ],
+                env=env,
+                script=script,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads(proc.stdout)
+            self.assertEqual(summary["supported"], {"rust": 1, "wgsl": 4})
+            self.assertEqual(summary["unsupported_changed"], {"GLSL": {"extensions": [".glsl"], "files": 1}})
+            self.assertEqual(
+                summary["issues"],
+                [{"language": "GLSL", "action": "created", "url": "https://github.com/example/repo/issues/999"}],
+            )
+            self.assertEqual(len(gh_calls(log_file)), 2)
+            rev_out = root / "revealed.diff"
+            rev = run_cli(["reveal", "--map", str(map_path), "--in", str(out_dir / "change.diff"), "--out", str(rev_out)])
+            self.assertEqual(rev.returncode, 0, rev.stderr)
+            rev_text = rev_out.read_text(encoding="utf-8")
+            self.assertIn("shaders/zqx_modern.wgsl", rev_text)
+            self.assertIn("const zqx_local = 4;", rev_text)
+
+    def test_token_kind_change_is_a_garble_error_despite_parse_errors(self) -> None:
+        source = garble.SourceFile("modern.wgsl", "wgsl", WGSL_MODERN_SYNTAX.encode("utf-8"))
+        tree = garble.get_parser("wgsl").parse(source.content)
+        parsed = garble.ParsedFile(source=source, tree=tree, had_parse_error=tree.root_node.has_error)
+        self.assertTrue(parsed.had_parse_error)
+        internal = garble.InternalModules([source.rel_path])
+        for replacement, broken in (("v1", False), ("loop", True)):
+            with self.subTest(replacement=replacement):
+                symbols = garble.SymbolTable(set())
+                symbols.identifiers["zqx_n"] = replacement
+                garbled, has_error = garble._garble_source(parsed, symbols, internal)
+                self.assertIn(f"{replacement}--;".encode(), garbled)
+                self.assertEqual(has_error, broken)
+        # End-to-end: a WGSL identifier reparse failure returns exit 1 and omits the file from change.diff.
+        real_garble = garble._garble_source
+
+        def force_keyword_token(p: garble.ParsedFile, syms: garble.SymbolTable, mod: garble.InternalModules):
+            if p.source.rel_path == "modern.wgsl":
+                syms.identifiers["zqx_n"] = "loop"
+            return real_garble(p, syms, mod)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(garble, "_garble_source", side_effect=force_keyword_token):
+            run = garble_files(
+                Path(tmp),
+                {"modern.wgsl": WGSL_MODERN_SYNTAX, "ok.wgsl": "fn zqx_ok() -> f32 { return 1.0; }\n"},
+                base_files={"modern.wgsl": WGSL_MODERN_SYNTAX.replace("const zqx_local = 3;", "const zqx_local = 4;")},
+            )
+            self.assertEqual(run.exit_code, 1)
+            self.assertEqual(run.summary["garble_errors"], ["modern.wgsl"])
+            diff = (run.out_dir / "change.diff").read_text(encoding="utf-8")
+            self.assertNotIn(f"{run.token('modern')}.wgsl", diff)
+            self.assertIn(run.token("zqx_ok"), diff)
+
+    def test_tokens_never_spell_reserved_type_names(self) -> None:
+        count = 70
+        wgsl = "".join(f"fn shade_{i}() -> f32 {{ return 1.0; }}\n" for i in range(count))
+        rust = "".join(f"pub fn op_{i}() -> f32 {{ 1.0 }}\n" for i in range(count))
+        for name, source in (("many.wgsl", wgsl), ("many.rs", rust)):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                run = garble_files(Path(tmp), {name: source})
+                tokens = set(run.map_data["identifiers"].values())
+                self.assertEqual(len(tokens), count + 1)
+                self.assertTrue({"f16", "f32", "f64"}.isdisjoint(tokens))
+                self.assertEqual(run.summary["garble_errors"], [])
+                language = garble.SUPPORTED_EXTENSIONS[Path(name).suffix]
+                tree = garble.get_parser(language).parse(run.read(name).encode("utf-8"))
+                self.assertFalse(tree.root_node.has_error)
 
 
 if __name__ == "__main__":
