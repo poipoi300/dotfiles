@@ -53,24 +53,30 @@ and `grok` from the `ai` module. `ripgrep` and `git` are expected from the base 
 6. Run the tests (see `home/.agents/README.md`); trust the Codex hooks once in its TUI; start
    fresh Claude, Codex, Antigravity and Grok sessions.
 7. Optional: set T3 Code's provider `binaryPath` to `~/.agents/bin/agent-claude`,
-   `~/.agents/bin/agent-codex`, `~/.agents/bin/agy` and `~/.agents/bin/agent-grok` (absolute
-   paths) so every start repeats step 4 silently. The Antigravity wrapper is named `agy`
-   because T3 starts a binary path as the Antigravity CLI (`agy acp`) only when its file name is
-   `agy` or `antigravity`.
+   `~/.agents/bin/agent-codex`, or `~/.agents/bin/agy` (absolute paths) so every start repeats
+   step 4 silently. The Antigravity wrapper is named `agy` because T3 starts a binary path as
+   the Antigravity CLI (`agy acp`) only when its file name is `agy` or `antigravity`.
 
 ## Antigravity, Grok, and OpenCode
 
 Both Antigravity and Grok are managed once their home folder exists (`~/.gemini`, `~/.grok`); the
-instruction links above create them. OpenCode gets `~/.config/opencode/AGENTS.md` (linked to the
-shared `AGENTS.md`) and `~/.config/opencode/plugins/agents-usage.js` (injects the cached usage
-snapshot into each OpenCode session via `experimental.chat.system.transform`).
+instruction links above create them. Launch standalone Grok with `~/.agents/bin/agent-grok` to
+refresh the native CLI configuration at startup. In T3 Code `v0.1.17-nightly.20261214.6235`,
+the built-in Grok Build provider (`cursor`) runs directly through the bundled Cursor SDK. The
+SDK reads user MCP servers from `~/.cursor/mcp.json`. The registry's `~/.grok/config.toml`
+output belongs to the Grok CLI that older T3 releases could launch over ACP.
+[T3 Grok Build guide](https://t3.codes/docs/providers-grok)
+
+OpenCode gets `~/.config/opencode/AGENTS.md` (linked to the shared `AGENTS.md`) and
+`~/.config/opencode/plugins/agents-usage.js` (injects the cached usage snapshot into each
+OpenCode session via `experimental.chat.system.transform`).
 
 T3 Code launches `agy acp --gemini-dir <profile>` with a private profile where T3 links only
 `skills`; `bin/agy` (`launch.py`) links `~/.gemini/config/{AGENTS.md,hooks.json,mcp_config.json,agents}`
 into `<profile>/config/` on every start (replacing only empty placeholders and never touching auth
 state, `config.json`, `projects/`, or `skills`).
 
-| | Antigravity CLI | Grok Build |
+| | Antigravity CLI | Standalone Grok CLI |
 |---|---|---|
 | Instructions | `~/.gemini/config/AGENTS.md` (global rule, linked into T3 `--gemini-dir` profiles) | `~/.grok/rules/AGENTS.md` (global rule) |
 | Skills | scans `~/.agents/skills` itself; `~/.gemini/config/skills/` (also linked into T3 profiles) holds no shared-skill links, because reads through them are denied | scans `~/.agents/skills` itself |
@@ -124,6 +130,43 @@ state, `config.json`, `projects/`, or `skills`).
   `PostToolUse` stdout empty (avoiding `overwriteResult`, which replaces tool output), queues
   per-edit feedback per conversation for the next `PreInvocation`, and delivers `Stop` deep-pass
   findings via `decision: "continue"` with `continuationActive` preventing loops.
+
+## Code Mode in T3
+
+Codex can run multiple MCP calls in its native Code Mode and return filtered results. The
+standard T3 Claude Agent SDK launch and the Grok Build Cursor SDK integration described here
+use ordinary MCP tool calls.
+
+- **Claude Code.** Anthropic documents Code Mode for the native interactive CLI, starting
+  with 2.1.323 and subject to its model, account, and provider requirements. Set
+  `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1` before starting a fresh terminal session. To turn it
+  off, remove the opt-in or set it to `0` and start a fresh session. Resuming a Code Mode
+  session requires the opt-in. The standard T3 Claude Agent SDK launch uses its own entrypoint
+  and currently has no supported Code Mode toggle.
+  [Anthropic requirements](https://code.claude.com/docs/en/code-mode#requirements) ·
+  [T3 Claude launch identity](https://github.com/pingdotgg/t3code/blob/71b792f1ae767ed5f8530877761c60fb8f9478f3/apps/server/src/provider/Drivers/ClaudeHome.ts#L64-L84)
+- **Grok Build.** The Code Mode announcement covers the Grok Build TUI. The `@cursor/sdk`
+  1.5.5 bundled by T3 in that release exposes MCP server registration and custom-tool callbacks.
+  Those callbacks run in the host process without interactive approval.
+  The public SDK surface has no way for a script to dispatch individual MCP calls through the
+  active session's native permissions and hooks.
+  [Grok Build TUI announcement](https://grok.com/news/cursor-is-now-grok-build) ·
+  [SDK tool documentation](https://docs.grok.com/build/agents-window/sdk/typescript#custom-tools)
+
+T3 injects `t3-code` with session-scoped authorization. `~/.agents/mcp.json` remains the source
+for this module's managed servers and reserves that name for T3. In Claude and Grok Build, call
+`t3_thread_wait` directly through the injected `t3-code` server when available. The Codex
+adapter in the same T3 release exposes that wait through `t3-code-direct`.
+[Codex direct-call routing](https://github.com/pingdotgg/t3code/blob/71b792f1ae767ed5f8530877761c60fb8f9478f3/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L1894-L1925)
+
+A provider integration needs a T3 transcript from each provider using synthetic MCP tools.
+The trace should show discovery of a tool and its input schema before dispatch, dependent
+calls, concurrent independent calls, filtered results, and per-call approvals and hooks.
+Check that a denied call never reaches the tool server. Capture protocol traffic and
+diagnostics separately during success, a tool error, and cancellation of in-flight and queued
+work, and verify that protocol framing stays valid. Exercise two sessions to check injected
+tool scope and direct waits. Repeat sync and launch to check idempotence, unrelated settings,
+and clean disablement.
 
 ## Notes
 
