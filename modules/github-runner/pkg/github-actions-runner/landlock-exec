@@ -1,0 +1,72 @@
+#!/usr/bin/python3 -I
+"""Run a command in a Landlock domain.
+
+landlock-exec PORTS -- COMMAND [ARG]...
+
+The command and everything it starts may connect over TCP only to PORTS (such as
+22,53,80,443,47100-47199), may not connect to abstract unix sockets made outside the
+domain (the desktop's Xwayland at @/tmp/.X11-unix/X0), and may not signal processes
+outside it. Their own compositors and sockets keep working.
+"""
+
+import ctypes
+import os
+import sys
+
+SYS_LANDLOCK_CREATE_RULESET, SYS_LANDLOCK_ADD_RULE, SYS_LANDLOCK_RESTRICT_SELF = 444, 445, 446  # x86_64
+LANDLOCK_CREATE_RULESET_VERSION = 1
+LANDLOCK_ACCESS_NET_CONNECT_TCP = 1 << 1
+LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET = 1 << 0
+LANDLOCK_SCOPE_SIGNAL = 1 << 1
+LANDLOCK_RULE_NET_PORT = 2
+PR_SET_NO_NEW_PRIVS = 38
+MINIMUM_ABI = 6
+
+
+class RulesetAttr(ctypes.Structure):
+    _fields_ = [("handled_access_fs", ctypes.c_uint64), ("handled_access_net", ctypes.c_uint64), ("scoped", ctypes.c_uint64)]
+
+
+class NetPortAttr(ctypes.Structure):
+    _fields_ = [("allowed_access", ctypes.c_uint64), ("port", ctypes.c_uint64)]
+
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+
+
+def check(result, what):
+    if result < 0:
+        errno = ctypes.get_errno()
+        sys.exit(f"landlock-exec: {what}: {os.strerror(errno)}")
+    return result
+
+
+def ports(spec):
+    for part in spec.split(","):
+        low, _, high = part.partition("-")
+        first, last = int(low), int(high or low)
+        if not 0 < first <= last < 65536:
+            sys.exit(f"landlock-exec: bad port range {part!r}")
+        yield from range(first, last + 1)
+
+
+def main(argv):
+    if len(argv) < 4 or argv[2] != "--":
+        sys.exit(__doc__.strip().splitlines()[2])
+    allowed = sorted(set(ports(argv[1])))
+    abi = libc.syscall(SYS_LANDLOCK_CREATE_RULESET, None, ctypes.c_size_t(0), ctypes.c_uint32(LANDLOCK_CREATE_RULESET_VERSION))
+    if abi < MINIMUM_ABI:
+        sys.exit(f"landlock-exec: the kernel offers Landlock ABI {abi}, {MINIMUM_ABI} or newer is needed")
+    attr = RulesetAttr(0, LANDLOCK_ACCESS_NET_CONNECT_TCP, LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL)
+    fd = check(libc.syscall(SYS_LANDLOCK_CREATE_RULESET, ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr)), ctypes.c_uint32(0)), "create ruleset")
+    for port in allowed:
+        rule = NetPortAttr(LANDLOCK_ACCESS_NET_CONNECT_TCP, port)
+        check(libc.syscall(SYS_LANDLOCK_ADD_RULE, ctypes.c_int(fd), ctypes.c_int(LANDLOCK_RULE_NET_PORT), ctypes.byref(rule), ctypes.c_uint32(0)), f"allow port {port}")
+    check(libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "no_new_privs")
+    check(libc.syscall(SYS_LANDLOCK_RESTRICT_SELF, ctypes.c_int(fd), ctypes.c_uint32(0)), "restrict self")
+    os.close(fd)
+    os.execvp(argv[3], argv[3:])
+
+
+main(sys.argv)

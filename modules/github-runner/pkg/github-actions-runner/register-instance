@@ -1,0 +1,15 @@
+#!/bin/sh
+# ExecStartPre of github-runner@NAME: register the instance with the token that
+# github-runner-register imported as a credential, inside the unit's sandbox.
+set -eu
+name=$1
+[ -f .runner ] && exit 0
+creds=${CREDENTIALS_DIRECTORY:-}
+token_file=$creds/github-runner-$name.token
+url_file=$creds/github-runner-$name.url
+if [ -z "$creds" ] || [ ! -r "$token_file" ] || [ ! -r "$url_file" ]; then
+  echo "register-instance: $name is not registered; run github-runner-register" >&2
+  exit 1
+fi
+ACTIONS_RUNNER_INPUT_TOKEN=$(cat "$token_file") ./config.sh --unattended --url "$(cat "$url_file")" \
+  --name "$name" --labels gpu --work _work --disableupdate --replace

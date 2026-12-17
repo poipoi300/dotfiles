@@ -3,35 +3,52 @@ Description=GitHub Actions runner for %i
 Documentation=https://docs.github.com/actions/hosting-your-own-runners
 Wants=network-online.target
 After=network-online.target
-# Idles until `github-runner-register %i <repository URL>` has configured the instance.
-ConditionPathExists=/var/lib/ghrunner/%i/.runner
+# Starts once registered, or when github-runner-register has left a token to register with.
+ConditionPathExists=|/var/lib/github-runner/%i/.runner
+ConditionPathExists=|/run/credstore/github-runner-%i.token
+StartLimitIntervalSec=10min
+StartLimitBurst=5
 
 [Service]
 Type=simple
-User=ghrunner
-Group=ghrunner
-# GPU render nodes for headless compositors and Vulkan.
-SupplementaryGroups=video render
-Environment=HOME=/var/lib/ghrunner
-WorkingDirectory=/var/lib/ghrunner/%i
-ExecStartPre=/usr/lib/github-actions-runner/sync-instance /var/lib/ghrunner/%i
-ExecStart=/var/lib/ghrunner/%i/run.sh
-# SIGTERM to the listener, which cancels the running job; anything left is killed after the timeout.
+# Each instance (one per repository) is its own user: one repository's jobs cannot read
+# another's checkout or registration.
+DynamicUser=yes
+StateDirectory=github-runner/%i
+CacheDirectory=github-runner/%i
+WorkingDirectory=%S/github-runner/%i
+Environment=HOME=%C/github-runner/%i
+# The runner itself is read-only to jobs.
+BindReadOnlyPaths=/usr/lib/github-actions-runner/bin:%S/github-runner/%i/bin
+BindReadOnlyPaths=/usr/lib/github-actions-runner/externals:%S/github-runner/%i/externals
+BindReadOnlyPaths=/usr/lib/github-actions-runner/config.sh:%S/github-runner/%i/config.sh
+BindReadOnlyPaths=/usr/lib/github-actions-runner/env.sh:%S/github-runner/%i/env.sh
+ImportCredential=github-runner-%i.*
+ExecStartPre=/usr/lib/github-actions-runner/register-instance %i
+# Fail every job not started by a push to the default branch or workflow_dispatch.
+Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/lib/github-actions-runner/job-guard
+# Local services a shot starts listen in these ports (forge screenshots).
+Environment=FORGE_SCREENSHOTS_PORTS=47100-47199
+ExecStart=/usr/lib/github-actions-runner/landlock-exec 22,53,80,443,47100-47199 -- %S/github-runner/%i/bin/Runner.Listener run --startuptype service
+# SIGINT makes the listener cancel the running job and release its session.
+KillSignal=SIGINT
 KillMode=mixed
 TimeoutStopSec=2min
-Restart=always
-RestartSec=15s
+Restart=on-failure
+RestartSec=30s
 
-# Jobs run code from the repository: keep them away from the owner's files and sockets.
+# Jobs run code from the repository's default branch: keep them away from the owner's
+# files, sockets, devices, processes and network.
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/ghrunner
 PrivateTmp=yes
 PrivateIPC=yes
+ProtectProc=invisible
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictSUIDSGID=yes
+RemoveIPC=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
@@ -40,13 +57,30 @@ ProtectClock=yes
 ProtectHostname=yes
 LockPersonality=yes
 RestrictRealtime=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# forge screenshots puts each desk in its own user, network and mount namespace.
+RestrictNamespaces=user net mnt
+# No LAN: only the internet (and the namespace-local loopback of a shot).
+IPAddressDeny=link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
 UMask=0077
+# A private /dev (and /dev/shm) with only the GPUs added back.
+PrivateDevices=yes
+BindPaths=/dev/dri -/dev/kfd -/dev/nvidiactl -/dev/nvidia0 -/dev/nvidia-uvm -/dev/nvidia-uvm-tools -/dev/nvidia-modeset -/dev/nvidia-caps
+DeviceAllow=char-drm rw
+DeviceAllow=char-kfd rw
+# Major 195 holds nvidia0, nvidiactl and nvidia-modeset.
+DeviceAllow=char-nvidia rw
+DeviceAllow=char-nvidia-uvm rw
+DeviceAllow=char-nvidia-caps r
+SupplementaryGroups=render
 
-# A desktop machine first: jobs yield CPU and disk to the owner's work.
+# A desktop machine first: jobs yield CPU, disk and memory to the owner's work.
 Nice=10
 CPUWeight=20
 IOWeight=20
-MemoryHigh=48G
+MemoryHigh=60%
+OOMScoreAdjust=500
 TasksMax=4096
 
 [Install]

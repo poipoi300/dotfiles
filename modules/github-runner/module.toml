@@ -2,7 +2,9 @@ description = "GitHub Actions self-hosted runner, sandboxed as the ghrunner syst
 category    = "dev"
 
 # Instances (github-runner@<name>.service) are machine- and repo-specific: list them in a
-# private module. Each idles (ConditionPathExists) until github-runner-register sets it up.
+# private module. Each stays idle (ConditionPathExists) until github-runner-register sets it up.
 [packages]
-pacman = ["git", "grim", "rustup", "sway", "uv", "xdotool", "xorg-xwayland"]
+# Job tools: Rust and uv builds (clang, pkgconf and pipewire headers for Bevy apps) and the
+# headless desk forge screenshots drives.
+pacman = ["clang", "git", "grim", "pipewire", "pkgconf", "python", "rustup", "sway", "uv", "xdotool", "xorg-xwayland"]
 local  = ["github-actions-runner"]

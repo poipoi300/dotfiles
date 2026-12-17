@@ -1,4 +1,18 @@
 post_upgrade() {
-  # Instances copy the runner at start (sync-instance); restart them onto the new version.
-  systemctl try-restart 'github-runner@*.service' 2>/dev/null || true
+  # Restart idle instances onto the new runner; one running a job keeps it until its next restart.
+  for unit in $(systemctl list-units --plain --no-legend --state=active 'github-runner@*.service' | cut -d' ' -f1); do
+    busy=
+    for pid in $(systemctl show -P MainPID "$unit") $(cat "/sys/fs/cgroup$(systemctl show -P ControlGroup "$unit")/cgroup.procs" 2>/dev/null); do
+      case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in */Runner.Worker) busy=1 ;; esac
+    done
+    if [ -n "$busy" ]; then
+      echo "  $unit is running a job; restart it afterwards to use the new runner"
+    else
+      systemctl try-restart "$unit"
+    fi
+  done
+}
+
+pre_remove() {
+  systemctl stop 'github-runner@*.service' 2>/dev/null || true
 }
