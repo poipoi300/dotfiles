@@ -24,4 +24,6 @@ t3 service protect
 t3 pair
 ```
 
+The bootstrap installs Codex and its matching code mode host side by side in `~/.local/bin`. Rerun it to add a missing host to the matching bootstrap-installed CLI. Existing host files and Codex installations managed elsewhere are preserved.
+
 When rotating static environment secrets on an already-running worker, pass `--restart-t3` (or run `t3 service restart` when idle) so `t3code.service` reloads `~/.config/homelab-secrets/secrets.env`.

@@ -195,15 +195,68 @@ if [[ ! -x "$BIN_DIR/impeccable" ]]; then
 fi
 
 # 9. Coding agent CLIs: codex, opencode, agy (Antigravity), grok, claude
-if [[ ! -x "$BIN_DIR/codex" ]]; then
-  echo "==> Installing OpenAI Codex CLI 0.172.0..."
-  fetch_verify_sha256 \
-    "https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-x86_64-unknown-linux-musl.tar.gz" \
-    "a2342a8f7f68f088be30620ccfe9cb84162c93a6b56177855961cda3ed6be392" \
-    "$TMPDIR_WORK/codex.tar.gz"
-  tar -xzf "$TMPDIR_WORK/codex.tar.gz" -C "$TMPDIR_WORK"
-  install -m 0755 "$TMPDIR_WORK/codex-x86_64-unknown-linux-musl" "$BIN_DIR/codex"
-fi
+install_codex() (
+  local version=0.172.0 target=x86_64-unknown-linux-musl
+  local release="https://github.com/openai/codex/releases/download/rust-v$version"
+  local cli="$BIN_DIR/codex" host="$BIN_DIR/codex-code-mode-host"
+  local cli_digest=ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d
+  local install_cli=false install_host=true stage
+
+  matches_pinned_cli() {
+    local installed_digest
+    [[ -f "$cli" && -x "$cli" && ! -L "$cli" ]] || return 1
+    installed_digest="$(sha256sum < "$cli")" || return 1
+    [[ "${installed_digest%% *}" == "$cli_digest" ]]
+  }
+
+  if [[ -e "$host" || -L "$host" ]]; then
+    install_host=false
+  fi
+  if [[ -e "$cli" || -L "$cli" ]]; then
+    "$install_host" || return 0
+    matches_pinned_cli || return 0
+  else
+    if command -v codex >/dev/null; then
+      return 0
+    fi
+    install_cli=true
+  fi
+
+  # Prepare both binaries before publishing either. Hard links keep the
+  # installs atomic and leave paths that appear during downloads intact.
+  stage="$(mktemp -d "$BIN_DIR/.codex-bootstrap.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+  if "$install_cli"; then
+    echo "==> Installing OpenAI Codex CLI $version..."
+    fetch_verify_sha256 \
+      "$release/codex-$target.tar.gz" \
+      "a2342a8f7f68f088be30620ccfe9cb84162c93a6b56177855961cda3ed6be392" \
+      "$TMPDIR_WORK/codex.tar.gz"
+    tar -xzf "$TMPDIR_WORK/codex.tar.gz" -C "$stage" "codex-$target"
+    chmod 0755 "$stage/codex-$target"
+  fi
+
+  if "$install_host"; then
+    echo "==> Installing OpenAI Codex code mode host $version..."
+    fetch_verify_sha256 \
+      "$release/codex-code-mode-host-$target.tar.gz" \
+      "20b0a4bcf332415a5997914c943d04af6c3627af0c379fdbf65400550e352bb4" \
+      "$TMPDIR_WORK/codex-code-mode-host.tar.gz"
+    tar -xzf "$TMPDIR_WORK/codex-code-mode-host.tar.gz" -C "$stage" "codex-code-mode-host-$target"
+    chmod 0755 "$stage/codex-code-mode-host-$target"
+  fi
+
+  if "$install_cli"; then
+    ln -T "$stage/codex-$target" "$cli"
+  elif ! matches_pinned_cli; then
+    # The CLI may have been updated during the host download.
+    return 0
+  fi
+  if "$install_host"; then
+    ln -T "$stage/codex-code-mode-host-$target" "$host"
+  fi
+)
+install_codex
 
 if [[ ! -x "$BIN_DIR/opencode" ]]; then
   echo "==> Installing OpenCode CLI 1.19.6..."
