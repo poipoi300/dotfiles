@@ -28,13 +28,11 @@ Honor a request to work directly or without further subagents.
 
 ## What each brief carries
 
-- **Builders and ordinary reviewers:** quote the user's requirements verbatim,
-  marked as the user's words and separate from your own summary and scope.
+- **Builders and ordinary reviewers:** quote the user's artifact requirements
+  verbatim, separate from your own summary and scope.
 - **Adversarial and blind reviewers:** do not pass the user's intent or
-  requirements, in the brief or through the ledger. Give them the scope, the
-  base, the checks and how to run the code, and let them infer the intent from
-  the change. For a veto that rests on the user's instructions, their ledger
-  says only `vetoed: intent`. Council seats follow the council skill instead.
+  requirements. Give them the scope, base, checks, and how to run the code.
+  Council seats follow the council skill.
 
 ## Visual-consistency check
 
@@ -49,24 +47,79 @@ Ask it to compare each changed screen side by side with the native pages and
 report every visible difference in layout, spacing, typography, color, controls,
 states, and wording that makes the screen look foreign to the app, naming both
 images. Label its findings with the reviewer's severities. Any difference the
-user asked for is closed as `vetoed: intent`. A re-check gets fresh screenshots
-and its own open findings, never the diff or the code review's ledger.
+user asked for is closed as `vetoed: intent` by the caller. Use the same
+screenshot brief with current captures for a fresh recheck.
 
 ## Review loops
 
 When you fix a code change and re-review it, these rules apply. Council and
-Hillclimb evaluations keep their own contracts instead. Severity names and the
-reply format are defined in `~/.agents/roles/reviewer.md`.
+Hillclimb evaluations keep their own evaluation contracts while still using the
+coordinator-side round identity rule below. Severity names and the reply format
+are defined in `~/.agents/roles/reviewer.md`.
+
+### Coordinator-side round identity
+
+Start a fresh review task for each seat, including rechecks and retries. Give
+it the current artifact and base, scope, applicable requirements, technical
+constraints, checks and objective evidence, and its focus. Ask for findings
+and supporting evidence. The coordinator owns the budget, round numbers,
+finding IDs, ledger, vetoes, prior results, approvals, and stop decisions.
+
+Run [scripts/review_round.py](scripts/review_round.py) once per council or
+standalone review. Keep its output in the coordinator context. Use a
+coordinator-owned scratch `--round-file` when adding seats later or opening
+another review before launch history is available.
+
+```sh
+helper="$(dirname "$(realpath ~/.agents/skills/agent-roles/SKILL.md)")/scripts/review_round.py"
+python3 -I -B "$helper" open \
+  --target "#42" --seats correctness security testing --harness t3 \
+  --round-file <scratch>/round.json
+python3 -I -B "$helper" seat \
+  --round-file <scratch>/round.json --seat correctness --attempt 2 --harness t3
+```
+
+Copy the generated fields into the tool call beside the fresh task body.
+For a native specialist, use the selected agent type (such as `ml-reviewer`)
+and keep the generated name and description fields.
+
+| Harness | Launch metadata (coordinator-owned) | Reviewer prompt |
+| --- | --- | --- |
+| T3 `delegate_task` | `clientRequestId`, `title`, `role` | `task` |
+| Claude `Agent` / `Task` | `name`, `description`, `subagent_type` | `prompt` |
+| Codex `spawn_agent` | `task_name`, `agent_type` (use `fork_turns: "none"` where supported) | `message` |
+| Antigravity `invoke_subagent` | `Role`, `TypeName` in each `Subagents` entry | `Prompt` |
+
+- **Choose the loop and lanes:** use the same specific `--target` and
+  existing `--wave` for the work being reviewed. Give each seat a distinct
+  focus name, using `<seat>:adversary` for the adversary lane. In T3, the helper
+  requires the caller's thread ID to scope history and mint unique IDs.
+  Pass `--parent-thread <caller-thread-id>` when `T3CODE_THREAD_ID` is unset.
+  For a native launch, select its `--harness` and pass the caller's
+  `--transcript` when available and use the scratch file to track pending launches.
+- **Same revision (parallel or serial):** all seats evaluating the same revision
+  together—including serial seats, failed/broken-witness retries, blind phase 2
+  (in its lane), and parallel sidecars (`ml-reviewer`, visual-consistency
+  check)—share the open round `r<N>` via `review_round.py seat`.
+- **New revision or intentionally separate follow-up:** call `review_round.py open`
+  to advance to `r<N+1>`, even when git HEAD/diff is unchanged.
+- **Approval:** when the helper exits 3, stop and get explicit user approval.
+  With approval, rerun with `--allow-over-cap` and prefix the generated T3
+  `title` or Claude `Agent`/`Task` `description` with
+  `[extend-review: <reason>]`. Use a supported launch path for the extension.
+  If none is available, report the blocked review to the user.
+
+### Budget, triage, and stopping
 
 - Budget 3 rounds. Extend to 5 only for security, permissions, auth, data loss,
   or state and concurrency while a blocker or should stays open with evidence,
   or when the user asks. `~/.agents/hooks/model_guard.py` mechanically caps
   review loops at 5 rounds per loop/lane (across delegated tasks and native
-  reviewer continuations) and builder follow-ups at 6 runs/turns unless the
-  prompt/message begins with `[extend-review: <reason>]` /
-  `[extend-builder: <reason>]` after user approval. Stop early when a round
-  returns only nits; declined nits and
-  comment, doc, or format-only fixes need no new round.
+  reviewer continuations). Unnumbered or ambiguous launches count separately.
+  Builder follow-ups are capped at 6 runs/turns unless the user approves
+  `[extend-builder: <reason>]` in the builder message. Stop early when a round
+  returns only nits. Declined nits and comment, doc, or format-only fixes
+  need no new round.
 - Check every finding and its severity yourself against
   `~/.agents/roles/reviewer.md`. Do not relabel a security, data-loss, or
   intended-behavior defect as a nit because it is rare. Another path or a
@@ -77,8 +130,9 @@ reply format are defined in `~/.agents/roles/reviewer.md`.
 - **Veto:** the agent receiving the review owns the change and always has the
   final say on each finding. Veto a finding with a one-line reason and
   evidence (file:line, test, output). A vetoed finding is closed: it does not
-  block shipping, the reviewer does not re-raise it, and any real work it
-  describes becomes a follow-up issue. List every vetoed `blocker` and
+  block shipping. Any real work it describes becomes a follow-up issue.
+  If a fresh review raises it again, use the existing evidence to triage it.
+  List every vetoed `blocker` and
   `should` in the final report.
 - **The user's instructions outrank an inferred intent.** A blind or adversarial
   reviewer does not know what the user asked for. When its finding contradicts
@@ -90,8 +144,8 @@ reply format are defined in `~/.agents/roles/reviewer.md`.
   reviewer cannot change them. Veto findings that expand them (new features,
   hardening beyond the stated threat model, problems in code the change does
   not touch) and file the real ones as follow-ups.
-- Keep a ledger of id, severity, and outcome (`fixed`, `vetoed`, `declined`),
-  and send it with each new round. If a round grew the diff
+- Assign finding IDs and keep a private ledger of ID, severity, and outcome
+  (`fixed`, `vetoed`, `declined`). If a round grew the diff
   (`git diff --shortstat <base>`), keep the growth the fix itself needs: the
   smallest correct fix and a focused regression test. Cut the rest before the
   next round.
@@ -100,7 +154,7 @@ reply format are defined in `~/.agents/roles/reviewer.md`.
   holds: a fix needs retry, rollback, recovery, locking or other guard code
   around a design property (shared mutable state, a protocol whose replies
   can be lost, two sources of truth); most findings sit in code the previous
-  round's fixes added; the reviewer starts with `RABBIT HOLE:`; or the fixes
+  round's fixes added; or the fixes
   would grow the diff by more than about a quarter. One such round is enough;
   do not wait for a second. Prefer the design that makes the failure
   impossible by construction: remove the protocol, the shared state or the
@@ -108,10 +162,8 @@ reply format are defined in `~/.agents/roles/reviewer.md`.
   instead of statically emulating it. Make the redesign yourself when it stays
   within the intent and scope; when it changes the intent, the scope, or an
   architecture the user chose, put it to the user with the trade-off first.
-- Each code-review round gets the round-1 task brief, the ledger (without the
-  user's intent for a blind or adversarial reviewer), the same base diff, and
-  the change since the last round. A re-review is a new delegated task when the launch used
-  `delegate_task`. Otherwise follow up the same native reviewer.
+- Use the original brief and same base with the current diff and check
+  results. Narrow a recheck to the affected code or behavior when appropriate.
 - Findings from a reviewer whose brief has no severity labels (for example
   `ml-reviewer`) are labelled by the loop owner using
   `~/.agents/roles/reviewer.md`. Its "sound" report counts as APPROVE. An
@@ -123,8 +175,8 @@ reply format are defined in `~/.agents/roles/reviewer.md`.
   blocker gets its command run before the loop ends. An adversary does not
   replace the `reviewer` where AGENTS.md requires a review.
 - Finish on `APPROVE` for the current diff, or when every `blocker` and
-  `should` from any round is fixed or vetoed. A finding still disputed after
-  two replies needs no user decision: veto it with the evidence. Budget end is
+  `should` from any round is fixed or vetoed. Resolve disputes from the
+  evidence in the coordinator's ledger. Budget end is
   not approval: if the budget runs out with a `blocker` or `should` neither
   fixed nor vetoed, show both sides in two or three lines and let the user
   decide. Recommend shipping only with zero open `blocker`s or `should`s

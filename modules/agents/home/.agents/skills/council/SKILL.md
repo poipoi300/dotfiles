@@ -50,7 +50,12 @@ delegation rules, user-selected providers/models, and any restriction on agents.
   delegation where T3's rules require it; use `delegate_task` for cross-provider
   selection, explicit settings, worktree isolation, or requested background work.
   Follow a delegated task's returned `next`; do not poll running tasks. Each
-  re-review is a fresh task. Never use top-level threads as reviewers.
+  re-review is a fresh task. Never use top-level threads as reviewers. Allocate
+  each round's per-seat launch metadata (`clientRequestId` / native equivalent)
+  with [agent-roles](../agent-roles/SKILL.md#coordinator-side-round-identity)
+  so all seats
+  evaluating the same revision share one round in their lane without touching
+  reviewer prompts.
 - Outside T3, use the harness's supported agent mechanism and available models.
   A shared role brief is not proof of a registered agent or connected provider.
 - Use different model families or providers when available, permitted, and
@@ -72,15 +77,12 @@ delegation rules, user-selected providers/models, and any restriction on agents.
 
 Reviewers are read-only on the user's checkout and must not delegate (hooks
 enforce this for child reviewers). Run them concurrently where supported and
-affordable, otherwise sequentially. Send each the same candidate and raw
-evidence plus its own brief. Never send the builder's self-rating, effort,
-desired verdict, acceptance target / score threshold, round number, prior-round
-scores, or other reviewers' opinions—keep reviewers blind to the target so
-scores stay unanchored. Pass each reviewer its remaining time and allocated
-quota, and stop outstanding work when the caller's limit or cancellation
-applies. Do not wait idle, and do not change the candidate until every reviewer
-has finished. Council sets each reviewer's output contract; the roles' default
-report formats do not apply.
+affordable, otherwise sequentially. Give each a fresh task with the same
+candidate and raw evidence plus its own brief. Use the coordinator-side
+launch metadata in `agent-roles`. The caller tracks the budget, deadline, and
+outcomes, and stops outstanding work when its limit or cancellation applies.
+Keep the candidate stable until every reviewer finishes. Use the Council
+output contract for each seat.
 
 When a code candidate changes UI, run the visual-consistency check from the
 `agent-roles` skill alongside the reviewers, in either mode. It is not a seat:
@@ -98,9 +100,9 @@ it. Seat briefs and the witness format are in [seats.md](seats.md).
 
 The candidate is the named scope, by default the branch diff from its merge base
 with the base branch (the PR's base, else the default branch) through the
-working tree, untracked files included. Write `C/intent.md`: the user's goal in
-their own words, quoted; the PR description verbatim when there is one; and the
-commit subjects. Witnesses cite this file, so quote rather than paraphrase. Ask
+working tree, untracked files included. Write `C/intent.md` with verbatim
+passages from the user's goal and applicable PR or commit text that state
+the artifact contract. Witnesses cite this file. Ask
 only when an unclear intent would change what counts as broken.
 
 Pick the setup commands that prepare a fresh checkout the way the project
@@ -143,10 +145,14 @@ the coverage line.
 | style | `reviewer` | advisory |
 | code-health | `reviewer` | advisory |
 
-Launch every seat at once, the blind seat in its first phase. Every other seat
-gets the path of [seats.md](seats.md) and its seat name, the absolute path of
-`C/intent.md`, the repository path, `C/trees/trees.json`, the setup commands, its
-worktree path `C/worktrees/<seat>`, and its remaining time and quota. Write that
+Launch every seat at once, the blind seat in its first phase. Allocate the
+round's seat launch metadata using `agent-roles` (tagging attacking
+seats as `<seat>:adversary` and reviewer seats as `<seat>:review`, with
+`blind-p1:review` and later `blind-p2:adversary` via `seat`; validation and
+broken-witness retries reuse the same open round via `seat --attempt <k>`).
+Every other seat gets the path of [seats.md](seats.md) and its focus, the
+absolute path of `C/intent.md`, the repository path, `C/trees/trees.json`,
+the setup commands, and its worktree path `C/worktrees/<seat>`. Write that
 worktree path out in full (absolute, outside the repository): a seat that
 resolves it against the repository creates the worktree inside it, and the next
 `materialize` then fails on an untracked entry. When the project uses a shared
@@ -165,24 +171,24 @@ matching:
 python3 -I -B $S/witness.py validate --trees $C/trees --entries $C/entries/<seat>.json
 ```
 
-Ask once more when the object is missing or `validate` reports a problem, and
-include its output. After that the seat's status is `failed`.
+If the object is missing or invalid, start one fresh task with the same
+artifact brief and required schema. After that the seat's status is `failed`.
 
 The blind seat's first phase gets only the text of its phase-1 brief from
 [seats.md](seats.md) and the path `C/garbled`. Do not send seats.md itself,
 `intent.md`, the repository path or `trees.json`: they all carry real names. This
 isolation is a prompt constraint rather than a sandbox; say so in the coverage
-line. Save its plain-text hypotheses as `C/blind-hypotheses.md` before the second
-phase, then reveal them:
+line. Save its plain-text hypotheses as `C/blind-hypotheses.md` and restore
+the real names for the caller:
 
 ```sh
 uv run $S/garble.py reveal --map $C/map.json --in $C/blind-hypotheses.md --out $C/blind-revealed.md
 ```
 
-The second phase is a fresh task that gets everything the other seats get, plus
-`C/blind-revealed.md`. It returns the JSON object: a witness for each hypothesis,
-or an advisory entry that withdraws it with the reason. When `change.diff` is
-empty, skip the blind seat.
+The second phase is a fresh task with the standard witness brief and a scope
+of real code locations and test scenarios distilled from the revealed text.
+Ask for witnesses against the artifact contract. The caller reconciles the
+results with the hypotheses. When `change.diff` is empty, skip the blind seat.
 
 When the seats finish or are cancelled, remove whatever is left under
 `C/worktrees` with `git -C <repo> worktree remove --force <path>`, then run
@@ -236,8 +242,8 @@ assigns each entry one status:
 A `held` entry whose witness fails is a break: it gets one of the failing
 statuses, with severity `should`.
 
-Send these back to their seat once each, as a fresh task with the entry and the
-script's output, then rerun:
+For these cases, start one fresh task with the affected behavior and objective
+runner output, then rerun its witness:
 
 - every `broken witness`;
 - every `flaky` entry, asking for a deterministic witness, such as operation
@@ -335,9 +341,10 @@ stale (avoid keeping one model family on the same lens for more than two
 rounds), and avoid re-running untouched or already-clean domains unless a fresh
 pass is warranted. Send each reviewer only the candidate, the raw user goal and
 evidence, its seat job/focus, and the requested scale (plus any rubric the user
-or Hillclimb contract explicitly supplied)—**never** send caller-invented
+or Hillclimb contract explicitly supplied)—**never** put caller-invented
 rubrics/checklists, the numeric target, pass threshold, round number, or prior
-scores. Keeping seats limited to their focus, the user's goal, and the scale
+scores in the reviewer prompt (carry the shared round and distinct seat ID only
+in coordinator-owned launch metadata via `agent-roles`). Keeping seats limited to their focus, the user's goal, and the scale
 leaves them free to judge what actually matters, including questioning whether a
 piece of the design should exist at all. The caller alone compares completed
 judgments against any target or acceptance rule. Ask each for focused judgments

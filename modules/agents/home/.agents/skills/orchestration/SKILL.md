@@ -76,9 +76,9 @@ calls across Claude, Codex, Grok, and Antigravity:
 - **Review-round & builder-turn caps:** blocks review/adversary delegates and
   native reviewer continuations past **5 rounds** per loop/lane
   (`AGENTS_MAX_REVIEW_ROUNDS` overrides) and blocks builder follow-ups past
-  **6 completed runs/turns** (`AGENTS_MAX_BUILDER_RUNS` overrides), unless the
-  prompt/message begins with `[extend-review: <reason>]` /
-  `[extend-builder: <reason>]` after user approval.
+  **6 completed runs/turns** (`AGENTS_MAX_BUILDER_RUNS` overrides). For approved
+  review extensions use the caller metadata in `agent-roles`. For approved
+  builder extensions use `[extend-builder: <reason>]` in the builder message.
 
 Before launching the first wave:
 
@@ -168,11 +168,13 @@ double-review by letting builders run same-family review subagents first. (Per-i
    When the PR changes UI, also run the code-free visual-consistency check from
    `agent-roles` on the changed screens.
 3. Every code-review round is a **fresh `delegate_task`** (`role: "review"`,
-   `mode: "async"`, new `clientRequestId`), passing the Round 1 brief, the
-   finding ledger (`id`, severity, outcome), the same base diff, and the delta
-   since the previous round. An adversarial or blind reviewer's brief and ledger
-   leave out the user's intent (`agent-roles`). Never use `t3_thread_send` for
-   reviews.
+   `mode: "async"`), with launch metadata (`clientRequestId` and `title`)
+   generated per [agent-roles](../agent-roles/SKILL.md#coordinator-side-round-identity)
+   (`scripts/review_round.py`) so parallel seats, retries, and sidecars share
+   one round per lane while reviewer prompts stay free of round bookkeeping.
+   Use the original artifact brief, same base, current diff, and objective
+   check results. Keep the findings ledger with the caller. For adversarial
+   or blind briefs follow `agent-roles`.
 4. Fix tiny findings (a few obvious lines) directly yourself. For larger fixes,
    dispatch the agreed `R1..RN` findings to the builder (via `t3_thread_send`
    if still warm/small on the same issue, or a fresh worktree fix delegate with

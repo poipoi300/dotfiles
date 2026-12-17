@@ -176,7 +176,9 @@ class InstalledContentTests(unittest.TestCase):
                     self.assertIn("](APP.md)", body)
 
     def test_referenced_shared_role_and_local_markdown_paths_exist(self):
-        files = [*ROLES.glob("*.md"), SKILLS / "agent-roles/SKILL.md", SKILLS / "humanizer/SKILL.md",
+        files = [*ROLES.glob("*.md"), SKILLS / "agent-roles/SKILL.md", SKILLS / "council/SKILL.md",
+                 SKILLS / "sol-loop/SKILL.md", SKILLS / "orchestration/SKILL.md",
+                 SKILLS / "humanizer/SKILL.md",
                  SKILLS / "skill-creator/SKILL.md",
                  *list((SKILLS / "skill-creator/references").glob("*.md")),
                  *list((SKILLS / "skill-creator/agents").glob("*.md")),

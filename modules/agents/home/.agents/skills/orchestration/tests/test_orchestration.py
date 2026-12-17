@@ -558,6 +558,34 @@ class ResourceWatchTests(unittest.TestCase):
                     )
                     self.assertEqual(model_guard.effective_review_rounds(gn, gu), 6, probe_slug)
 
+        # Parallel council seats with round identity in clientRequestId only (blank-chat titles/prompts):
+        # 3 seats in R1 + 2 seats in R2 = 2 rounds across both watcher and guard (and distinct adversary lane = 1).
+        with tempfile.TemporaryDirectory(prefix="orch-council-32-") as c_td:
+            c_home = Path(c_td)
+            old_home3 = self.home
+            self.home = c_home
+            try:
+                self._seed_statev2([
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aissue-42-council-r1-correctness", "Council #42 (correctness)", None, "p-c32", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aissue-42-council-r1-security", "Council #42 (security)", None, "p-c32", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aissue-42-council-r1-testing", "Council #42 (testing)", None, "p-c32", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aissue-42-council-r2-correctness", "Council #42 (correctness)", None, "p-c32", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aissue-42-council-r2-testing", "Council #42 (testing)", None, "p-c32", "completed", ts, ts),
+                    ("thread:delegated-task:cmd%3Adelegate-task%3Aissue-42-adversary-r1-data-structures", "Adversary #42 (data-structures)", None, "p-c32", "completed", ts, ts),
+                ])
+            finally:
+                self.home = old_home3
+            c_anom = resource_watch.loop_anomalies(
+                c_home, parent_thread="p-c32", warn_review_rounds=1, now_ts=now_ts,
+            )
+            c_by_lane = {(item["loop_key"], item["lane"]): (item["rounds"], item["completed_or_open_threads"]) for item in c_anom["review_loops"]}
+            self.assertEqual(c_by_lane, {("#42", "review"): (2, 5), ("#42", "adversary"): (1, 1)})
+            self.assertEqual(resource_watch.evaluate_breaches(healthy, anomalies=c_anom), [])
+            g_rev = model_guard.query_review_rounds(c_home, title_key="#42", slug_key="#42", lane="review", parent_thread="p-c32", now_ts=now_ts)
+            g_adv = model_guard.query_review_rounds(c_home, title_key="#42", slug_key="#42", lane="adversary", parent_thread="p-c32", now_ts=now_ts)
+            self.assertEqual(model_guard.effective_review_rounds(*g_rev), 2)
+            self.assertEqual(model_guard.effective_review_rounds(*g_adv), 1)
+
     def test_worktree_diff_anomalies_handles_trunk_staged_explicit_base_active_priority_and_rotation(self):
         git_id = ["-c", "user.name=t", "-c", "user.email=t@e"]
 

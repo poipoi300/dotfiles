@@ -19,10 +19,8 @@ Rerun each finding's command once before reporting it. Drop one that does not re
 Start the report with `VERDICT: BROKEN` when at least one finding reproduced, else `VERDICT: NOT BROKEN`. Then:
 
 - **Intent**: the intent you attacked, marked given or inferred.
-- **Findings**, ranked by severity. Each is `<id> [blocker|should|nit] <title>`, with ids A1, A2, ... and severities as defined in `~/.agents/roles/reviewer.md`, followed by `run:` the exact command and its working directory, `got:` the relevant output (trimmed, not edited), `expected:` what the intent requires, and `cause:` the `file:line` responsible when you found it.
+- **Findings**, ranked by severity. Each is `[blocker|should|nit] <title>`, with severities as defined in `~/.agents/roles/reviewer.md`, followed by `run:` the exact command and its working directory, `got:` the relevant output (trimmed, not edited), `expected:` what the intent requires, and `cause:` the `file:line` responsible when you found it.
 - **Held**: one line per attack that did not break the change, with its command, so the caller can see what was covered.
 - **Could not run**: attacks you could not execute here (a missing service, too slow, needs a GUI), each with the command that would settle it. These are not findings.
-
-On a follow-up round you receive the earlier findings and a ledger of how each was handled. Rerun each open id's `run:` command on the current code and mark it `resolved` or `still open` with the new output, attack the code changed since the last round, and give new findings new ids.
 
 An explicit output contract in the task replaces this format but keeps the run requirement.
