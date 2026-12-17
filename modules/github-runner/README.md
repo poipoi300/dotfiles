@@ -14,21 +14,34 @@ the owner's account.
 - **A user per repository.** Each instance (`github-runner@NAME`) runs as its
   own dynamic user (`DynamicUser`). One repository's jobs cannot read another's
   checkout or registration, and cannot change the runner (`bin/` and
-  `externals/` are mounted read-only from the package).
-- **No access to the owner's files, devices or processes.** `/home`, `/root`
-  and `/run/user` are hidden. The whole filesystem is read-only except the
-  instance's state and cache directories. `/tmp` and `/dev/shm` are private,
-  `/dev` holds only the GPUs, and other users' processes are invisible.
-  There are no capabilities and no setuid.
-- **Internet only.** The listener runs under Landlock (`landlock-exec`):
-  - TCP connections are allowed to ports 22, 53, 80 and 443 only, plus
-    47100–47199, where a screenshot's own services listen. The desktop's
-    loopback services cannot be reached.
-  - Abstract unix sockets created outside the job cannot be reached, so the
-    desktop's Xwayland at `@/tmp/.X11-unix/X0` is off limits.
+  `externals/` are mounted read-only from the package) or the `.env` it loads
+  into every job.
+- **No access to the owner's files, devices or processes.** `/home`, `/root`,
+  `/run/user`, `/mnt`, `/srv`, `/media`, `/run/media` and `/opt` are hidden.
+  The whole filesystem is read-only except the instance's state and cache
+  directories, where builds may also run what they compile. `/tmp` and
+  `/dev/shm` are private, `/dev` holds only the GPUs, and other users'
+  processes are invisible. There are no capabilities and no setuid. A job may
+  create user, network and mount namespaces (forge screenshots does), and is
+  root only inside them.
+- **Internet only.** The listener runs under Landlock and a seccomp filter
+  (`landlock-exec`):
+  - TCP connections are allowed to ports 53, 80 and 443 only, plus
+    47100–47199, where a screenshot's own services listen. That range is on
+    the host's loopback too: forge gives each run its own network namespace,
+    but anything else listening there would be reachable. UDP may only go to
+    port 53. The desktop's other loopback services cannot be reached.
+  - Internet sockets are limited to TCP, UDP and ICMP. MPTCP, SMC and the
+    rest would slip past the port rules, and fail with
+    `EPROTONOSUPPORT`. io_uring is unavailable.
+  - Unix sockets on disk are reachable only under `/run/systemd/resolve`,
+    `/run/systemd/userdb` and `/run/systemd/journal`, so D-Bus, the SSH
+    agent and libvirt are not. Abstract unix sockets created outside the job
+    cannot be reached either, so the desktop's Xwayland at
+    `@/tmp/.X11-unix/X0` is off limits. Sockets a job creates itself work.
   - Processes outside the job cannot be signalled.
   - `IPAddressDeny` blocks the LAN, link-local and multicast addresses.
-- **Push and manual runs only.** A job-started hook (`job-guard`) fails every
+- **Push and manual runs only.** A job-started hook (`job-guard.sh`) fails every
   job that was not started by a push to the default branch or by
   `workflow_dispatch`. That covers a fork PR whose workflow file targets this
   runner. On a public repository, also set *Settings → Actions → General →
@@ -52,8 +65,9 @@ the owner's account.
 
    The helper hands the token to the instance as a systemd credential and
    restarts it. Registration runs inside the instance's sandbox, and the
-   helper deletes the credential afterwards. Root never touches the job-writable
-   state directory.
+   helper deletes the credential afterwards, then restarts the instance once
+   more so the files registration wrote become read-only. Root never touches
+   the job-writable state directory.
 
 The instance gets the labels `self-hosted`, `Linux`, `X64` and `gpu`.
 
@@ -62,7 +76,9 @@ To remove an instance:
 1. Delete the runner under the repository's *Settings → Actions → Runners*.
 2. Drop it from the module and run `arcus apply`.
 3. Remove `/var/lib/private/github-runner/NAME` and
-   `/var/cache/private/github-runner/NAME`.
+   `/var/cache/private/github-runner/NAME`, and the
+   `/var/lib/github-runner/NAME` and `/var/cache/github-runner/NAME` symlinks
+   systemd made to them.
 
 ## Updating
 
@@ -77,5 +93,6 @@ To update:
 3. Refresh the checksums with `makepkg -g`.
 4. Run `arcus apply`.
 
-Idle instances restart on the new version. An instance that is running a job
-keeps the old version until its next restart.
+The upgrade stops every running instance before the files change and starts
+them again on the new version. A job running at that moment is cancelled;
+the next merge, or a manual run, captures again.

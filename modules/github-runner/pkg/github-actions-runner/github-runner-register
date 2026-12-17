@@ -28,5 +28,9 @@ trap cleanup EXIT INT TERM
 printf '%s' "$token" > "$store/github-runner-$name.token"
 printf '%s' "$url" > "$store/github-runner-$name.url"
 systemctl reset-failed "$unit" 2>/dev/null || true
+# The unit's start job finishes only after ExecStartPre has registered the instance.
+systemctl restart "$unit"
+cleanup
+# Start again so the read-only binds over the .env and .path registration wrote apply.
 systemctl restart "$unit"
 systemctl --no-pager --lines=5 status "$unit" || true

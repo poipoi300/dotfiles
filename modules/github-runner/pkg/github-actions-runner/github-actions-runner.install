@@ -1,16 +1,21 @@
+# Instances run the runner from /usr/lib/github-actions-runner through directory binds,
+# so they would see the new files at once: stop them before pacman replaces anything and
+# start them again on the new version afterwards. Stopping cancels a running job; the
+# next merge (or a workflow_dispatch) captures again.
+_stopped=/run/github-actions-runner-upgrade
+
+pre_upgrade() {
+  systemctl list-units --plain --no-legend --state=active 'github-runner@*.service' | cut -d' ' -f1 >"$_stopped"
+  [ -s "$_stopped" ] && xargs -r systemctl stop <"$_stopped"
+  return 0
+}
+
 post_upgrade() {
-  # Restart idle instances onto the new runner; one running a job keeps it until its next restart.
-  for unit in $(systemctl list-units --plain --no-legend --state=active 'github-runner@*.service' | cut -d' ' -f1); do
-    busy=
-    for pid in $(systemctl show -P MainPID "$unit") $(cat "/sys/fs/cgroup$(systemctl show -P ControlGroup "$unit")/cgroup.procs" 2>/dev/null); do
-      case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in */Runner.Worker) busy=1 ;; esac
-    done
-    if [ -n "$busy" ]; then
-      echo "  $unit is running a job; restart it afterwards to use the new runner"
-    else
-      systemctl try-restart "$unit"
-    fi
-  done
+  systemctl daemon-reload
+  if [ -f "$_stopped" ]; then
+    xargs -r systemctl start <"$_stopped"
+    rm -f "$_stopped"
+  fi
 }
 
 pre_remove() {

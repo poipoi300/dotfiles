@@ -1,4 +1,4 @@
-description = "GitHub Actions self-hosted runner, sandboxed as the ghrunner system user, plus the headless capture tools its jobs use"
+description = "GitHub Actions self-hosted runner, one sandboxed dynamic user per repository, plus the headless capture tools its jobs use"
 category    = "dev"
 
 # Instances (github-runner@<name>.service) are machine- and repo-specific: list them in a
