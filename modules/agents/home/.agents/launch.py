@@ -3,9 +3,8 @@
 `launch.py claude|codex|agy|grok [args...]` syncs the MCP registry, the generated role adapters
 and the hook registrations (silently; stdout belongs to the provider's protocol stream), then
 replaces itself with the provider's own executable so arguments, streams, signals and the exit
-code are the provider's. Point T3 Code's provider `binaryPath` at `bin/agent-claude`,
-`bin/agent-codex`, `bin/agy` or `bin/agent-grok` to get this on every start. `launch.py sync`
-runs the same refresh and exits, which is what the install steps use.
+code are the provider's. The wrappers in `bin/` run this refresh at CLI startup.
+`launch.py sync` runs the same refresh and exits, which is what the install steps use.
 
 The provider's original executable comes from `providers.<name>` in an optional
 `~/.agents/machine.json`, else the first `<name>` on PATH that is not this wrapper.

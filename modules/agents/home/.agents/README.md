@@ -35,15 +35,20 @@ sync. There is deliberately no force flag. It also refuses changes made directly
 native MCP entries; reconcile that edit with the registry and restore the last generated
 native entry before running sync again.
 
-`bin/agent-claude`, `bin/agent-codex`, `bin/agy` and `bin/agent-grok` are optional provider
-wrappers (point T3 Code's provider `binaryPath` at them; T3 recognizes the Antigravity CLI by
-the file name `agy`). Each runs `launch.py`, which syncs silently, regenerates the role agents
-and hook registrations, then `exec`s the real provider so arguments, protocol streams, signals
-and the exit code are the provider's. The real executable is `providers.<name>` (`claude`,
+`bin/agent-claude`, `bin/agent-codex`, `bin/agy` and `bin/agent-grok` are optional CLI wrappers.
+Use the first three as T3 Code provider executable overrides. T3 recognizes the Antigravity
+CLI by the file name `agy`. Use `bin/agent-grok` for standalone Grok CLI sessions. T3's built-in
+Grok Build provider runs through the bundled Cursor SDK and reads user MCP servers from
+`~/.cursor/mcp.json`, outside this module's sync.
+[T3 Grok Build guide](https://t3.codes/docs/providers-grok)
+
+Each wrapper runs `launch.py`, which syncs silently, regenerates the role agents and hook
+registrations, then `exec`s the real provider so arguments, protocol streams, signals and
+the exit code are the provider's. The real executable is `providers.<name>` (`claude`,
 `codex`, `agy`, `grok`) in an optional local `machine.json`, else the first one on PATH that is
 not the wrapper. A flock on `state/sync.lock` serializes concurrent starts; the kernel drops it on a
-crash, so the file itself can remain. Providers launched without the wrappers use the latest
-generated native settings; run `launch.py sync` after editing the registry.
+crash, so the file itself can remain. If you launch a CLI directly, run `launch.py sync` after
+editing the registry to refresh the native files listed below.
 
 ## MCP ownership
 
@@ -51,10 +56,11 @@ generated native settings; run `launch.py sync` after editing the registry.
 STDIO and HTTP transports are supported; unsupported fields fail instead of being discarded.
 The registry updates only its server entries in `~/.claude.json`, a clearly marked block
 in `~/.codex/config.toml`, its entries in Antigravity's `~/.gemini/config/mcp_config.json` and
-its `[mcp_servers.<name>]` tables in `~/.grok/config.toml`. Unrelated settings and the
-unmanaged `node_repl` server are retained. Claude JSON metadata is preserved; the Codex TOML is
-parsed for validation, not reserialized. Grok rewrites its own `config.toml` without comments,
-so there the owned tables (plus `compat.claude.mcps = false` and the `~/.claude/skills` entry of
+its `[mcp_servers.<name>]` tables in the standalone Grok CLI's `~/.grok/config.toml`.
+Unrelated settings and the unmanaged `node_repl` server are retained. Claude JSON metadata is
+preserved and the Codex TOML is parsed for validation without being reserialized. Grok rewrites
+its own `config.toml` without comments, so the owned tables (plus `compat.claude.mcps = false`
+and the `~/.claude/skills` entry of
 `[skills] ignore`, which keep Grok from also loading the home Claude MCP entries and Claude-only
 skills) are edited in place with `python-tomlkit` and the result must differ from the original
 in nothing else. Under a table written as dotted keys (`compat.cursor.skills = false`), owned
