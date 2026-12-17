@@ -1,16 +1,16 @@
 ---
 name: apps
-description: Use when interacting with a personal site, account, or desktop app whose playbook is not already in context.
+description: Use when a task needs a tool, site, account, or desktop app playbook that is not already in context.
 ---
 
 # Personal Apps
 
-The shared router hook (`~/.agents/hooks/app_router.py`) automatically injects matching app and account playbooks from `~/.agents/apps/` on prompts (`UserPromptSubmit` / `PreInvocation`) and as a best-effort one-shot notice on exact shell/browser tool calls (`PreToolUse`). Session deduplication resets automatically after `compact` or `clear` on Claude Code and Codex; on Antigravity, reload the matching `APP.md` manually after compaction.
+The shared router hook (`~/.agents/hooks/app_router.py`) injects matching app, account, and skill playbooks on prompts (`UserPromptSubmit` / `PreInvocation`) and as a best-effort one-shot notice on exact shell/browser tool calls (`PreToolUse`). Weak matches point to candidate playbooks. Session deduplication resets after `compact` or `clear` on Claude Code and Codex. On Antigravity, reload the playbook manually if you still need it after compaction.
 
 ## Lookup Workflow
 
-1. List directories under `~/.agents/apps/`. If the target site, account, or desktop app has no directory there, stop looking and proceed directly.
-2. When a directory matches, read its `APP.md`, every app listed in `requires`, and the matching `accounts/<id>.toml` (when present) before acting — even if the task appears obvious, so account preferences and invariants are honored.
+1. Look for the matching `APP.md` under `~/.agents/apps/<id>/` or `~/.agents/skills/<id>/`. The app directory takes precedence for a shared ID. For Blender work, read `~/.agents/skills/blender-modeling/APP.md` when its playbook is missing from context.
+2. Read the matching `APP.md`, every playbook listed in `requires`, and the matching `accounts/<id>.toml` (when present) before acting.
 3. If multiple accounts exist and the prompt does not uniquely pick one, ask or disambiguate from context before taking state-changing actions.
 4. When the requested action appears in `## Scripts`, run that command. For unlisted or one-off actions, proceed normally without building a new script.
 

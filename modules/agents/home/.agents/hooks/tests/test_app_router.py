@@ -97,6 +97,127 @@ repos = []
     return root
 
 
+class RouterSkillTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="router-skills-")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.root = self.home / ".agents"
+        source = _write(
+            self.home / "source/APP.md",
+            '+++\nid = "mesh-guide"\ndescription = "Use for mesh work."\n'
+            '[triggers]\nexact = ["mesh-cli", ".mesh"]\nweak = ["mesh guide"]\nbinaries = ["mesh-cli"]\n'
+            '+++\n\nSynthetic mesh procedure.\n',
+        )
+        card = self.root / "skills/mesh-guide/APP.md"
+        card.parent.mkdir(parents=True)
+        card.symlink_to(source)
+        _write(
+            self.root / "skills/vector-guide/APP.md",
+            '+++\nid = "vector-guide"\ndescription = "Use for vector work."\n'
+            '[triggers]\nweak = ["mesh guide"]\n+++\n\nSynthetic vector procedure.\n',
+        )
+        _write(
+            self.root / "skills/vector-guide/SKILL.md",
+            '---\nname: vector-guide\ndescription: Auto-injected by the router hook on vector matches. '
+            'Load manually only when editing vectors and the playbook is not already in context.\n'
+            '---\nRead the [vector playbook](APP.md).\n',
+        )
+        _write(
+            self.root / "skills/workflow/SKILL.md",
+            '---\nname: workflow\ndescription: Use when asked about a workflow.\n---\nWorkflow body.\n',
+        )
+
+    def test_shared_skills_route_through_each_registered_prompt_hook(self):
+        hooks = self.root / "hooks"
+        hooks.mkdir()
+        for source in HOOKS.glob("*.py"):
+            (hooks / source.name).symlink_to(source)
+        invalid = self.root / "skills/invalid/APP.md"
+        invalid.parent.mkdir()
+        invalid.write_bytes(b"\xff")
+
+        for provider in ("claude", "codex", "antigravity"):
+            with self.subTest(provider=provider):
+                handler = register.handlers(self.home, provider)
+
+                def submit(prompt):
+                    if provider == "antigravity":
+                        payload = {"hookEventName": "PreInvocation", "conversationId": "session",
+                                   "lastUserInput": prompt}
+                        command = handler["PreInvocation"][0]["command"]
+                    else:
+                        payload = {"hook_event_name": "UserPromptSubmit", "session_id": "session",
+                                   "prompt": prompt}
+                        command = handler["UserPromptSubmit"][0]["hooks"][0]["command"]
+                    result = subprocess.run(
+                        ["/bin/sh", "-c", command], input=json.dumps(payload), text=True, capture_output=True,
+                        cwd=self.home, env={"HOME": str(self.home), "PATH": os.defpath}, check=True, timeout=5,
+                    )
+                    self.assertEqual(result.stderr, "")
+                    reply = json.loads(result.stdout or "{}")
+                    if not reply:
+                        return ""
+                    if provider == "antigravity":
+                        (step,) = reply["injectSteps"]
+                        return step["systemMessage"]["systemMessage"]
+                    output = reply["hookSpecificOutput"]
+                    self.assertEqual(output["hookEventName"], "UserPromptSubmit")
+                    return output["additionalContext"]
+
+                self.assertEqual(submit("Review the workflow"), "")
+                self.assertEqual(submit("Review model.mesh"), "")
+                hint = submit("Find a mesh guide")
+                self.assertIn("~/.agents/skills/mesh-guide/APP.md", hint)
+                self.assertIn("~/.agents/skills/vector-guide/APP.md", hint)
+                self.assertNotIn("procedure", hint)
+                self.assertEqual(submit("Find a mesh guide"), "")
+                full = submit("Use mesh-cli")
+                self.assertIn("~/.agents/skills/mesh-guide/APP.md", full)
+                self.assertIn("Synthetic mesh procedure.", full)
+                self.assertNotIn("Synthetic vector procedure.", full)
+                self.assertEqual(submit("Try mesh-cli again"), "")
+
+    def test_tool_activation_and_prompt_share_session_state(self):
+        payload = {"session_id": "tool-first", "tool_name": "Bash", "tool_input": {"command": "mesh-cli --help"}}
+        routed = app_router.route_tool("codex", payload, self.root)
+        self.assertIn("Synthetic mesh procedure.", routed.context)
+        self.assertTrue(routed.should_deny)
+        self.assertEqual(app_router.route_prompt("codex", {**payload, "prompt": "mesh-cli"}, self.root), "")
+
+    def test_existing_app_wins_an_id_collision(self):
+        _write(
+            self.root / "apps/mesh-guide/APP.md",
+            '+++\nid = "mesh-guide"\ndescription = "Existing app."\n'
+            '[triggers]\nexact = ["mesh-cli"]\n+++\n\nExisting app body.\n',
+        )
+        full = app_router.route_prompt("claude", {"prompt": "mesh-cli"}, self.root)
+        self.assertIn("~/.agents/apps/mesh-guide/APP.md", full)
+        self.assertIn("Existing app body.", full)
+        self.assertNotIn("Synthetic mesh procedure.", full)
+
+    def test_invalid_skill_repo_trigger_leaves_valid_routes_available(self):
+        for repo in ("~router-nonexistent-fixture-user/project", r"/tmp/\u0000"):
+            with self.subTest(repo=repo):
+                _write(
+                    self.root / "skills/invalid/APP.md",
+                    '+++\nid = "invalid"\ndescription = "Invalid fixture."\n'
+                    f'[triggers]\nrepos = ["{repo}"]\n+++\n',
+                )
+                with self.assertRaisesRegex(app_router.ManifestError, "repository trigger"):
+                    app_router.validate_all(self.root / "apps", skills_root=self.root / "skills")
+                full = app_router.route_prompt("claude", {"prompt": "mesh-cli"}, self.root)
+                self.assertIn("Synthetic mesh procedure.", full)
+
+    def test_opted_in_skill_requires_a_trigger(self):
+        _write(
+            self.root / "skills/empty/APP.md",
+            '+++\nid = "empty"\ndescription = "Empty trigger set."\n[triggers]\n+++\nSkill body.\n',
+        )
+        with self.assertRaisesRegex(app_router.ManifestError, "at least one trigger"):
+            app_router.validate_all(self.root / "apps", skills_root=self.root / "skills")
+
+
 class ManifestValidationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="app-router-manifest-")

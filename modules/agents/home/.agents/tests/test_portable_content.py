@@ -135,7 +135,6 @@ class InstalledContentTests(unittest.TestCase):
             "systematic-debugging", "system-changes", "vcs", "council", "correct", "bro",
             "benchmark-checklist", "hillclimb", "statechart", "create-verification-skill",
             "maintain-verification-skill", "thanos-snap", "batch-loop", "pr-loop", "issue-loop",
-            "blender-modeling",
         )
         for name in names:
             if not (SKILLS / name).is_dir():
@@ -149,6 +148,33 @@ class InstalledContentTests(unittest.TestCase):
         self.assertTrue(metadata["user-invocable"])
         self.assertEqual(metadata["license"], "Apache 2.0")
 
+    def test_router_gated_skill_descriptions_and_native_fallbacks(self):
+        import tomllib
+
+        cards = sorted(SKILLS.glob("*/APP.md"))
+        blender = SKILLS / "blender-modeling"
+        self.assertIn(blender / "APP.md", cards)
+        self.assertFalse((blender / "SKILL.md").exists())
+        description_rule = (
+            r"^Auto-injected by the router hook on .+\. "
+            r"Load manually only when .+ and .+ is not already in context\.$"
+        )
+        validator = load_module("shared_skill_validator", SKILLS / "skill-creator/scripts/quick_validate.py")
+        for card in cards:
+            with self.subTest(skill=card.parent.name):
+                _, header, body = card.read_text(encoding="utf-8").split("+++", 2)
+                metadata = tomllib.loads(header)
+                self.assertEqual(metadata["id"], card.parent.name)
+                self.assertRegex(metadata["description"], description_rule)
+                self.assertTrue(body.strip())
+                native_skill = card.with_name("SKILL.md")
+                if native_skill.is_file():
+                    valid, reason = validator.validate_skill(card.parent)
+                    self.assertTrue(valid, reason)
+                    metadata, body = frontmatter(native_skill)
+                    self.assertRegex(metadata["description"], description_rule)
+                    self.assertIn("](APP.md)", body)
+
     def test_referenced_shared_role_and_local_markdown_paths_exist(self):
         files = [*ROLES.glob("*.md"), SKILLS / "agent-roles/SKILL.md", SKILLS / "humanizer/SKILL.md",
                  SKILLS / "skill-creator/SKILL.md",
@@ -159,7 +185,7 @@ class InstalledContentTests(unittest.TestCase):
                  *list((SKILLS / "impeccable/reference/degraded").glob("*.md")),
                  SKILLS / "batch-loop/SKILL.md",
                  SKILLS / "pr-loop/SKILL.md", SKILLS / "issue-loop/SKILL.md",
-                 SKILLS / "blender-modeling/SKILL.md",
+                 SKILLS / "blender-modeling/APP.md",
                  *list((SKILLS / "blender-modeling/references").glob("*.md"))]
         for path in files:
             text = path.read_text(encoding="utf-8")

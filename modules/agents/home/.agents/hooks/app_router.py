@@ -42,6 +42,7 @@ _RBW_TOKEN_RE = re.compile(r"(?:^|[\s/'\"=])rbw(?:$|[\s'\"])")
 _COMBINING_CATEGORY = "Mn"
 
 _APP_KEYS = frozenset({"id", "description", "requires", "triggers", "account_defaults"})
+_SKILL_KEYS = frozenset({"id", "description", "triggers"})
 _APP_TRIGGER_KEYS = frozenset({"exact", "weak", "domains", "binaries", "repos"})
 _ACCOUNT_TRIGGER_KEYS = frozenset({"exact", "weak", "domains", "repos"})
 _ACCOUNT_DEFAULTS_KEYS = frozenset({"preferences", "procedures", "settings"})
@@ -143,6 +144,12 @@ class AppManifest:
     accounts: dict[str, AccountSpec]
     body: str
     path: Path
+    is_skill: bool = False
+
+    @property
+    def display_path(self) -> str:
+        directory = "skills" if self.is_skill else "apps"
+        return f"~/.agents/{directory}/{self.id}/APP.md"
 
 
 @dataclass(frozen=True)
@@ -272,7 +279,10 @@ def _parse_triggers(raw: object, allowed: frozenset[str], context: str, extra_do
         if "/" in binary or "\\" in binary:
             raise ManifestError(f"Binary trigger {binary!r} in {context}.binaries must be a basename")
     repos_raw = _string_list(table.get("repos"), f"{context}.repos")
-    repos = tuple(dict.fromkeys(Path(item).expanduser().resolve() for item in repos_raw))
+    try:
+        repos = tuple(dict.fromkeys(Path(item).expanduser().resolve() for item in repos_raw))
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ManifestError(f"Cannot resolve repository trigger in {context}.repos") from error
     return TriggerSet(exact=exact, weak=weak, domains=domains, binaries=binaries, repos=repos)
 
 
@@ -343,7 +353,7 @@ def _load_account_file(app_id: str, path: Path, defaults: AccountDefaults) -> Ac
     )
 
 
-def _load_app_dir(app_dir: Path) -> AppManifest:
+def _load_app_dir(app_dir: Path, *, is_skill: bool = False) -> AppManifest:
     if app_dir.is_symlink():
         raise ManifestError(f"{app_dir}: app directory must not be a symlink")
     if not app_dir.is_dir():
@@ -355,10 +365,10 @@ def _load_app_dir(app_dir: Path) -> AppManifest:
         raise ManifestError(f"{app_dir}: missing APP.md")
     try:
         text = manifest_path.read_text(encoding="utf-8")
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
         raise ManifestError(f"{manifest_path}: unreadable: {error}") from None
     metadata, body = parse_toml_frontmatter(text, manifest_path)
-    table = _check_keys(metadata, _APP_KEYS, str(manifest_path))
+    table = _check_keys(metadata, _SKILL_KEYS if is_skill else _APP_KEYS, str(manifest_path))
     app_id = _validate_id(table.get("id"), app_name, "app")
     description = _optional_str(table.get("description"), f"{manifest_path}.description")
     if description is None:
@@ -367,6 +377,8 @@ def _load_app_dir(app_dir: Path) -> AppManifest:
     for dep in requires:
         _validate_id(dep, dep, "requires target")
     triggers = _parse_triggers(table.get("triggers"), _APP_TRIGGER_KEYS, f"{manifest_path}.triggers")
+    if is_skill and triggers == TriggerSet():
+        raise ManifestError(f"{manifest_path}: routed skills need at least one trigger")
     defaults_raw = table.get("account_defaults")
     if defaults_raw is None:
         defaults = AccountDefaults()
@@ -379,9 +391,9 @@ def _load_app_dir(app_dir: Path) -> AppManifest:
         )
     accounts: dict[str, AccountSpec] = {}
     accounts_dir = app_dir / "accounts"
-    if accounts_dir.is_symlink():
+    if not is_skill and accounts_dir.is_symlink():
         raise ManifestError(f"{accounts_dir}: accounts directory must not be a symlink")
-    if accounts_dir.is_dir():
+    if not is_skill and accounts_dir.is_dir():
         for entry in sorted(accounts_dir.iterdir(), key=lambda p: p.name):
             if entry.name.startswith("."):
                 continue
@@ -398,6 +410,7 @@ def _load_app_dir(app_dir: Path) -> AppManifest:
         accounts=accounts,
         body=body,
         path=manifest_path,
+        is_skill=is_skill,
     )
 
 
@@ -422,16 +435,35 @@ def _check_requires_graph(manifests: dict[str, AppManifest]) -> None:
         visit(app_id)
 
 
-def validate_all(apps_root: Path) -> dict[str, AppManifest]:
-    """Load and strictly validate every app and account manifest under ``apps_root``."""
-    if not apps_root.is_dir():
-        return {}
+def _load_catalog(apps_root: Path, skills_root: Path | None, *, strict: bool) -> dict[str, AppManifest]:
     manifests: dict[str, AppManifest] = {}
-    for entry in sorted(apps_root.iterdir(), key=lambda p: p.name):
-        if entry.name.startswith(".") or entry.name == "__pycache__" or not entry.is_dir():
+    for root, is_skill in ((apps_root, False), (skills_root, True)):
+        if root is None or not root.is_dir():
             continue
-        manifest = _load_app_dir(entry)
-        manifests[manifest.id] = manifest
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            if strict:
+                raise
+            continue
+        for entry in entries:
+            if entry.name.startswith(".") or entry.name == "__pycache__" or not entry.is_dir():
+                continue
+            if is_skill and not (entry / "APP.md").is_file():
+                continue
+            try:
+                manifest = _load_app_dir(entry, is_skill=is_skill)
+            except ManifestError:
+                if strict:
+                    raise
+                continue
+            manifests.setdefault(manifest.id, manifest)
+    return manifests
+
+
+def validate_all(apps_root: Path, *, skills_root: Path | None = None) -> dict[str, AppManifest]:
+    """Strictly validate apps, accounts, and any opted-in shared skills."""
+    manifests = _load_catalog(apps_root, skills_root, strict=True)
     _check_requires_graph(manifests)
     return manifests
 
@@ -457,23 +489,9 @@ def _has_valid_requires(manifests: dict[str, AppManifest], start_id: str) -> boo
     return visit(start_id)
 
 
-def load_manifests(apps_root: Path) -> dict[str, AppManifest]:
-    """Load valid app manifests under ``apps_root``, skipping malformed or broken-dependency entries."""
-    if not apps_root.is_dir():
-        return {}
-    manifests: dict[str, AppManifest] = {}
-    try:
-        entries = sorted(apps_root.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return {}
-    for entry in entries:
-        if entry.name.startswith(".") or entry.name == "__pycache__" or not entry.is_dir():
-            continue
-        try:
-            manifest = _load_app_dir(entry)
-        except ManifestError:
-            continue
-        manifests[manifest.id] = manifest
+def load_manifests(apps_root: Path, *, skills_root: Path | None = None) -> dict[str, AppManifest]:
+    """Load valid apps and opted-in skills, giving apps precedence on ID collisions."""
+    manifests = _load_catalog(apps_root, skills_root, strict=False)
     return {app_id: manifest for app_id, manifest in manifests.items() if _has_valid_requires(manifests, app_id)}
 
 
@@ -494,7 +512,10 @@ def list_accounts(apps_root: Path, app_id: str) -> list[AccountSpec]:
     return [manifest.accounts[key] for key in sorted(manifest.accounts)]
 
 
-def _phrase_matches(normalized_haystack: str, phrase: str) -> bool:
+def _phrase_matches(normalized_haystack: str, phrase: str, *, allow_suffix: bool = False) -> bool:
+    if allow_suffix and phrase.startswith("."):
+        suffix = re.escape(normalize_text(phrase))
+        return re.search(suffix + r"(?![\w/\\-]|\.+\w)", normalized_haystack) is not None
     parts = [re.escape(part) for part in re.split(r"[-\s]+", normalize_text(phrase)) if part]
     if not parts:
         return False
@@ -790,7 +811,7 @@ def _app_hint(manifest: AppManifest) -> HintTarget:
     return HintTarget(
         target_id=manifest.id,
         description=manifest.description,
-        display_path=f"~/.agents/apps/{manifest.id}/APP.md",
+        display_path=manifest.display_path,
     )
 
 
@@ -867,7 +888,8 @@ def select_candidates(
                 for aid in sorted(manifest.accounts):
                     exact_hints.append(_account_hint(manifest, manifest.accounts[aid]))
         elif not exact_only and normalized_prompt:
-            if any(_phrase_matches(normalized_prompt, p) for p in manifest.triggers.weak):
+            if any(_phrase_matches(normalized_prompt, p, allow_suffix=manifest.is_skill)
+                   for p in manifest.triggers.weak):
                 weak_signals.append("app.weak")
                 weak_hints.append(_app_hint(manifest))
             else:
@@ -990,7 +1012,8 @@ def _render_injection(
         if target_id in already_injected:
             continue
         if app_id not in already_injected and app_id not in emitted_apps_now:
-            parts = [f"## App `{app_id}` (`~/.agents/apps/{app_id}/APP.md`)"]
+            kind = "Skill" if manifest.is_skill else "App"
+            parts = [f"## {kind} `{app_id}` (`{manifest.display_path}`)"]
             if account_id is None:
                 defaults_block = _format_defaults_block(manifest)
                 if defaults_block:
@@ -1256,7 +1279,7 @@ def reset_session(provider: str, payload: dict, root: Path) -> None:
 
 def route_prompt(provider: str, payload: dict, root: Path) -> str:
     """Route a user prompt (or Antigravity PreInvocation ``last_user_input``) to app context or hints."""
-    manifests = load_manifests(root / "apps")
+    manifests = load_manifests(root / "apps", skills_root=root / "skills")
     if not manifests:
         return ""
     prompt = payload.get("prompt") if isinstance(payload.get("prompt"), str) else payload.get("last_user_input")
@@ -1312,7 +1335,7 @@ def route_prompt(provider: str, payload: dict, root: Path) -> str:
 
 def route_tool(provider: str, payload: dict, root: Path) -> ToolRoute:
     """Best-effort one-shot PreToolUse injection for exact registered shell binaries or URL hosts."""
-    manifests = load_manifests(root / "apps")
+    manifests = load_manifests(root / "apps", skills_root=root / "skills")
     if not manifests:
         return ToolRoute("", False)
     hosts: set[str] = set()

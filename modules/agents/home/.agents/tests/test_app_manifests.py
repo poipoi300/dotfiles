@@ -45,11 +45,29 @@ class AppManifestTests(unittest.TestCase):
         self.assertTrue(body.strip())
 
     def test_all_shipped_app_manifests_are_valid(self):
-        manifests = app_router.validate_all(APPS)
+        manifests = app_router.validate_all(APPS, skills_root=AGENTS / "skills")
         self.assertIn("vaultwarden", manifests)
         self.assertIn("omnivox", manifests)
         self.assertIn("cegep-rimouski", manifests["omnivox"].accounts)
         self.assertEqual(manifests["omnivox"].requires, ("vaultwarden",))
+
+    def test_blender_filename_is_a_weak_signal(self):
+        manifests = app_router.validate_all(APPS, skills_root=AGENTS / "skills")
+        decision = app_router.select_candidates(manifests, "Open scene.BLEND.", None)
+        self.assertEqual(decision.tier, "weak")
+        self.assertEqual([hint.target_id for hint in decision.hint_targets], ["blender-modeling"])
+        self.assertFalse(decision.full_targets)
+        for prompt in (
+            "Blend the colors",
+            "Copy scene.blend1",
+            "Open scene.blend.png",
+            "Open scene.blend_backup",
+            "Open scene.blend..png",
+            "Open models.blend/README.md",
+            r"Open models.blend\README.md",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(app_router.select_candidates(manifests, prompt, None).tier, "none")
 
     def test_relative_markdown_links_resolve(self):
         files = [APPS_SKILL / "SKILL.md", *sorted(APPS.glob("*/APP.md"))]
