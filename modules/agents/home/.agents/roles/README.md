@@ -53,10 +53,14 @@ deleting it. Checks and writes still refuse (2) while another agent in the same 
 a role's name, such as a hand-written `my-reviewer.md` with `name: reviewer` or an edited or
 untracked adapter left behind by a renamed brief: the provider would load one of them by name.
 Rename or remove it.
-The search covers nested folders for every provider, and linked folders for those whose loader
-enters them, with each real folder read once and unreadable folders or unstatable, broken, or
-looping links skipped so link cycles end. Observed with throwaway, network-less fixture homes
-(2026-12, issue #23):
+The search covers nested folders and dot entries (dot files and dot folders) for every provider,
+matching extensions case-insensitively, and linked folders for those whose loader enters them,
+with each real folder read once and unreadable folders or unstatable, broken, or looping links
+skipped so link cycles end. No VCS folder such as `.git` is excluded because none of the providers
+that walk subfolders are known to filter it out (Codex's `discovery.rs` filters no names, and
+Claude Code and Antigravity load dot folders), and standard `.git` metadata and editor swap,
+backup, temp, or dangling lock files do not match a regular agent file. Observed with throwaway,
+network-less fixture homes (2026-12, issue #23):
 
 | Provider (version) | Nested folders | Linked folder | Linked file | Dot entries |
 | --- | --- | --- | --- | --- |
@@ -65,11 +69,11 @@ looping links skipped so link cycles end. Observed with throwaway, network-less 
 | Grok Build 1.0.92 | top level only | never entered | loaded | dot files loaded |
 | Antigravity 1.5.30 | `*.md` at the top, plus `<subfolder>/agent.md` (case-insensitive) | followed for `agent.md` | loaded | loaded |
 
-The check walks linked folders for Claude, Codex and Antigravity, and not for Grok. Codex's
-behaviour is also read from its source at `rust-v0.177.3` (`agent-roles/src/discovery.rs` walks
-recursively without a cycle guard via `exec-server/src/local_file_system.rs`, whose
-`read_directory` stats each symlink). The check still skips dot entries, which every provider
-loads (see #29); Grok also reads `~/.claude/agents` (see #30).
+The check walks linked folders (including linked dot folders) for Claude, Codex and Antigravity,
+and not for Grok. Codex's behaviour is also read from its source at `rust-v0.177.3`
+(`agent-roles/src/discovery.rs` walks recursively without a cycle guard via
+`exec-server/src/local_file_system.rs`, whose `read_directory` stats each symlink). Grok also
+reads `~/.claude/agents` (see #30).
 The provider launchers (`launch.py`, via `bin/agent-claude` and `bin/agent-codex`) regenerate
 both adapter sets and the hook registrations on every start, after the MCP sync; a failure is
 reported on stderr and does not block the provider. `launch.py sync` does the same once.
