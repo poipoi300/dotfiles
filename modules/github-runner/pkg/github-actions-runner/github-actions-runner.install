@@ -1,0 +1,4 @@
+post_upgrade() {
+  # Instances copy the runner at start (sync-instance); restart them onto the new version.
+  systemctl try-restart 'github-runner@*.service' 2>/dev/null || true
+}

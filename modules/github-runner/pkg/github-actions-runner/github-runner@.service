@@ -1,0 +1,53 @@
+[Unit]
+Description=GitHub Actions runner for %i
+Documentation=https://docs.github.com/actions/hosting-your-own-runners
+Wants=network-online.target
+After=network-online.target
+# Idles until `github-runner-register %i <repository URL>` has configured the instance.
+ConditionPathExists=/var/lib/ghrunner/%i/.runner
+
+[Service]
+Type=simple
+User=ghrunner
+Group=ghrunner
+# GPU render nodes for headless compositors and Vulkan.
+SupplementaryGroups=video render
+Environment=HOME=/var/lib/ghrunner
+WorkingDirectory=/var/lib/ghrunner/%i
+ExecStartPre=/usr/lib/github-actions-runner/sync-instance /var/lib/ghrunner/%i
+ExecStart=/var/lib/ghrunner/%i/run.sh
+# SIGTERM to the listener, which cancels the running job; anything left is killed after the timeout.
+KillMode=mixed
+TimeoutStopSec=2min
+Restart=always
+RestartSec=15s
+
+# Jobs run code from the repository: keep them away from the owner's files and sockets.
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ghrunner
+PrivateTmp=yes
+PrivateIPC=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+UMask=0077
+
+# A desktop machine first: jobs yield CPU and disk to the owner's work.
+Nice=10
+CPUWeight=20
+IOWeight=20
+MemoryHigh=48G
+TasksMax=4096
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,3 @@
+u ghrunner - "GitHub Actions runner" /var/lib/ghrunner /usr/bin/nologin
+m ghrunner video
+m ghrunner render

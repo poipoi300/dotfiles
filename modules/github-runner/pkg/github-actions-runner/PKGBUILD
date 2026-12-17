@@ -1,0 +1,51 @@
+# Official release from github.com/actions/runner.
+# Verified: sha256 below matches the release notes' "SHA linux-x64" line and GitHub's asset digest.
+# Self-update is disabled (--disableupdate): GitHub stops sending jobs to a runner about 30 days
+# after a newer release, so bump pkgver here (see the module README).
+pkgname=github-actions-runner
+pkgver=2.339.1
+pkgrel=1
+pkgdesc="GitHub Actions self-hosted runner, one sandboxed instance per repository"
+arch=(x86_64)
+url="https://github.com/actions/runner"
+license=(MIT)
+depends=(glibc gcc-libs icu krb5 openssl zlib util-linux systemd)
+options=(!strip !debug)
+install=github-actions-runner.install
+source=("actions-runner-linux-x64-$pkgver.tar.gz::$url/releases/download/v$pkgver/actions-runner-linux-x64-$pkgver.tar.gz"
+        github-runner@.service
+        github-runner.sysusers
+        github-runner.tmpfiles
+        github-runner-register
+        sync-instance
+        "LICENSE-$pkgver::https://raw.githubusercontent.com/actions/runner/v$pkgver/LICENSE")
+sha256sums=('54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f'
+            '775c6ac14c13f90c759d79574ca34cf2e1d71fe7ab46278c1e3eadf6cd57be72'
+            '7676a84e957bae4ec364cdfcb0d20126281a4f15c907ada83b9cdb58863f34f1'
+            '82dc719b53e93ec6d4b078166f43aee624a571a2a762f0f43185b8130fa395a6'
+            '489c5a9c8c911bde8405a00619b73d53676192f88255e037abb1376df39b9c8a'
+            '7f01f606a4462e919dcf0e2e0bc42f43d122e83e014a4f70a4c837084946f842'
+            '621a1e0b6163b9d63fe780b9d6f5a7f775a5781065024a1ebf8010726c44cec1')
+noextract=("actions-runner-linux-x64-$pkgver.tar.gz")
+
+prepare() {
+  rm -rf runner
+  mkdir runner
+  bsdtar -xf "actions-runner-linux-x64-$pkgver.tar.gz" -C runner
+  # Installs apt/dnf packages; dependencies come from this package instead.
+  rm -f runner/bin/installdependencies.sh
+}
+
+package() {
+  local lib="$pkgdir/usr/lib/$pkgname"
+  install -d "$lib"
+  cp -a runner/. "$lib/"
+  chmod -R u=rwX,go=rX "$lib"
+  printf '%s\n' "$pkgver-$pkgrel" > "$lib/.pkgver"
+  install -Dm755 sync-instance "$lib/sync-instance"
+  install -Dm755 github-runner-register "$pkgdir/usr/bin/github-runner-register"
+  install -Dm644 github-runner@.service "$pkgdir/usr/lib/systemd/system/github-runner@.service"
+  install -Dm644 github-runner.sysusers "$pkgdir/usr/lib/sysusers.d/github-runner.conf"
+  install -Dm644 github-runner.tmpfiles "$pkgdir/usr/lib/tmpfiles.d/github-runner.conf"
+  install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
