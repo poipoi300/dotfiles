@@ -1,0 +1,91 @@
+title = "keyprobe: gitleaks defaults plus services they miss"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "openrouter-api-key"
+description = "OpenRouter API key"
+regex = '''\b(sk-or-v1-[0-9a-f]{64})\b'''
+secretGroup = 1
+keywords = ["sk-or-v1-"]
+
+[[rules]]
+id = "xai-api-key"
+description = "xAI API key"
+regex = '''\b(xai-[A-Za-z0-9]{40,})\b'''
+secretGroup = 1
+keywords = ["xai-"]
+
+[[rules]]
+id = "docker-hub-pat"
+description = "Docker Hub personal access token"
+regex = '''\b(dckr_pat_[A-Za-z0-9_-]{20,})'''
+secretGroup = 1
+keywords = ["dckr_pat_"]
+
+[[rules]]
+id = "alpaca-key-id"
+description = "Alpaca key id under an Alpaca name (APCA_API_KEY_ID, the SDK's own), which the generic rule misses"
+regex = '''(?i:(?:apca|alpaca)[\w.-]{0,30})['"]?\s*(?:[:=]|=>)\s*['"]?((?:PK|AK)[A-Z0-9]{16,22})\b'''
+secretGroup = 1
+keywords = ["apca", "alpaca"]
+
+[[rules]]
+id = "alpha-vantage-api-key"
+description = "Alpha Vantage API key in an assignment or query URL"
+regex = '''(?i)(?:alpha[_-]?vantage[\w.-]{0,30}['"]?\s*(?:[:=]|=>)\s*['"]?|alphavantage\.co/query\?[^\s'"]*?apikey=)([A-Z0-9]{16})\b'''
+secretGroup = 1
+keywords = ["vantage"]
+
+[[rules]]
+id = "ollama-api-key"
+description = "Ollama.com API key assignment"
+regex = '''(?i)ollama[_-]?api[_-]?key['"]?\s*(?:[:=]|=>)\s*['"]?([A-Za-z0-9._-]{20,})'''
+secretGroup = 1
+keywords = ["ollama"]
+
+[[rules]]
+id = "artificial-analysis-api-key"
+description = "Artificial Analysis API key assignment"
+regex = '''(?i)artificial[_-]?analysis[\w.-]{0,20}['"]?\s*(?:[:=]|=>)\s*['"]?([A-Za-z0-9._-]{20,})'''
+secretGroup = 1
+keywords = ["artificial"]
+
+# The default rules for these services need a quote, space or similar right after the key, so keys
+# in notebook JSON (\"key\") or URLs (https://user:key@host) slip past them. These end anywhere.
+
+[[rules]]
+id = "keyprobe-anthropic-key"
+description = "Anthropic API, admin or Claude OAuth key"
+regex = '''\b(sk-ant-(?:api|admin|oat|ort)\d\d-[A-Za-z0-9_-]{80,120})'''
+secretGroup = 1
+keywords = ["sk-ant-"]
+
+[[rules]]
+id = "keyprobe-openai-key"
+description = "OpenAI project, service account, admin or legacy key"
+regex = '''\b(sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}\b)'''
+secretGroup = 1
+keywords = ["sk-proj-", "sk-svcacct-", "sk-admin-", "t3blbkfj"]
+
+[[rules]]
+id = "keyprobe-google-api-key"
+description = "Google API key"
+regex = '''\b(AIza[0-9A-Za-z_-]{35})(?:[^0-9A-Za-z_-]|$)'''
+secretGroup = 1
+keywords = ["aiza"]
+
+[[rules]]
+id = "keyprobe-huggingface-token"
+description = "Hugging Face access token"
+regex = '''\b(hf_[A-Za-z0-9]{30,40})\b'''
+secretGroup = 1
+keywords = ["hf_"]
+
+[[rules]]
+id = "keyprobe-npm-token"
+description = "npm access token"
+regex = '''\b(npm_[A-Za-z0-9]{36})\b'''
+secretGroup = 1
+keywords = ["npm_"]
