@@ -1,7 +1,8 @@
 #!/bin/bash
 # Boot a throwaway Arch container and run github-runner@test in it from the unit files and
 # scripts in PKGDIR, with test/fake-listener standing in for Runner.Listener. Checks what
-# the instance's jobs can reach, and how its network namespace behaves when pasta dies.
+# the instance's jobs can reach, how its network namespace behaves when pasta dies, and that
+# a second instance runs as a user of its own.
 # Manual: it needs root, and takes a few minutes.
 #
 #   sudo modules/github-runner/test/nspawn-test modules/github-runner/pkg/github-actions-runner ROOTDIR
@@ -63,13 +64,19 @@ install -m755 /dev/null "$lib/env.sh"
 install -m755 -t "$lib" "$pkg/register-instance" "$pkg/job-guard.sh" "$pkg/landlock-exec"
 install -m644 -t "$lib" "$pkg/resolv.conf"
 install -m644 -t "$merged/usr/lib/systemd/system" "$pkg"/github-runner*@.service
-# Registered already: register-instance has nothing to do.
+# Registered already: register-instance has nothing to do. The second instance's name is as
+# long as github-runner-register allows, so its user, github-runner-NAME, is as long as
+# systemd allows.
+other=seventeen-chars-x
 install -d -m700 "$merged/var/lib/private"
-install -d "$merged/var/lib/private/github-runner/test" "$merged/var/lib/github-runner"
-touch "$merged/var/lib/private/github-runner/test/.runner"
-ln -s ../private/github-runner/test "$merged/var/lib/github-runner/test"
-install -d "$merged/etc/systemd/system/github-runner@test.service.d"
-printf '[Service]\nEnvironment=PROBE_LAN=%s\n' "$gateway" >"$merged/etc/systemd/system/github-runner@test.service.d/probe.conf"
+install -d "$merged/var/lib/github-runner"
+for name in test "$other"; do
+  install -d "$merged/var/lib/private/github-runner/$name"
+  touch "$merged/var/lib/private/github-runner/$name/.runner"
+  ln -s "../private/github-runner/$name" "$merged/var/lib/github-runner/$name"
+done
+install -d "$merged/etc/systemd/system/github-runner@.service.d"
+printf '[Service]\nEnvironment=PROBE_LAN=%s\n' "$gateway" >"$merged/etc/systemd/system/github-runner@.service.d/probe.conf"
 
 # The container's own resolved, reached through the outer pasta's DNS forward.
 install -d "$merged/etc/systemd/resolved.conf.d"
@@ -128,7 +135,7 @@ connect_py='import errno, socket, sys
 s = socket.socket(); s.settimeout(3)
 try: s.connect((sys.argv[1], int(sys.argv[2]))); print("connected")
 except OSError as e: print(errno.errorcode.get(e.errno, str(e)))'
-journal() { journalctl -M "$machine" -u github-runner@test.service -o cat --no-pager 2>/dev/null; }
+journal() { journalctl -M "$machine" -u "github-runner@${1:-test}.service" -o cat --no-pager 2>/dev/null; }
 
 # The checks below lean on IPAddressDeny: make sure the container's systemd can enforce it,
 # and that the LAN address they try answers when nothing blocks it.
@@ -152,6 +159,32 @@ done < <(journal | grep '^PROBE ')
 # The job's listener must not show up on the container's (the "host's") side.
 check "host cannot reach the job's port" \
   "$( [ "$(in_ct python3 -I -c "$connect_py" 127.0.0.1 47170)" != connected ] && echo ok)"
+
+# A second instance: a user of its own, so nothing the kernel keeps per user is shared.
+systemctl -M "$machine" start --no-block "github-runner@$other.service"
+for _ in $(seq 90); do journal "$other" | grep -q '^PROBE done' && break; sleep 1; done
+check "a second instance starts" "$(journal "$other" | grep -q '^PROBE done' && echo ok)" \
+  "$(systemctl -M "$machine" is-active "github-runner@$other.service" || true)"
+pid_a=$(systemctl -M "$machine" show -P MainPID github-runner@test.service)
+pid_b=$(systemctl -M "$machine" show -P MainPID "github-runner@$other.service")
+read -r uid_a gid_a < <(in_ct ps -o uid=,gid= -p "$pid_a") || true
+read -r uid_b _ < <(in_ct ps -o uid=,gid= -p "$pid_b") || true
+check "instances run as different users" \
+  "$( [ -n "${uid_a:-}" ] && [ -n "${uid_b:-}" ] && [ "$uid_a" != "$uid_b" ] && echo ok)" \
+  "$(in_ct ps -o user:32=,uid= -p "$pid_a,$pid_b" | tr -s ' \n' ' ')"
+# As the first instance's user in its mount namespace, whose /proc is mounted
+# hidepid=invisible. Outside the listener's Landlock domain (which hides other domains'
+# processes too), only the users keep the instances apart.
+proc_check() { in_ct nsenter -t "$pid_a" -m -S "$uid_a" -G "$gid_a" sh -c "test -e /proc/$1 && echo seen"; }
+check "the user of one instance cannot see another's processes" \
+  "$( [ "$(proc_check "$pid_a" || true)" = seen ] && [ "$(proc_check "$pid_b" || true)" != seen ] && echo ok)"
+systemctl -M "$machine" stop "github-runner@$other.service"
+# One character more than github-runner-register allows makes a user name systemd refuses.
+# systemd fails such a unit when it spawns it, with the result "resources".
+result=$(systemd-run -M "$machine" --wait --pipe --collect -p DynamicUser=yes -p "User=github-runner-${other}y" \
+  true 2>&1 | grep -m1 'Finished with result' || true)
+check "systemd refuses a user name one character longer" \
+  "$(case $result in *"result: resources"*) echo ok ;; esac)" "${result##* }"
 
 if [ "$(in_ct sh -c 'test -e /run/netns/github-runner-test && echo yes' || true)" = yes ]; then
   in_ns() { in_ct ip netns exec github-runner-test "$@"; }
