@@ -12,5 +12,5 @@ weak = ["preview_open", "preview_act", "preview_snapshot"]
 - Popup windows, such as PayPal checkout, are not exposed. Pick a flow that stays in the page.
 - Cross-origin iframes, such as hosted card fields, take focus from a click at their position or from Tab. Type into them with one `press` per key.
 - Downloads land in `~/.t3/userdata/server-browser/downloads/`. A `preview_open` of a download link can time out while the download still completes.
-- No CLI or script can drive the panel: only the agent's own preview tools reach it. Scripted browsing needs a separate browser.
+- No CLI or script can drive the panel: only the agent's own preview tools reach it. For scripted browsing, popups, or logins that keep the password out of the agent, use the `zen-browser` app.
 - Anything typed with these tools passes through the agent's tool calls.

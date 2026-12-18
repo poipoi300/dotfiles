@@ -50,7 +50,7 @@ Whatever an agent reads goes to its model provider. Hand a secret straight to th
   - Use it where the program reads the variable itself, or let a shell inside the command expand it, as in `-- sh -c 'curl -u "$U:$P" https://...'`.
   - Its own errors go to stderr as JSON with exit status 125, or 126 if the command can't start and 127 if it isn't found. Otherwise the status is the command's.
 - These keep secrets out of an agent's context when used as intended; they are not a boundary. A command that prints the variable, or `git credential fill`, shows the secret, so don't run one.
-- Web forms: browser tools take typed text from the agent's own tool call, so a value typed there passes through the agent.
+- Web forms: browser tools take typed text from the agent's own tool call, so a value typed there passes through the agent. The `zen-browser` app's `fill` command instead hands an item's user name and password to a login form on a page the item is saved for, through `fill_login` and the same checks as `get`, and prints neither.
 
 ## Scripts
 

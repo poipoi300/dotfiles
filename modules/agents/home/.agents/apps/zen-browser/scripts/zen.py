@@ -1,0 +1,1356 @@
+#!/usr/bin/env python3
+"""Private headless Zen for agents: one throwaway browser per run, driven over WebDriver BiDi.
+
+``start`` launches Zen headless in a fresh 0700 profile with a private runtime directory, copies
+only the cookies of the domains it is given, and leaves a supervisor holding the browser's only
+BiDi session. The other commands ask that supervisor to open pages, read text, list form controls,
+click, type, wait, take screenshots and fill logins from the vault, and print one JSON object.
+Nothing printed carries field values, cookies, or query values from addresses.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+from collections.abc import Callable, Iterable, Mapping
+import configparser
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import select
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import NoReturn
+from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
+import sqlite3
+
+# abspath, not resolve(): keep the deployed ~/.agents paths across arcus per-file symlinks.
+SCRIPTS = Path(os.path.abspath(__file__)).parent
+sys.path.insert(0, str(SCRIPTS))
+import bidi
+
+ZEN_BINARY = Path("/opt/zen-browser-bin/zen-bin")
+SANDBOX = "zen-agent"
+MiB = 1024 * 1024
+CAP_MB = (16, 512, 8192)  # run directory: minimum, default, maximum
+# The browser's own state: Zen's system policy installs the user's extensions into every new
+# profile, about 150 MB, and sites can store more.
+STATE_CAP = 1024 * 1024 * 1024
+# Per-file limit on Zen's writes (RLIMIT_FSIZE): the cap, but at least what Zen writes into a new
+# profile (its startup cache and the policy's extensions reach about 30 MB per file). A download
+# that outruns the size watcher's polling stops here.
+MIN_FILE_LIMIT = 64 * 1024 * 1024
+SIZE_POLL = 0.2
+IDLE_MINUTES = (1, 30, 240)
+MAX_MINUTES = (1, 240, 1440)
+BIDI_PORT_TIMEOUT = 30.0
+BIDI_START_COMMAND_TIMEOUT = 15.0
+# Covers the slowest launch: a cookie copy with retries, the BiDi port, then two commands.
+START_TIMEOUT = 30.0 + BIDI_PORT_TIMEOUT + 2 * BIDI_START_COMMAND_TIMEOUT
+SWEEP_MIN_AGE = 60.0
+MAX_REQUEST = MiB
+MAX_REPLY = bidi.MAX_MESSAGE + MiB
+MAX_CHARS = (1, 100_000, 5_000_000)
+MAX_WAIT = 120.0
+MAX_CONTROLS = 500
+_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_CONTROL = re.compile(r"[\x00-\x20\x7f]")
+_CONTEXT_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+# Second-level labels that ccTLDs share among unrelated sites (co.uk, com.au, ...) and hosting
+# suffixes where each subdomain is someone else's site. No public suffix list ships on this machine,
+# so this catches the common cases only; APP.md says so.
+_SHARED_SECOND_LEVEL = frozenset({
+    "ac", "co", "com", "edu", "gen", "go", "gob", "gov", "ltd", "mil", "ne", "net", "nic", "nom", "or", "org",
+    "plc", "sch",
+})
+_SHARED_SUFFIXES = frozenset({
+    "appspot.com", "azurewebsites.net", "blogspot.com", "cloudfront.net", "codeberg.page", "duckdns.org",
+    "firebaseapp.com", "fly.dev", "github.io", "gitlab.io", "glitch.me", "herokuapp.com", "netlify.app",
+    "ngrok-free.app", "ngrok.io", "onrender.com", "pages.dev", "s3.amazonaws.com", "vercel.app", "web.app",
+    "workers.dev",
+})
+_KEPT_ENVIRONMENT = ("LANG", "LANGUAGE", "TZ")
+ALSA_CONFIG = "pcm.!default {\n    type null\n}\n"
+_STOP_REASONS = frozenset({"stopped", "idle_timeout", "max_lifetime", "size_cap", "browser_exited", "signal",
+                           "crashed", "start_failed"})
+_PR_SET_PDEATHSIG, _PR_SET_DUMPABLE = 1, 4
+_INVALID_SELECTOR = "invalid_selector"
+_STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+
+
+class ZenError(Exception):
+    """Failure with a fixed machine-readable reason; its message never carries a secret."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.message = message
+
+
+class _Stop(BaseException):
+    """Raised in the supervisor's main thread by a signal."""
+
+
+def _invalid() -> ZenError:
+    return ZenError("invalid_arguments", "Invalid arguments.")
+
+
+# --- Cookie scope -----------------------------------------------------------------------------
+
+
+def validate_domain(text: object) -> str:
+    """Return a lowercase multi-label host name, refusing IPs and common shared suffixes."""
+    refused = ZenError("invalid_domain", "Give a site's registrable domain, such as example.com.")
+    if not isinstance(text, str):
+        raise refused
+    domain = text.lower()
+    domain = domain[:-1] if domain.endswith(".") else domain
+    labels = domain.split(".")
+    if len(domain) > 253 or len(labels) < 2 or not all(_LABEL.fullmatch(label) for label in labels):
+        raise refused
+    if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", labels[-1]):
+        raise refused
+    if domain in _SHARED_SUFFIXES or (len(labels) == 2 and labels[0] in _SHARED_SECOND_LEVEL and len(labels[1]) == 2):
+        raise refused
+    return domain
+
+
+def host_in_domains(host: object, domains: Iterable[str]) -> bool:
+    """Whether a cookie's host is one of ``domains`` or a subdomain of one, on label boundaries."""
+    if not isinstance(host, str):
+        return False
+    name = host.lower().lstrip(".")
+    return bool(name) and any(name == domain or name.endswith("." + domain) for domain in domains)
+
+
+def _snapshot(source: Path, scratch: Path) -> bool:
+    """Copy a database and its journals; False if any of them changed while being copied."""
+    names = [source.name + suffix for suffix in ("", "-wal", "-journal")]
+
+    def stamps() -> list[tuple[int, int] | None]:
+        result = []
+        for name in names:
+            try:
+                info = os.stat(source.parent / name)
+                result.append((info.st_size, info.st_mtime_ns))
+            except FileNotFoundError:
+                result.append(None)
+        return result
+
+    before = stamps()
+    if before[0] is None:
+        return False
+    for name, stamp in zip(names, before, strict=True):
+        if stamp is not None:
+            try:
+                shutil.copyfile(source.parent / name, scratch / name)
+            except FileNotFoundError:
+                return False  # a journal went away mid-copy: try again
+            os.chmod(scratch / name, 0o600)
+    return stamps() == before
+
+
+def copy_cookies(source: Path, dest: Path, domains: list[str]) -> int:
+    """Copy the cookies of ``domains`` from a profile's cookies.sqlite into a new database.
+
+    A running Zen keeps its cookie database in exclusive locking mode, so no SQLite reader can
+    open it. The database and its journals are therefore copied into a private directory beside
+    ``dest`` (retried if they change during the copy), checked, read into memory with SQLite's
+    backup API, and deleted. Only the kept rows are written to ``dest``: no other cookie reaches
+    it, not even in free pages or a journal.
+    """
+    unreadable = ZenError("cookies_unreadable", "Couldn't read the source profile's cookies.")
+    source = Path(os.path.abspath(source))
+    scratch = Path(tempfile.mkdtemp(prefix="cookie-source-", dir=dest.parent))
+    memory = sqlite3.connect(":memory:")
+    try:
+        for attempt in range(5):
+            for leftover in scratch.iterdir():
+                leftover.unlink()
+            try:
+                if _snapshot(source, scratch):
+                    break
+            except OSError:
+                raise unreadable from None
+            time.sleep(0.2 * (attempt + 1))
+        else:
+            raise unreadable
+        try:
+            snapshot = sqlite3.connect(scratch / source.name, timeout=2)
+            try:
+                if snapshot.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                    raise unreadable
+                snapshot.backup(memory)
+            finally:
+                snapshot.close()
+            schema = memory.execute(
+                "SELECT sql FROM sqlite_master WHERE type IN ('table', 'index') AND sql IS NOT NULL "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY type = 'index', rowid"
+            ).fetchall()
+            columns = [row[1] for row in memory.execute("PRAGMA table_info(moz_cookies)")]
+            if "host" not in columns:
+                raise unreadable
+            version = int(memory.execute("PRAGMA user_version").fetchone()[0])
+            host = columns.index("host")
+            rows = [row for row in memory.execute("SELECT * FROM moz_cookies") if host_in_domains(row[host], domains)]
+        except sqlite3.Error:
+            raise unreadable from None
+    finally:
+        memory.close()
+        shutil.rmtree(scratch, ignore_errors=True)
+    os.close(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+    copy = sqlite3.connect(dest)
+    try:
+        for (sql,) in schema:
+            copy.execute(sql)
+        copy.execute(f"PRAGMA user_version = {version}")
+        copy.executemany(f"INSERT INTO moz_cookies VALUES ({', '.join('?' * len(columns))})", rows)
+        copy.commit()
+    finally:
+        copy.close()
+    return len(rows)
+
+
+def default_profile(environ: Mapping[str, str]) -> Path:
+    """Zen's default profile, from profiles.ini under $XDG_CONFIG_HOME/zen or ~/.zen."""
+    home = Path(environ.get("HOME") or Path.home())
+    config = Path(environ["XDG_CONFIG_HOME"]) if environ.get("XDG_CONFIG_HOME") else home / ".config"
+    missing = ZenError("no_profile", "No default Zen profile was found. Pass --source-profile.")
+    root = next((path for path in (config / "zen", home / ".zen") if (path / "profiles.ini").is_file()), None)
+    if root is None:
+        raise missing
+    ini = configparser.ConfigParser(interpolation=None)
+    ini.optionxform = str
+    try:
+        ini.read(root / "profiles.ini", encoding="utf-8")
+    except (configparser.Error, OSError, UnicodeDecodeError):
+        raise missing from None
+    profiles = [ini[name] for name in ini.sections() if name.startswith("Profile") and ini[name].get("Path")]
+    installs = [ini[name]["Default"] for name in ini.sections() if name.startswith("Install") and ini[name].get("Default")]
+    if len(set(installs)) > 1:
+        # Each Zen installation has its own default; which one is this binary's can't be told here.
+        raise ZenError("no_profile", "Several Zen installations have their own default profile. Pass --source-profile.")
+    if installs:
+        chosen = next((section for section in profiles if section["Path"] == installs[0]), None)
+        path, relative = installs[0], chosen.get("IsRelative", "1") == "1" if chosen else not installs[0].startswith("/")
+    else:
+        chosen = next((section for section in profiles if section.get("Default") == "1"), None)
+        if chosen is None:
+            raise missing
+        path, relative = chosen["Path"], chosen.get("IsRelative", "1") == "1"
+    if relative:
+        if path.startswith("/") or ".." in Path(path).parts:
+            raise missing
+        return root / path
+    if not path.startswith("/"):
+        raise missing
+    return Path(path)
+
+
+# --- Browser launch settings ------------------------------------------------------------------
+
+
+def browser_environment(state: Path, environ: Mapping[str, str]) -> dict[str, str]:
+    """Zen's whole environment: locale from the caller, everything else private to the run."""
+    env = {name: value for name, value in environ.items() if name in _KEPT_ENVIRONMENT or name.startswith("LC_")}
+    home = state / "home"
+    env.update({
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(home),
+        "XDG_RUNTIME_DIR": str(state / "runtime"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+        "TMPDIR": str(state / "tmp"),
+        "MOZ_HEADLESS": "1",
+        "MOZ_CRASHREPORTER_DISABLE": "1",
+        # No sound card: ALSA's default device is a null sink, PulseAudio points nowhere.
+        "ALSA_CONFIG_PATH": str(state / "alsa.conf"),
+        "PULSE_SERVER": f"unix:{state}/runtime/no-audio",
+        "DBUS_SESSION_BUS_ADDRESS": "disabled:",
+        "NO_AT_BRIDGE": "1",
+        "GTK_USE_PORTAL": "0",
+    })
+    return env
+
+
+def user_prefs(downloads: Path) -> dict[str, object]:
+    return {
+        "remote.active-protocols": 1,  # WebDriver BiDi only
+        "remote.log.level": "Warn",
+        "browser.shell.checkDefaultBrowser": False,
+        "browser.startup.page": 0,
+        "browser.startup.homepage": "about:blank",
+        "browser.startup.homepage_override.mstone": "ignore",
+        "startup.homepage_welcome_url": "",
+        "browser.aboutwelcome.enabled": False,
+        "browser.newtabpage.enabled": False,
+        "zen.welcome-screen.seen": True,
+        "app.update.auto": False,
+        "app.update.disabledForTesting": True,
+        "extensions.update.enabled": False,
+        "toolkit.telemetry.enabled": False,
+        "toolkit.telemetry.unified": False,
+        "datareporting.healthreport.uploadEnabled": False,
+        "datareporting.policy.dataSubmissionEnabled": False,
+        "browser.crashReports.unsubmittedCheck.enabled": False,
+        "browser.crashReports.unsubmittedCheck.autoSubmit2": False,
+        "browser.tabs.crashReporting.sendReport": False,
+        "network.captive-portal-service.enabled": False,
+        # Nothing typed is kept: no saved logins, form history, or form data in session restore.
+        "signon.rememberSignons": False,
+        "signon.autofillForms": False,
+        "browser.formfill.enable": False,
+        "extensions.formautofill.addresses.enabled": False,
+        "extensions.formautofill.creditCards.enabled": False,
+        "browser.sessionstore.privacy_level": 2,
+        "browser.sessionstore.resume_from_crash": False,
+        "browser.cache.disk.enable": False,
+        "browser.download.dir": str(downloads),
+        "browser.download.folderList": 2,
+        "browser.download.useDownloadDir": True,
+        "browser.download.always_ask_before_handling_new_types": False,
+        "browser.download.start_downloads_in_tmp_dir": False,
+        "browser.download.alwaysOpenPanel": False,
+        "browser.download.manager.addToRecentDocs": False,
+        "pdfjs.disabled": True,
+        "media.autoplay.default": 5,
+        "media.autoplay.blocking_policy": 2,
+        "media.cubeb.backend": "alsa",
+        "media.volume_scale": "0.0",
+        "geo.enabled": False,
+        "permissions.default.camera": 2,
+        "permissions.default.microphone": 2,
+        "permissions.default.geo": 2,
+        "permissions.default.desktop-notification": 2,
+        "permissions.default.xr": 2,
+    }
+
+
+def write_prefs(profile: Path, prefs: Mapping[str, object]) -> None:
+    lines = [f"user_pref({json.dumps(name)}, {json.dumps(value)});\n" for name, value in prefs.items()]
+    (profile / "user.js").write_text("".join(lines), encoding="utf-8")
+
+
+# --- Addresses --------------------------------------------------------------------------------
+
+
+def redact_url(url: object) -> str:
+    """An address safe to print: no credentials, query values or fragment. Paths are kept."""
+    if not isinstance(url, str) or not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme == "about":
+        return "about:" + re.split(r"[?#]", parts.path, maxsplit=1)[0]
+    if parts.scheme not in ("http", "https"):
+        return f"{parts.scheme}:" if parts.scheme else ""
+    host = parts.hostname or ""
+    netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port is not None else "")
+    query = "&".join(f"{quote(key, safe='')}=" for key, _ in parse_qsl(parts.query, keep_blank_values=True))
+    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+
+
+def allowed_navigation(url: object) -> bool:
+    """Web pages only: no javascript:, data:, file:, browser-internal or extension pages."""
+    if not isinstance(url, str) or not url or _CONTROL.search(url):
+        return False
+    if url == "about:blank":
+        return True
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
+
+
+# --- Session state directories ----------------------------------------------------------------
+
+
+def state_parent(base: Path | None = None) -> Path:
+    """The per-user directory holding every session's private state; created 0700, checked."""
+    parent = Path(tempfile.gettempdir() if base is None else base) / f"zen-agent-{os.getuid()}"
+    try:
+        os.mkdir(parent, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(parent)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ZenError("unsafe_state_dir", "The browser state directory isn't a private directory of this user.")
+    return parent
+
+
+def _kill_strays(profile: Path) -> None:
+    """Kill this user's processes still running on ``profile`` (a supervisor killed with SIGKILL)."""
+    needle = os.fsencode(profile)
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid() or needle not in (entry / "cmdline").read_bytes().split(b"\0"):
+                continue
+            os.kill(int(entry.name), signal.SIGKILL)
+        except (OSError, ValueError):
+            continue
+
+
+def sweep(parent: Path, *, min_age: float = SWEEP_MIN_AGE) -> int:
+    """Delete state left by sessions whose supervisor died without cleaning up.
+
+    A live supervisor holds an exclusive lock on its directory's ``lock`` file for its whole life,
+    so a lock this can take means the session is gone. Directories younger than ``min_age`` are
+    left alone: their supervisor may not hold its lock yet.
+    """
+    removed = 0
+    now = time.time()
+    for path in sorted(parent.iterdir()):
+        if not path.name.startswith("zen-"):
+            continue
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or now - info.st_mtime < min_age:
+            continue
+        lock = None
+        try:
+            lock = os.open(path / "lock", os.O_RDONLY | os.O_NOFOLLOW)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(lock)
+            continue
+        except FileNotFoundError:
+            pass
+        except OSError:
+            if lock is not None:
+                os.close(lock)
+            continue  # not a lock this code made; leave the directory alone
+        try:
+            _kill_strays(path / "profile")
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+        finally:
+            if lock is not None:
+                os.close(lock)
+    return removed
+
+
+# --- Page scripts (run in a BiDi sandbox realm, out of the page's reach) ----------------------
+
+# A malformed selector throws SyntaxError; each script reports it as "invalid_selector".
+_TEXT = """(selector, maxChars) => {
+    let element;
+    try {
+        element = selector === null ? document.body : document.querySelector(selector);
+    } catch {
+        return "invalid_selector";
+    }
+    if (!element) return null;
+    const text = element.innerText ?? "";
+    return {text: text.slice(0, maxChars), truncated: text.length > maxChars};
+}"""
+
+_INPUTS = """(limit) => {
+    const attr = (element, name) => Element.prototype.getAttribute.call(element, name);
+    const path = element => {
+        if (element.id && document.querySelectorAll("#" + CSS.escape(element.id)).length === 1)
+            return "#" + CSS.escape(element.id);
+        const parts = [];
+        for (let node = element; node && node !== document.documentElement; node = node.parentElement) {
+            let index = 1;
+            for (let sibling = node.previousElementSibling; sibling; sibling = sibling.previousElementSibling)
+                if (sibling.localName === node.localName) index++;
+            parts.unshift(`${node.localName}:nth-of-type(${index})`);
+        }
+        return ["html", ...parts].join(" > ");
+    };
+    const label = element => {
+        const text = element.labels?.[0]?.innerText || attr(element, "aria-label") || attr(element, "placeholder") ||
+            (element.localName === "button" ? element.innerText : null);
+        return text ? text.trim().slice(0, 80) : null;
+    };
+    const absolute = address => {
+        try {
+            return new URL(address, document.baseURI).href;
+        } catch {
+            return null;
+        }
+    };
+    const all = [...document.querySelectorAll("form, input, select, textarea, button")];
+    return {total: all.length, controls: all.slice(0, limit).map(element => {
+        const form = element.localName === "form";
+        return {
+            selector: path(element), tag: element.localName, type: attr(element, "type"),
+            name: attr(element, "name"), id: element.id || null, autocomplete: attr(element, "autocomplete"),
+            label: form ? null : label(element), form: !form && element.form ? path(element.form) : null,
+            method: form ? attr(element, "method") : null,
+            action: form ? absolute(attr(element, "action") || document.URL) : null,
+        };
+    })};
+}"""
+
+_CLICK_TARGET = """(selector) => {
+    let matches;
+    try {
+        matches = document.querySelectorAll(selector);
+    } catch {
+        return "invalid_selector";
+    }
+    if (matches.length !== 1) return matches.length;
+    matches[0].scrollIntoView({block: "center", inline: "center"});
+    return matches[0];
+}"""
+
+_TYPE = """(selector, text) => {
+    let matches;
+    try {
+        matches = document.querySelectorAll(selector);
+    } catch {
+        return "invalid_selector";
+    }
+    if (matches.length !== 1) return "count:" + matches.length;
+    const element = matches[0];
+    const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype :
+        element instanceof HTMLInputElement ? HTMLInputElement.prototype : null;
+    if (!prototype) return "not_a_text_field";
+    element.focus();
+    Object.getOwnPropertyDescriptor(prototype, "value").set.call(element, text);
+    for (const type of ["input", "change"]) element.dispatchEvent(new Event(type, {bubbles: true}));
+    return "typed";
+}"""
+
+_COUNT = """(selector) => {
+    try {
+        return document.querySelectorAll(selector).length;
+    } catch {
+        return "invalid_selector";
+    }
+}"""
+
+
+# --- Supervisor -------------------------------------------------------------------------------
+
+
+def _libc() -> ctypes.CDLL:
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def harden_process() -> None:
+    """No core dumps and no ptrace or /proc/<pid>/mem reads of this process by other processes."""
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    _libc().prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0)
+
+
+def _child_setup(cap_bytes: int, parent: int, libc: ctypes.CDLL) -> Callable[[], None]:
+    def setup() -> None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (cap_bytes, cap_bytes))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        if os.getppid() != parent:
+            os._exit(1)
+    return setup
+
+
+def _tree_size(*roots: Path) -> int:
+    total = 0
+    for root in roots:
+        for directory, _, files in os.walk(root):
+            for name in files:
+                try:
+                    total += os.lstat(os.path.join(directory, name)).st_size
+                except OSError:
+                    pass
+    return total
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    """Write a 0600 file whole: readers see the old contents or the new, never a part."""
+    fd, partial = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(partial, path)
+    except BaseException:
+        os.unlink(partial)
+        raise
+
+
+class _Supervisor:
+    """Owns one Zen, its private state, its only BiDi session and the control socket."""
+
+    # Tests replace this to accept their local HTTPS fixture's self-signed certificate.
+    capabilities: dict[str, object] = {"acceptInsecureCerts": False}
+
+    def __init__(self, config: Mapping[str, object]) -> None:
+        self.run_dir = Path(str(config["run_dir"]))
+        self.domains = [validate_domain(domain) for domain in config["domains"]]
+        self.source = Path(str(config["source_profile"])) if config.get("source_profile") else None
+        self.cap = int(config["cap_bytes"])
+        self.idle = float(config["idle_seconds"])
+        self.lifetime = float(config["max_seconds"])
+        self.binary = Path(str(config.get("zen_binary") or ZEN_BINARY))
+        self.state: Path | None = None
+        self.lock: int | None = None
+        self.proc: subprocess.Popen | None = None
+        self.session: bidi.BiDi | None = None
+        self.listener: socket.socket | None = None
+        self.context: str | None = None
+        self.stop_reason: str | None = None
+        self.started = time.monotonic()
+        self.shots = 0
+        self.cookies = 0
+
+    # Setup and teardown ---------------------------------------------------------------------
+
+    def launch(self) -> dict[str, object]:
+        if not os.access(self.binary, os.X_OK):
+            raise ZenError("zen_not_installed", f"Zen isn't installed at {self.binary}.")
+        parent = state_parent()
+        sweep(parent)
+        self.state = Path(tempfile.mkdtemp(prefix="zen-", dir=parent))
+        self.lock = os.open(self.state / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        os.chdir(self.state)
+        for name in ("profile", "home", "runtime", "tmp"):
+            os.mkdir(self.state / name, 0o700)
+        (self.state / "alsa.conf").write_text(ALSA_CONFIG)
+        profile = self.state / "profile"
+        downloads = self.run_dir / "downloads"
+        os.makedirs(downloads, 0o700, exist_ok=True)
+        if self.domains:
+            if self.source is None:
+                raise ZenError("no_profile", "No source profile to copy cookies from.")
+            self.cookies = copy_cookies(self.source / "cookies.sqlite", profile / "cookies.sqlite", self.domains)
+        write_prefs(profile, user_prefs(downloads))
+        log = os.open(self.run_dir / "zen.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            self.proc = subprocess.Popen(
+                [str(self.binary), "--headless", "--no-remote", "--profile", str(profile),
+                 "--remote-debugging-port", "0", "about:blank"],
+                env=browser_environment(self.state, os.environ), cwd=self.state / "home",
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True,
+                preexec_fn=_child_setup(max(self.cap, MIN_FILE_LIMIT), os.getpid(), _libc()),
+            )
+        finally:
+            os.close(log)
+        port = self._bidi_port(profile)
+        self.session = bidi.BiDi(bidi.WebSocket(port, "/session"))
+        # Take the browser's only session at once: no other local process can drive it after this.
+        # Until then any local user could connect to the port; the window is polled down to 20 ms.
+        self.session.command("session.new", {"capabilities": {"alwaysMatch": dict(self.capabilities)}},
+                             timeout=BIDI_START_COMMAND_TIMEOUT)
+        tops = self._top_level(timeout=BIDI_START_COMMAND_TIMEOUT)
+        if not tops:
+            raise ZenError("start_failed", "Zen opened no window.")
+        self.context = tops[0]["context"]
+        # Listen before anyone learns of the session, so a command sent right after start connects.
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind("control.sock")  # relative to the 0700 state directory, the working directory
+        self.listener.listen(4)
+        self.listener.settimeout(0.5)
+        _write_private(self.run_dir / "session.json", json.dumps({"state": str(self.state), "pid": os.getpid()}).encode())
+        threading.Thread(target=self._watch_size, daemon=True).start()
+        return {
+            "ok": True, "run_dir": str(self.run_dir), "context": self.context, "cookies": self.cookies,
+            "downloads": str(downloads), "log": str(self.run_dir / "zen.log"), "cap_mb": self.cap // MiB,
+            "idle_minutes": self.idle / 60, "max_minutes": self.lifetime / 60,
+        }
+
+    def _bidi_port(self, profile: Path) -> int:
+        deadline = time.monotonic() + BIDI_PORT_TIMEOUT
+        server = profile / "WebDriverBiDiServer.json"
+        while time.monotonic() < deadline:
+            if self.proc is None or self.proc.poll() is not None:
+                break
+            try:
+                info = json.loads(server.read_text())
+                port = info["ws_port"]
+                if info.get("ws_host") == "127.0.0.1" and type(port) is int and 0 < port < 65536:
+                    return port
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            time.sleep(0.02)
+        raise ZenError("start_failed", "Zen didn't start its WebDriver BiDi server. See zen.log in the run directory.")
+
+    def _over_cap(self) -> bool:
+        return _tree_size(self.run_dir) > self.cap or _tree_size(self.state) > STATE_CAP
+
+    def _watch_size(self) -> None:
+        while self.stop_reason is None and self.state is not None:
+            if self._over_cap():
+                self.stop_reason = "size_cap"
+                self._kill_browser(signal.SIGKILL)
+                return
+            time.sleep(SIZE_POLL)
+
+    def _kill_browser(self, sig: int) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, sig)
+            except ProcessLookupError:
+                pass
+
+    def cleanup(self, reason: str) -> None:
+        signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        reason = self.stop_reason or reason
+        if self.listener is not None:
+            self.listener.close()
+        # Zen goes first: a BiDi session ends when its connection closes, and a live browser
+        # without a session would take a new one from any local user.
+        if self.proc is not None:
+            self._kill_browser(signal.SIGTERM)
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self._kill_browser(signal.SIGKILL)
+                self.proc.wait()
+            # Content processes share the group; make sure none outlive the parent.
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if self.session is not None:
+            try:
+                self.session.close()
+            except OSError:
+                pass
+        os.chdir("/")
+        if self.state is not None:
+            shutil.rmtree(self.state, ignore_errors=True)
+        if self.lock is not None:
+            os.close(self.lock)
+        try:
+            _write_private(self.run_dir / "session.json", json.dumps({"stopped": reason}).encode())
+        except OSError:
+            pass
+
+    # Serving --------------------------------------------------------------------------------
+
+    def serve(self) -> str:
+        last = time.monotonic()
+        while True:
+            if self.stop_reason is not None:
+                return self.stop_reason
+            if self.proc is None or self.proc.poll() is not None:
+                # A write past the file size limit kills Zen before the watcher sees it.
+                return "size_cap" if self._over_cap() or self.proc.returncode == -signal.SIGXFSZ else "browser_exited"
+            now = time.monotonic()
+            if now - last > self.idle:
+                return "idle_timeout"
+            if now - self.started > self.lifetime:
+                return "max_lifetime"
+            try:
+                conn, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            with conn:
+                stop = self._answer(conn)
+            last = time.monotonic()
+            if stop:
+                return "stopped"
+
+    def _answer(self, conn: socket.socket) -> bool:
+        _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        if uid != os.getuid():
+            return False
+        conn.settimeout(10)
+        try:
+            message = json.loads(_read_all(conn, MAX_REQUEST))
+        except ValueError:
+            message = None
+        except OSError:
+            return False
+        op = message.get("op") if isinstance(message, dict) else None
+        try:
+            if op not in self._OPS:
+                raise _invalid()
+            reply = self._OPS[op](self, message)
+        except ZenError as error:
+            reply = {"ok": False, "reason": error.reason, "error": error.message}
+        except bidi.BiDiError as error:
+            reply = _bidi_failure(error.code)
+        except TimeoutError:
+            reply = {"ok": False, "reason": "timeout", "error": "The browser didn't answer in time."}
+        except (bidi.ProtocolError, ConnectionError):
+            reply = {"ok": False, "reason": "browser_gone", "error": "The browser connection broke."}
+        except OSError:
+            reply = {"ok": False, "reason": "write_failed", "error": "Couldn't write to the run directory."}
+        except Exception:
+            reply = {"ok": False, "reason": "internal_error", "error": "Unexpected error."}
+        try:
+            conn.sendall(json.dumps(reply, ensure_ascii=True).encode())
+        except OSError:
+            pass
+        return op == "stop"
+
+    # Browser helpers ------------------------------------------------------------------------
+
+    def _top_level(self, *, timeout: float = 30.0) -> list[dict]:
+        tree = self.session.command("browsingContext.getTree", {"maxDepth": 0}, timeout=timeout)
+        return [node for node in tree.get("contexts", []) if isinstance(node, dict) and isinstance(node.get("context"), str)]
+
+    def _resolve(self, request: Mapping[str, object]) -> tuple[str, str]:
+        """The request's top-level context (default: the last one opened) and its full address."""
+        requested = request.get("context")
+        tops = self._top_level()
+        urls = {node["context"]: node.get("url") if isinstance(node.get("url"), str) else "" for node in tops}
+        if requested is not None:
+            if requested not in urls:
+                raise ZenError("no_such_context", "No open top-level page has that context id. Run `contexts`.")
+            return requested, urls[requested]
+        if self.context not in urls:
+            if not tops:
+                raise ZenError("no_context", "No page is open.")
+            self.context = tops[0]["context"]
+        return self.context, urls[self.context]
+
+    def _call(self, context: str, source: str, *arguments: object, timeout: float = 30.0) -> object:
+        result = self.session.command("script.callFunction", {
+            "functionDeclaration": source, "awaitPromise": True,
+            "target": {"context": context, "sandbox": SANDBOX},
+            "arguments": [bidi.local_value(argument) for argument in arguments], "resultOwnership": "none",
+        }, timeout=timeout)
+        if result.get("type") != "success":
+            raise ZenError("script_failed", "The script call in the page failed.")
+        found = bidi.remote_value(result.get("result"))
+        if found == _INVALID_SELECTOR:
+            raise ZenError("invalid_selector", "That isn't a valid CSS selector.")
+        return found
+
+    # Operations: each takes the decoded request and returns the reply ------------------------
+
+    def _op_stop(self, request: dict) -> dict:
+        return {"ok": True, "stopped": True}
+
+    def _op_status(self, request: dict) -> dict:
+        return {"ok": True, "context": self.context, "age_seconds": round(time.monotonic() - self.started),
+                "run_dir_bytes": _tree_size(self.run_dir), "cap_bytes": self.cap,
+                "state_bytes": _tree_size(self.state), "state_cap_bytes": STATE_CAP}
+
+    def _op_contexts(self, request: dict) -> dict:
+        return {"ok": True, "contexts": [
+            {"context": node["context"], "url": redact_url(node.get("url")), "popup": bool(node.get("originalOpener")),
+             "default": node["context"] == self.context}
+            for node in self._top_level()
+        ]}
+
+    def _op_open(self, request: dict) -> dict:
+        target = request.get("url")
+        if not allowed_navigation(target):
+            raise ZenError("url_not_allowed", "Only http, https and about:blank addresses can be opened.")
+        context, _ = self._resolve(request)
+        self.context = context
+        result = self.session.command("browsingContext.navigate",
+                                      {"context": context, "url": target, "wait": "complete"}, timeout=60)
+        return {"ok": True, "context": context, "url": redact_url(result.get("url"))}
+
+    def _op_page(self, request: dict) -> dict:
+        # Internal, for `fill`: the full address goes to the client process, which never prints it.
+        context, url = self._resolve(request)
+        return {"ok": True, "context": context, "url": url}
+
+    def _op_text(self, request: dict) -> dict:
+        context, url = self._resolve(request)
+        selector = _selector(request, required=False)
+        max_chars = request.get("max_chars", MAX_CHARS[1])
+        if type(max_chars) is not int or not MAX_CHARS[0] <= max_chars <= MAX_CHARS[2]:
+            raise _invalid()
+        found = self._call(context, _TEXT, selector, max_chars)
+        if not isinstance(found, dict):
+            raise ZenError("not_found", "No element matches that selector.")
+        return {"ok": True, "context": context, "url": redact_url(url), **found}
+
+    def _op_inputs(self, request: dict) -> dict:
+        context, url = self._resolve(request)
+        found = self._call(context, _INPUTS, MAX_CONTROLS)
+        controls = found.get("controls") if isinstance(found, dict) else None
+        if not isinstance(controls, list):
+            raise ZenError("script_failed", "The page's controls couldn't be listed.")
+        for control in controls:
+            if isinstance(control, dict) and control.get("action"):
+                control["action"] = redact_url(control["action"])
+        return {"ok": True, "context": context, "url": redact_url(url), "controls": controls,
+                "truncated": found.get("total", 0) > len(controls)}
+
+    def _op_click(self, request: dict) -> dict:
+        context, _ = self._resolve(request)
+        target = self._call(context, _CLICK_TARGET, _selector(request))
+        if not isinstance(target, dict) or "node" not in target:
+            raise ZenError("not_found" if target == 0 else "not_unique", "The selector must match exactly one element.")
+        origin = {"type": "element", "element": {"sharedId": target["node"]}}
+        try:
+            self.session.command("input.performActions", {"context": context, "actions": [{
+                "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
+                "actions": [{"type": "pointerMove", "x": 0, "y": 0, "origin": origin},
+                            {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}],
+            }]})
+        finally:
+            self.session.command("input.releaseActions", {"context": context})
+        return {"ok": True, "context": context}
+
+    def _op_type(self, request: dict) -> dict:
+        context, _ = self._resolve(request)
+        text = request.get("text")
+        if not isinstance(text, str):
+            raise _invalid()
+        outcome = self._call(context, _TYPE, _selector(request), text)
+        if outcome == "not_a_text_field":
+            raise ZenError("not_a_text_field", "That element isn't a text input or text area.")
+        if outcome != "typed":
+            raise ZenError("not_found" if outcome == "count:0" else "not_unique",
+                           "The selector must match exactly one element.")
+        return {"ok": True, "context": context}
+
+    def _op_wait(self, request: dict) -> dict:
+        context, _ = self._resolve(request)
+        selector, prefix = _selector(request, required=False), request.get("url_prefix")
+        timeout = request.get("timeout", 10.0)
+        if (
+            (selector is None) == (prefix is None) or (prefix is not None and not isinstance(prefix, str))
+            or type(timeout) not in (int, float) or not 0 < timeout <= MAX_WAIT
+        ):
+            raise _invalid()
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                tops = {node["context"]: node.get("url", "") for node in self._top_level(timeout=5)}
+                if context not in tops:
+                    raise ZenError("no_such_context", "The page closed while waiting.")
+                url = tops[context]
+                if prefix is not None and isinstance(url, str) and url.startswith(prefix):
+                    return {"ok": True, "context": context, "url": redact_url(url)}
+                if selector is not None and self._call(context, _COUNT, selector, timeout=5):
+                    return {"ok": True, "context": context, "url": redact_url(url)}
+            except ZenError as error:
+                if error.reason != "script_failed":
+                    raise
+            except (bidi.BiDiError, TimeoutError):
+                pass  # a page between documents has no realm to run in: keep waiting
+            if time.monotonic() >= deadline:
+                raise ZenError("timeout", "The wait timed out.")
+            time.sleep(0.25)
+
+    def _op_screenshot(self, request: dict) -> dict:
+        context, _ = self._resolve(request)
+        shot = self.session.command("browsingContext.captureScreenshot", {"context": context}, timeout=60)
+        try:
+            data = base64.b64decode(shot.get("data", ""), validate=True)
+        except (binascii.Error, ValueError, TypeError):
+            raise ZenError("script_failed", "The screenshot couldn't be read.") from None
+        folder = self.run_dir / "screenshots"
+        os.makedirs(folder, 0o700, exist_ok=True)
+        self.shots += 1
+        path = folder / f"shot-{self.shots:03d}.png"
+        _write_private(path, data)
+        return {"ok": True, "context": context, "path": str(path)}
+
+    def _op_fill(self, request: dict) -> dict:
+        context, _ = self._resolve(request)
+        arguments = request.get("arguments")
+        names = {"origin", "url", "selectors", "username", "password"}
+        if (
+            not isinstance(arguments, dict) or set(arguments) != names
+            or not all(isinstance(arguments[name], str) for name in names - {"selectors"})
+            or not isinstance(arguments["selectors"], list) or len(arguments["selectors"]) != 4
+            or not all(isinstance(selector, str) for selector in arguments["selectors"])
+        ):
+            raise _invalid()
+        filled = self._call(context, _vault().FILL_LOGIN_FORM, arguments)
+        return {"ok": True, "filled": filled is True}
+
+    _OPS: dict[str, Callable[[_Supervisor, dict], dict]] = {
+        "stop": _op_stop, "status": _op_status, "contexts": _op_contexts, "open": _op_open, "page": _op_page,
+        "text": _op_text, "inputs": _op_inputs, "click": _op_click, "type": _op_type, "wait": _op_wait,
+        "screenshot": _op_screenshot, "fill": _op_fill,
+    }
+
+
+def _selector(request: Mapping[str, object], *, required: bool = True) -> str | None:
+    selector = request.get("selector")
+    if selector is None and not required:
+        return None
+    if not isinstance(selector, str) or not selector:
+        raise _invalid()
+    return selector
+
+
+def _vault():
+    """The password manager's helper module, loaded only by the commands that sign in."""
+    scripts = str(SCRIPTS.parents[1] / "vaultwarden" / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import vw
+    return vw
+
+
+def _bidi_failure(code: str) -> dict:
+    reasons = {
+        "no such frame": ("no_such_context", "That page is gone."),
+        "no such element": ("not_found", "The element is gone."),
+        "move target out of bounds": ("not_clickable", "The element isn't visible on the page."),
+        "unknown error": ("browser_error", "The browser couldn't do that (a download, a blocked page, or an error)."),
+    }
+    reason, message = reasons.get(code, ("browser_error", "The browser refused that command."))
+    return {"ok": False, "reason": reason, "error": message}
+
+
+def _read_all(conn: socket.socket, limit: int) -> bytes:
+    chunks, size = [], 0
+    while True:
+        chunk = conn.recv(65536)
+        if not chunk:
+            return b"".join(chunks)
+        size += len(chunk)
+        if size > limit:
+            raise ValueError("too large")
+        chunks.append(chunk)
+
+
+def _daemon_main() -> int:
+    """Supervisor entry: config JSON on stdin, one readiness line on stdout, then serve until stopped."""
+    harden_process()
+    ready = os.fdopen(os.dup(1), "w")
+    supervisor = None
+    reason = "crashed"
+
+    def on_signal(signum, frame):
+        # Raise once: a second signal must not interrupt the cleanup this one starts.
+        signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        raise _Stop
+
+    for sig in _STOP_SIGNALS:
+        signal.signal(sig, on_signal)
+    try:
+        config = json.loads(sys.stdin.read(MAX_REQUEST))
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+        os.close(devnull)
+        supervisor = _Supervisor(config)
+        try:
+            ready.write(json.dumps(supervisor.launch(), ensure_ascii=True) + "\n")
+        except ZenError as error:
+            reason = "start_failed"
+            ready.write(json.dumps({"ok": False, "reason": error.reason, "error": error.message}) + "\n")
+            return 1
+        ready.close()
+        reason = supervisor.serve()
+        return 0
+    except _Stop:
+        reason = "signal"
+        return 0
+    except Exception:
+        if not ready.closed:
+            reason = "start_failed"
+            ready.write(json.dumps({"ok": False, "reason": "start_failed", "error": "The browser didn't start."}) + "\n")
+        return 1
+    finally:
+        # No second signal may interrupt the cleanup.
+        signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        if not ready.closed:
+            ready.close()
+        if supervisor is not None:
+            supervisor.cleanup(reason)
+
+
+# --- Client -----------------------------------------------------------------------------------
+
+
+def _session_state(run_dir: Path) -> str:
+    try:
+        info = json.loads((run_dir / "session.json").read_text()[:65536])
+    except (OSError, ValueError):
+        raise ZenError("no_session", "No browser session runs in that directory. Run `start` first.") from None
+    if not isinstance(info, dict):
+        raise ZenError("no_session", "No browser session runs in that directory. Run `start` first.")
+    if "stopped" in info:
+        stopped = info["stopped"] if info["stopped"] in _STOP_REASONS else "stopped"
+        raise ZenError("session_stopped", f"The session in that directory has ended ({stopped}). Start a new one.")
+    if not isinstance(info.get("state"), str):
+        raise ZenError("no_session", "No browser session runs in that directory. Run `start` first.")
+    return info["state"]
+
+
+def request(run_dir: Path, payload: Mapping[str, object], *, timeout: float = 90.0) -> dict:
+    """Send one request to the run's supervisor and return its JSON reply."""
+    state = _session_state(run_dir)
+    try:
+        directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise ZenError("no_session", "The session's state is gone. Start a new one.") from None
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ZenError("unsafe_state_dir", "The session's state directory isn't private.")
+        message = json.dumps(payload).encode()
+        if len(message) > MAX_REQUEST:
+            raise ZenError("invalid_arguments", "The request is too large.")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            try:
+                # Through the directory's descriptor, so long temporary paths fit the socket address.
+                conn.connect(f"/proc/self/fd/{directory}/control.sock")
+                conn.sendall(message)
+                conn.shutdown(socket.SHUT_WR)
+                data = _read_all(conn, MAX_REPLY)
+            except (FileNotFoundError, ConnectionRefusedError):
+                raise ZenError("no_session", "The session's supervisor isn't running. Start a new one.") from None
+            except socket.timeout:
+                raise ZenError("timeout", "The browser didn't answer in time.") from None
+    finally:
+        os.close(directory)
+    try:
+        reply = json.loads(data)
+    except ValueError:
+        raise ZenError("browser_gone", "The session ended while answering.") from None
+    if not isinstance(reply, dict):
+        raise ZenError("browser_gone", "The session ended while answering.")
+    if reply.get("ok") is not True:
+        raise ZenError(str(reply.get("reason", "browser_error")), str(reply.get("error", "The command failed.")))
+    return reply
+
+
+def _prepare_run_dir(path: Path) -> Path:
+    path = Path(os.path.abspath(path))
+    try:
+        os.mkdir(path, 0o700)
+        return path
+    except FileExistsError:
+        pass
+    except OSError:
+        raise ZenError("run_dir_unusable", "The run directory's parent must exist and be writable.") from None
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise ZenError("run_dir_unusable", "The run directory must be a directory of this user, not a link.")
+    if any(path.iterdir()):
+        raise ZenError("run_dir_not_empty", "Name a new or empty run directory for each session.")
+    os.chmod(path, 0o700)
+    return path
+
+
+def _daemon_command() -> list[str]:
+    return [sys.executable, "-I", "-B", os.path.abspath(__file__), "_serve"]
+
+
+def start_session(
+    run_dir: Path, *, domains: Iterable[str] = (), source_profile: Path | None = None, cap_mb: int = CAP_MB[1],
+    idle_seconds: float = IDLE_MINUTES[1] * 60, max_seconds: float = MAX_MINUTES[1] * 60,
+    zen_binary: Path = ZEN_BINARY, environ: Mapping[str, str] = os.environ,
+) -> dict:
+    """Start a session's supervisor in the background and return its readiness report."""
+    kept = sorted({validate_domain(domain) for domain in domains})
+    run_dir = _prepare_run_dir(run_dir)
+    source = None
+    if kept:
+        source = Path(os.path.abspath(source_profile)) if source_profile else default_profile(environ)
+    config = {"run_dir": str(run_dir), "domains": kept, "source_profile": str(source) if source else None,
+              "cap_bytes": cap_mb * MiB, "idle_seconds": idle_seconds, "max_seconds": max_seconds,
+              "zen_binary": str(zen_binary)}
+    proc = subprocess.Popen(_daemon_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, cwd="/")
+    proc.stdin.write(json.dumps(config).encode())
+    proc.stdin.close()
+    readable, _, _ = select.select([proc.stdout], [], [], START_TIMEOUT)
+    line = proc.stdout.readline(MAX_REQUEST) if readable else b""
+    proc.stdout.close()
+    try:
+        reply = json.loads(line)
+    except ValueError:
+        reply = None
+    if not isinstance(reply, dict):
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        raise ZenError("start_failed", "The browser didn't start. See zen.log in the run directory.")
+    if reply.get("ok") is not True:
+        raise ZenError(str(reply.get("reason", "start_failed")), str(reply.get("error", "The browser didn't start.")))
+    return reply
+
+
+def fill(run_dir: Path, item_id: str, selectors: tuple[str, str, str, str], *, context: str | None = None,
+         environ: Mapping[str, str] = os.environ) -> dict:
+    """Fill and submit the page's login form from one vault item, through vw's checks.
+
+    The vault is read in this process, which keeps the caller's environment and terminal as
+    ``rbw-agent`` expects; the values go only to the supervisor's socket, never to output.
+    """
+    harden_process()
+    vw = _vault()
+    page = request(run_dir, {"op": "page", "context": context})
+
+    def evaluate(source: str, arguments: dict[str, object]) -> bool:
+        if source is not vw.FILL_LOGIN_FORM:
+            raise vw.VaultError("invalid_arguments", "Invalid arguments.")
+        try:
+            reply = request(run_dir, {"op": "fill", "context": page["context"], "arguments": arguments})
+        except ZenError as error:
+            # Keep the supervisor's own reason: after a timeout the form may already be submitted.
+            raise vw.VaultError(error.reason, error.message) from None
+        return reply.get("filled") is True
+
+    try:
+        return vw.fill_login(item_id, page["url"], selectors, evaluate=evaluate, environ=environ)
+    except vw.VaultError as error:
+        raise ZenError(error.reason, error.message) from None
+
+
+# --- Command line -----------------------------------------------------------------------------
+
+
+class _SilentArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that raises ZenError without printing raw arguments."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        kwargs["allow_abbrev"] = False
+        kwargs["exit_on_error"] = False
+        super().__init__(*args, **kwargs)
+
+    def error(self, message: str) -> NoReturn:
+        raise _invalid() from None
+
+
+def _bounded(kind: type, low: float, high: float) -> Callable[[str], object]:
+    def parse(text: str) -> object:
+        value = kind(text)
+        if not low <= value <= high:
+            raise ValueError
+        return value
+    return parse
+
+
+def _build_parser() -> _SilentArgumentParser:
+    parser = _SilentArgumentParser(prog="zen.py", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_SilentArgumentParser)
+
+    def command(name: str, help_text: str, *, context: bool = True) -> argparse.ArgumentParser:
+        sub = commands.add_parser(name, help=help_text)
+        sub.add_argument("--run-dir", required=True, help="The session's run directory, as given to start.")
+        if context:
+            sub.add_argument("--context", type=_context_id, help="A page's context id from `contexts` (default: the last opened).")
+        return sub
+
+    start = command("start", "Start a private headless Zen in a new or empty run directory.", context=False)
+    start.add_argument("--domain", action="append", default=[],
+                       help="Copy the user's cookies for this registrable domain and its subdomains. Repeatable.")
+    start.add_argument("--source-profile", help="Zen profile to copy cookies from (default: Zen's default profile).")
+    start.add_argument("--cap-mb", type=_bounded(int, CAP_MB[0], CAP_MB[2]), default=CAP_MB[1],
+                       help=f"Stop the session once the run directory passes this size (default {CAP_MB[1]}).")
+    start.add_argument("--idle-minutes", type=_bounded(int, IDLE_MINUTES[0], IDLE_MINUTES[2]), default=IDLE_MINUTES[1],
+                       help=f"Stop after this long without a command (default {IDLE_MINUTES[1]}).")
+    start.add_argument("--max-minutes", type=_bounded(int, MAX_MINUTES[0], MAX_MINUTES[2]), default=MAX_MINUTES[1],
+                       help=f"Stop after this long in all (default {MAX_MINUTES[1]}).")
+    command("stop", "Stop the session and delete its profile.", context=False)
+    command("status", "Report the session's age and size.", context=False)
+    command("contexts", "List open pages, popups included, with their context ids.", context=False)
+    opening = command("open", "Open an http(s) address (or about:blank) and wait for it to load.")
+    opening.add_argument("url")
+    text = command("text", "Print the page's visible text, or one element's.")
+    text.add_argument("--selector")
+    text.add_argument("--max-chars", type=_bounded(int, MAX_CHARS[0], MAX_CHARS[2]), default=MAX_CHARS[1])
+    command("inputs", "List forms, inputs and buttons with selectors, without their values.")
+    clicking = command("click", "Click the one element matching a CSS selector, as a user would.")
+    clicking.add_argument("selector")
+    typing = command("type", "Set a text field's value. Not for secrets: use fill for logins.")
+    typing.add_argument("selector")
+    typing.add_argument("text")
+    waiting = command("wait", "Wait until an element exists or the address starts with a prefix.")
+    target = waiting.add_mutually_exclusive_group(required=True)
+    target.add_argument("--selector")
+    target.add_argument("--url-prefix")
+    waiting.add_argument("--timeout", type=_bounded(float, 0.1, MAX_WAIT), default=10.0)
+    command("screenshot", "Save a PNG of the page under the run directory's screenshots/.")
+    filling = command("fill", "Fill and submit a login form from a vault item; prints no values.")
+    filling.add_argument("item", help="The item's id from `vw.py list`.")
+    filling.add_argument("--form", required=True)
+    filling.add_argument("--user-selector", required=True)
+    filling.add_argument("--password-selector", required=True)
+    filling.add_argument("--submit", required=True)
+    return parser
+
+
+def _context_id(text: str) -> str:
+    if not _CONTEXT_ID.fullmatch(text):
+        raise ValueError
+    return text
+
+
+def _run(args: argparse.Namespace) -> dict:
+    run_dir = Path(args.run_dir)
+    if args.command == "start":
+        return start_session(run_dir, domains=args.domain, source_profile=args.source_profile, cap_mb=args.cap_mb,
+                             idle_seconds=args.idle_minutes * 60, max_seconds=args.max_minutes * 60)
+    if args.command == "fill":
+        return fill(run_dir, args.item, (args.form, args.user_selector, args.password_selector, args.submit),
+                    context=args.context)
+    if args.command == "open" and not allowed_navigation(args.url):
+        raise ZenError("url_not_allowed", "Only http, https and about:blank addresses can be opened.")
+    payload: dict[str, object] = {"op": args.command}
+    for name in ("context", "url", "selector", "text", "url_prefix", "timeout", "max_chars"):
+        if getattr(args, name, None) is not None:
+            payload[name] = getattr(args, name)
+    timeout = (args.timeout + 30) if args.command == "wait" else 90.0
+    reply = request(run_dir, payload, timeout=timeout)
+    if args.command == "stop":
+        reply["profile_deleted"] = _wait_until_stopped(run_dir)
+    return reply
+
+
+def _wait_until_stopped(run_dir: Path, timeout: float = 20.0) -> bool:
+    """Wait for the supervisor to finish its cleanup, which it records in session.json last."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            _session_state(run_dir)
+        except ZenError as error:
+            if error.reason == "session_stopped":
+                return True
+        time.sleep(0.1)
+    return False
+
+
+def _report(reason: str, message: str) -> int:
+    print(json.dumps({"ok": False, "reason": reason, "error": message}, ensure_ascii=True))
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point: one JSON object on stdout, nothing on stderr."""
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ["_serve"]:
+        return _daemon_main()
+    try:
+        payload = _run(_build_parser().parse_args(argv))
+    except argparse.ArgumentError:
+        return _report("invalid_arguments", "Invalid arguments.")
+    except ZenError as error:
+        return _report(error.reason, error.message)
+    except SystemExit as exc:
+        if exc.code == 0:
+            return 0
+        return _report("invalid_arguments", "Invalid arguments.")
+    except Exception:
+        return _report("internal_error", "Unexpected error.")
+    print(json.dumps(payload, ensure_ascii=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

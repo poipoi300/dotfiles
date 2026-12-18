@@ -1,0 +1,541 @@
+"""Offline tests for the scripted Zen helper: no browser, synthetic profiles and sockets only."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+SCRIPTS = Path(os.path.abspath(__file__)).parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import bidi
+import zen
+
+# Close to Firefox's moz_cookies table; the copy reads the schema from the source, whatever it is.
+COOKIE_SCHEMA = """CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '',
+name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, lastAccessed INTEGER, creationTime INTEGER,
+isSecure INTEGER, isHttpOnly INTEGER, inBrowserElement INTEGER DEFAULT 0, sameSite INTEGER DEFAULT 0,
+schemeMap INTEGER DEFAULT 0, isPartitionedAttributeSet INTEGER DEFAULT 0,
+CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes))"""
+COOKIES = {
+    ".example.test": "kept-dot-domain-value",
+    "example.test": "kept-host-value",
+    "www.example.test": "kept-subdomain-value",
+    "evilexample.test": "dropped-lookalike-value",
+    "example.test.evil.test": "dropped-suffix-value",
+    ".bank.test": "dropped-bank-value",
+}
+
+
+def _cookie_db(path: Path, cookies=COOKIES, *, wal=False) -> sqlite3.Connection:
+    connection = sqlite3.connect(path)
+    if wal:
+        connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute(COOKIE_SCHEMA)
+    connection.execute("CREATE INDEX moz_basedomain ON moz_cookies (host)")
+    connection.execute("PRAGMA user_version = 16")
+    connection.executemany(
+        "INSERT INTO moz_cookies (name, value, host, path, expiry, isSecure, isHttpOnly) VALUES (?, ?, ?, '/', 0, 1, 1)",
+        [(f"c{index}", value, host) for index, (host, value) in enumerate(cookies.items())],
+    )
+    connection.commit()
+    return connection
+
+
+class DomainTests(unittest.TestCase):
+    def test_domains_are_multi_label_host_names(self):
+        for text, expected in (("example.test", "example.test"), ("Sub.Example.TEST.", "sub.example.test"),
+                               ("app.localhost", "app.localhost"), ("xn--bcher-kva.example", "xn--bcher-kva.example")):
+            with self.subTest(text=text):
+                self.assertEqual(zen.validate_domain(text), expected)
+        for text in ("", "com", "localhost", "127.0.0.1", "[::1]", "::1", "a..test", "-a.test", "a-.test",
+                     "exa mple.test", "*.example.test", ".example.test", "example.test/path", "user@example.test",
+                     "co.uk", "com.au", "github.io", "x" * 64 + ".test", "a." * 128 + "test", "bücher.example"):
+            with self.subTest(text=text):
+                with self.assertRaises(zen.ZenError) as caught:
+                    zen.validate_domain(text)
+                self.assertEqual(caught.exception.reason, "invalid_domain")
+
+    def test_hosts_match_on_label_boundaries(self):
+        domains = ["example.test"]
+        for host in (".example.test", "example.test", "www.example.test", ".a.b.example.test", "EXAMPLE.TEST"):
+            with self.subTest(host=host):
+                self.assertTrue(zen.host_in_domains(host, domains))
+        for host in ("evilexample.test", "example.test.evil.test", "", ".", "test", None, 3):
+            with self.subTest(host=host):
+                self.assertFalse(zen.host_in_domains(host, domains))
+        self.assertFalse(zen.host_in_domains("example.test", []))
+
+
+class CookieCopyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_copies_only_the_named_domains_and_leaves_no_trace_of_others(self):
+        source = self.root / "source.sqlite"
+        _cookie_db(source).close()
+        before = hashlib.sha256(source.read_bytes()).hexdigest()
+        source.chmod(0o400)
+        dest = self.root / "profile" / "cookies.sqlite"
+        dest.parent.mkdir()
+        self.assertEqual(zen.copy_cookies(source, dest, ["example.test"]), 3)
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), before)
+        copied = sqlite3.connect(dest)
+        self.assertEqual(sorted(value for (value,) in copied.execute("SELECT value FROM moz_cookies")),
+                         ["kept-dot-domain-value", "kept-host-value", "kept-subdomain-value"])
+        self.assertEqual(copied.execute("PRAGMA user_version").fetchone()[0], 16)
+        self.assertIn("moz_basedomain", [name for (name,) in copied.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'")])
+        copied.close()
+        written = b"".join(path.read_bytes() for path in dest.parent.iterdir())
+        for host, value in COOKIES.items():
+            if value.startswith("dropped"):
+                self.assertNotIn(value.encode(), written, host)
+        self.assertEqual(oct(dest.stat().st_mode & 0o777), oct(0o600))
+
+    def test_no_domains_copies_no_cookies(self):
+        source = self.root / "source.sqlite"
+        _cookie_db(source).close()
+        dest = self.root / "cookies.sqlite"
+        self.assertEqual(zen.copy_cookies(source, dest, []), 0)
+        self.assertNotIn(b"kept-host-value", dest.read_bytes())
+
+    def test_reads_committed_rows_still_in_the_write_ahead_log(self):
+        source = self.root / "source.sqlite"
+        writer = _cookie_db(source, {}, wal=True)
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.execute("INSERT INTO moz_cookies (name, value, host, path) VALUES ('w', 'wal-value', 'example.test', '/')")
+        writer.commit()
+        try:
+            dest = self.root / "cookies.sqlite"
+            self.assertEqual(zen.copy_cookies(source, dest, ["example.test"]), 1)
+        finally:
+            writer.close()
+
+    def test_reads_a_database_another_process_holds_exclusively(self):
+        # A running Zen keeps cookies.sqlite in exclusive locking mode; SQLite readers can't open it.
+        source = self.root / "source.sqlite"
+        holder = _cookie_db(source, wal=True)
+        holder.execute("PRAGMA locking_mode = EXCLUSIVE")
+        holder.execute("INSERT INTO moz_cookies (name, value, host, path) VALUES ('x', 'held-value', 'example.test', '/')")
+        holder.commit()
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=0.1).execute(
+                    "SELECT count(*) FROM moz_cookies").fetchone()
+            dest = self.root / "cookies.sqlite"
+            self.assertEqual(zen.copy_cookies(source, dest, ["example.test"]), 4)
+        finally:
+            holder.close()
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()),
+                         ["cookies.sqlite", "source.sqlite"])
+
+    def test_missing_damaged_or_changing_sources_fail_closed(self):
+        damaged = self.root / "damaged.sqlite"
+        damaged.write_bytes(b"SQLite format 3\0" + b"\xff" * 4000)
+        for path in (self.root / "missing.sqlite", damaged):
+            with self.subTest(path=path.name):
+                dest = self.root / f"{path.stem}-copy.sqlite"
+                with self.assertRaises(zen.ZenError) as caught:
+                    zen.copy_cookies(path, dest, ["example.test"])
+                self.assertEqual(caught.exception.reason, "cookies_unreadable")
+                self.assertFalse(dest.exists())
+        source = self.root / "busy.sqlite"
+        _cookie_db(source).close()
+        with mock.patch.object(zen, "_snapshot", return_value=False), mock.patch.object(zen.time, "sleep"):
+            with self.assertRaises(zen.ZenError) as caught:
+                zen.copy_cookies(source, self.root / "busy-copy.sqlite", ["example.test"])
+        self.assertEqual(caught.exception.reason, "cookies_unreadable")
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["busy.sqlite", "damaged.sqlite"])
+
+
+class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.env = {"HOME": str(self.home)}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_ini(self, root: Path, text: str) -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "profiles.ini").write_text(text)
+
+    def test_install_default_wins_then_the_default_profile(self):
+        root = self.home / ".zen"
+        self.write_ini(root, "[Profile1]\nName=other\nIsRelative=1\nPath=b.other\nDefault=1\n\n"
+                             "[Profile0]\nName=main\nIsRelative=1\nPath=a.main\n\n"
+                             "[InstallABC]\nDefault=a.main\nLocked=1\n")
+        self.assertEqual(zen.default_profile(self.env), root / "a.main")
+        self.write_ini(root, "[Profile0]\nName=main\nIsRelative=1\nPath=a.main\n\n"
+                             "[Profile1]\nName=other\nIsRelative=0\nPath=/elsewhere/b\nDefault=1\n")
+        self.assertEqual(zen.default_profile(self.env), Path("/elsewhere/b"))
+
+    def test_several_installations_need_an_explicit_profile(self):
+        self.write_ini(self.home / ".zen", "[Profile0]\nIsRelative=1\nPath=a\n\n[Profile1]\nIsRelative=1\nPath=b\n\n"
+                                           "[InstallAAA]\nDefault=a\n\n[InstallBBB]\nDefault=b\n")
+        with self.assertRaises(zen.ZenError) as caught:
+            zen.default_profile(self.env)
+        self.assertEqual(caught.exception.reason, "no_profile")
+
+    def test_xdg_location_is_preferred_and_missing_ini_is_an_error(self):
+        with self.assertRaises(zen.ZenError) as caught:
+            zen.default_profile(self.env)
+        self.assertEqual(caught.exception.reason, "no_profile")
+        self.write_ini(self.home / ".zen", "[Profile0]\nIsRelative=1\nPath=old\nDefault=1\n")
+        config = self.home / "config"
+        self.write_ini(config / "zen", "[Profile0]\nIsRelative=1\nPath=new\nDefault=1\n")
+        self.assertEqual(zen.default_profile({**self.env, "XDG_CONFIG_HOME": str(config)}), config / "zen" / "new")
+        self.write_ini(self.home / ".zen", "[Profile0]\nIsRelative=1\nPath=../escape\nDefault=1\n")
+        with self.assertRaises(zen.ZenError) as caught:
+            zen.default_profile(self.env)
+        self.assertEqual(caught.exception.reason, "no_profile")
+
+
+class LaunchSettingsTests(unittest.TestCase):
+    def test_browser_environment_is_built_from_an_allowlist(self):
+        state = Path("/scratch/state")
+        user = {
+            "PATH": "/usr/bin", "LANG": "fr_CA.UTF-8", "LC_TIME": "C", "TZ": "America/Toronto",
+            "HOME": "/home/someone", "DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-1",
+            "XDG_RUNTIME_DIR": "/run/user/1000", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+            "MOZ_LOG": "cookie:5", "MOZ_LOG_FILE": "/tmp/log", "SSLKEYLOGFILE": "/tmp/keys", "LD_PRELOAD": "x.so",
+            "PULSE_SERVER": "unix:/run/user/1000/pulse/native", "MOZ_DISABLE_CONTENT_SANDBOX": "1",
+            "NSPR_LOG_MODULES": "all:5", "XDG_CONFIG_HOME": "/home/someone/.config",
+        }
+        env = zen.browser_environment(state, user)
+        for name in ("DISPLAY", "WAYLAND_DISPLAY", "MOZ_LOG", "MOZ_LOG_FILE", "SSLKEYLOGFILE", "LD_PRELOAD",
+                     "MOZ_DISABLE_CONTENT_SANDBOX", "NSPR_LOG_MODULES"):
+            self.assertNotIn(name, env)
+        for value in env.values():
+            self.assertNotIn("/run/user/1000", value)
+            self.assertNotIn("/home/someone", value)
+        self.assertEqual(env["XDG_RUNTIME_DIR"], str(state / "runtime"))
+        self.assertEqual(env["HOME"], str(state / "home"))
+        self.assertTrue(env["XDG_CONFIG_HOME"].startswith(str(state)))
+        self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], "disabled:")
+        self.assertEqual(env["ALSA_CONFIG_PATH"], str(state / "alsa.conf"))
+        self.assertTrue(env["PULSE_SERVER"].startswith(f"unix:{state}/"))
+        self.assertEqual((env["MOZ_HEADLESS"], env["MOZ_CRASHREPORTER_DISABLE"]), ("1", "1"))
+        self.assertEqual((env["LANG"], env["LC_TIME"], env["TZ"]), ("fr_CA.UTF-8", "C", "America/Toronto"))
+
+    def test_prefs_keep_typed_values_audio_and_downloads_in_check(self):
+        downloads = Path("/scratch/run/downloads")
+        prefs = zen.user_prefs(downloads)
+        expected = {
+            "remote.active-protocols": 1, "browser.download.dir": str(downloads), "browser.download.folderList": 2,
+            "browser.download.useDownloadDir": True, "signon.rememberSignons": False,
+            "browser.formfill.enable": False, "browser.sessionstore.privacy_level": 2,
+            "browser.cache.disk.enable": False, "media.autoplay.default": 5, "media.cubeb.backend": "alsa",
+            "pdfjs.disabled": True, "permissions.default.camera": 2, "permissions.default.microphone": 2,
+            "permissions.default.geo": 2, "permissions.default.desktop-notification": 2,
+            "browser.crashReports.unsubmittedCheck.autoSubmit2": False,
+        }
+        for name, value in expected.items():
+            self.assertEqual(prefs.get(name), value, name)
+        with tempfile.TemporaryDirectory() as tmp:
+            zen.write_prefs(Path(tmp), {"a.b": "quote\"and\\slash", "c": 1, "d": False})
+            self.assertEqual((Path(tmp) / "user.js").read_text(),
+                             'user_pref("a.b", "quote\\"and\\\\slash");\nuser_pref("c", 1);\nuser_pref("d", false);\n')
+
+    def test_alsa_default_is_a_null_device(self):
+        self.assertIn("type null", zen.ALSA_CONFIG)
+        self.assertNotIn("hw", zen.ALSA_CONFIG.replace("!default", ""))
+
+
+class UrlTests(unittest.TestCase):
+    def test_printed_urls_drop_credentials_query_values_and_fragments(self):
+        cases = {
+            "https://user:pw@x.test:8443/a/b?code=abc&state=xyz#access_token=t": "https://x.test:8443/a/b?code=&state=",
+            "https://x.test/cb?token": "https://x.test/cb?token=",
+            "https://x.test/": "https://x.test/",
+            "about:blank": "about:blank",
+            "http://127.0.0.1:8080/p": "http://127.0.0.1:8080/p",
+            "data:text/html,secret": "data:",
+            "https://[": "",
+            "": "",
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(zen.redact_url(url), expected)
+
+    def test_only_web_pages_can_be_opened(self):
+        for url in ("https://x.test/a", "http://x.test", "about:blank", "HTTPS://X.TEST"):
+            self.assertTrue(zen.allowed_navigation(url), url)
+        for url in ("javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "view-source:https://x.test",
+                    "about:config", "chrome://browser/content/browser.xhtml", "moz-extension://x", "blob:https://x",
+                    "https://x.test/\n", " https://x.test", "", "ftp://x.test"):
+            self.assertFalse(zen.allowed_navigation(url), url)
+
+
+class StateDirectoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_parent_must_be_a_private_directory_of_ours(self):
+        parent = zen.state_parent(self.root)
+        self.assertEqual(parent, self.root / f"zen-agent-{os.getuid()}")
+        self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(zen.state_parent(self.root), parent)
+        parent.chmod(0o755)
+        with self.assertRaises(zen.ZenError) as caught:
+            zen.state_parent(self.root)
+        self.assertEqual(caught.exception.reason, "unsafe_state_dir")
+        parent.rmdir()
+        target = self.root / "elsewhere"
+        target.mkdir(mode=0o700)
+        parent.symlink_to(target)
+        with self.assertRaises(zen.ZenError):
+            zen.state_parent(self.root)
+
+    def test_sweep_removes_only_dead_old_sessions(self):
+        parent = zen.state_parent(self.root)
+        old = time.time() - 3600
+        names = ("zen-dead", "zen-live", "zen-young", "other", "zen-odd")
+        dead, live, young, foreign, odd = (parent / name for name in names)
+        for path in (dead, live, young, foreign, odd):
+            path.mkdir(mode=0o700)
+            (path / "profile").mkdir()
+            if path is odd:
+                (path / "lock").symlink_to(path / "profile")  # not a lock zen.py made
+            else:
+                (path / "lock").touch()
+        for path in (dead, live, foreign, odd):
+            os.utime(path, (old, old))
+        held = open(live / "lock", "rb")
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            self.assertEqual(zen.sweep(parent), 1)
+        finally:
+            held.close()
+        self.assertEqual(sorted(path.name for path in parent.iterdir()), ["other", "zen-live", "zen-odd", "zen-young"])
+
+
+@contextlib.contextmanager
+def _ws_server(behaviour):
+    """Accept one WebSocket client on loopback and run ``behaviour(conn, read_frame)``."""
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+    errors = []
+
+    def serve():
+        conn, _ = server.accept()
+        with conn:
+            try:
+                request = b""
+                while b"\r\n\r\n" not in request:
+                    request += conn.recv(4096)
+                key = next(line.split(b":", 1)[1].strip() for line in request.split(b"\r\n")
+                           if line.lower().startswith(b"sec-websocket-key"))
+                accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+                conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                             b"Sec-WebSocket-Accept: " + behaviour.get("accept", accept) + b"\r\n\r\n")
+                behaviour["run"](conn, lambda: _read_client_frame(conn))
+            except Exception as error:  # surfaced to the test below
+                errors.append(error)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield port
+    finally:
+        thread.join(5)
+        server.close()
+    if errors:
+        raise errors[0]
+
+
+def _read_client_frame(conn: socket.socket) -> tuple[int, bytes]:
+    def exact(size):
+        data = b""
+        while len(data) < size:
+            chunk = conn.recv(size - len(data))
+            if not chunk:
+                raise EOFError
+            data += chunk
+        return data
+
+    first, second = exact(2)
+    assert second & 0x80, "client frames must be masked"
+    length = second & 0x7F
+    if length == 126:
+        (length,) = struct.unpack("!H", exact(2))
+    elif length == 127:
+        (length,) = struct.unpack("!Q", exact(8))
+    mask = exact(4)
+    payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(exact(length)))
+    return first & 0x0F, payload
+
+
+def _frame(opcode: int, payload: bytes, fin: bool = True) -> bytes:
+    length = len(payload)
+    head = bytes([(0x80 if fin else 0) | opcode])
+    if length < 126:
+        return head + bytes([length]) + payload
+    if length < 65536:
+        return head + bytes([126]) + struct.pack("!H", length) + payload
+    return head + bytes([127]) + struct.pack("!Q", length) + payload
+
+
+class WebSocketTests(unittest.TestCase):
+    def test_messages_of_every_length_round_trip_and_pings_are_answered(self):
+        seen = []
+
+        def run(conn, read):
+            for _ in range(3):
+                opcode, payload = read()
+                seen.append((opcode, len(payload)))
+                conn.sendall(_frame(0x9, b"ping!"))
+                conn.sendall(_frame(0x1, payload[:3], fin=False) + _frame(0x0, payload[3:]))
+                self.assertEqual(read(), (0xA, b"ping!"))
+            self.assertEqual(read()[0], 0x8)
+
+        with _ws_server({"run": run}) as port:
+            client = bidi.WebSocket(port, "/session")
+            for size in (5, 300, 70000):
+                text = "é" * (size // 2) + "x" * (size % 2)
+                client.send_text(text)
+                self.assertEqual(client.recv_text(5), text)
+            client.close()
+        self.assertEqual([opcode for opcode, _ in seen], [1, 1, 1])
+
+    def test_a_timeout_part_way_through_a_message_loses_nothing(self):
+        release = threading.Event()
+
+        def run(conn, read):
+            first = _frame(0x1, b"first-half ", fin=False)
+            second = _frame(0x0, b"second-half")
+            conn.sendall(first + second[:3])  # the second frame's header and nothing more
+            release.wait(5)
+            conn.sendall(second[3:] + _frame(0x1, b"next"))
+            read()
+
+        with _ws_server({"run": run}) as port:
+            client = bidi.WebSocket(port, "/session")
+            with self.assertRaises(TimeoutError):
+                client.recv_text(0.2)
+            release.set()
+            self.assertEqual(client.recv_text(5), "first-half second-half")
+            self.assertEqual(client.recv_text(5), "next")
+            client.close()
+
+    def test_broken_peers_are_refused(self):
+        with self.assertRaises(bidi.ProtocolError):
+            with _ws_server({"accept": b"wrong", "run": lambda conn, read: None}) as port:
+                bidi.WebSocket(port, "/session")
+        cases = (
+            _frame(0x1, b"x")[:1] + bytes([0x81, 0, 0, 0, 0]) + b"x",  # masked server frame
+            _frame(0x0, b"orphan continuation"),
+            _frame(0x8, struct.pack("!H", 1000)),
+            bytes([0x81, 127]) + struct.pack("!Q", bidi.MAX_MESSAGE + 1),
+        )
+        for raw in cases:
+            with self.subTest(raw=raw[:12]):
+                with _ws_server({"run": lambda conn, read, raw=raw: conn.sendall(raw)}) as port:
+                    client = bidi.WebSocket(port, "/session")
+                    with self.assertRaises(bidi.ProtocolError):
+                        client.recv_text(5)
+                    client.close()
+
+    def test_bidi_commands_skip_events_and_report_only_the_error_code(self):
+        def run(conn, read):
+            for answer in ({"type": "success", "id": 1, "result": {"contexts": []}},
+                           {"type": "error", "id": 2, "error": "no such frame", "message": "dummy-secret in message"}):
+                _, payload = read()
+                self.assertEqual(json.loads(payload)["id"], answer["id"])
+                conn.sendall(_frame(0x1, json.dumps({"type": "event", "method": "log.entryAdded"}).encode()))
+                conn.sendall(_frame(0x1, json.dumps(answer).encode()))
+
+        with _ws_server({"run": run}) as port:
+            session = bidi.BiDi(bidi.WebSocket(port, "/session"))
+            self.assertEqual(session.command("browsingContext.getTree", {}), {"contexts": []})
+            with self.assertRaises(bidi.BiDiError) as caught:
+                session.command("script.callFunction", {})
+            self.assertEqual(str(caught.exception), "no such frame")
+            session.close()
+
+    def test_values_convert_both_ways(self):
+        value = {"origin": "https://x.test", "selectors": ["#a", "#b"], "n": 2, "ok": True, "none": None}
+        local = bidi.local_value(value)
+        self.assertEqual(local["type"], "object")
+        self.assertEqual(dict(local["value"])["selectors"],
+                         {"type": "array", "value": [{"type": "string", "value": "#a"}, {"type": "string", "value": "#b"}]})
+        with self.assertRaises(TypeError):
+            bidi.local_value(object())
+        remote = {"type": "object", "value": [["a", {"type": "array", "value": [{"type": "number", "value": 1}]}],
+                                              ["n", {"type": "node", "sharedId": "s-1"}], ["u", {"type": "undefined"}]]}
+        self.assertEqual(bidi.remote_value(remote), {"a": [1], "n": {"node": "s-1"}, "u": None})
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = zen.main(list(argv))
+        self.assertEqual(err.getvalue(), "")
+        return code, json.loads(out.getvalue())
+
+    def test_bad_arguments_are_never_echoed(self):
+        for argv in (("open",), ("bogus", "dummy-secret-arg"), ("text", "--run-dir", str(self.root), "--max-chars", "x"),
+                     ("start", "--run-dir", str(self.root / "r"), "--cap-mb", "1"),
+                     ("start", "--run-dir", str(self.root / "r"), "--idle-minutes", "0")):
+            with self.subTest(argv=argv):
+                code, report = self.run_cli(*argv, "--dummy-secret-flag")
+                self.assertEqual((code, report["reason"]), (1, "invalid_arguments"))
+                self.assertNotIn("dummy-secret", json.dumps(report))
+
+    def test_start_checks_domains_and_run_dir_before_launching(self):
+        with mock.patch.object(zen.subprocess, "Popen") as launched:
+            code, report = self.run_cli("start", "--run-dir", str(self.root / "r"), "--domain", "co.uk")
+            self.assertEqual((code, report["reason"]), (1, "invalid_domain"))
+            busy = self.root / "busy"
+            busy.mkdir()
+            (busy / "file").touch()
+            code, report = self.run_cli("start", "--run-dir", str(busy), "--domain", "example.test")
+            self.assertEqual((code, report["reason"]), (1, "run_dir_not_empty"))
+            code, report = self.run_cli("start", "--run-dir", str(self.root / "no" / "parent"))
+            self.assertEqual((code, report["reason"]), (1, "run_dir_unusable"))
+        launched.assert_not_called()
+
+    def test_commands_without_a_session_say_so(self):
+        for argv in (("open", "--run-dir", str(self.root), "https://x.test"), ("contexts", "--run-dir", str(self.root)),
+                     ("stop", "--run-dir", str(self.root))):
+            with self.subTest(argv=argv[0]):
+                code, report = self.run_cli(*argv)
+                self.assertEqual((code, report["reason"]), (1, "no_session"))
+        code, report = self.run_cli("open", "--run-dir", str(self.root), "javascript:alert(1)")
+        self.assertEqual((code, report["reason"]), (1, "url_not_allowed"))
+
+
+if __name__ == "__main__":
+    unittest.main()
