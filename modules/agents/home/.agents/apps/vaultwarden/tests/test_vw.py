@@ -1,12 +1,16 @@
-"""Unit tests for the non-secret Vaultwarden rbw lock-status helper CLI."""
+"""Unit tests for the Vaultwarden rbw helper CLI."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -88,6 +92,462 @@ class VaultwardenHelperTests(unittest.TestCase):
                 self.assertEqual(proc.stderr, "")
                 self.assertNotIn(sentinel, proc.stdout)
                 self.assertEqual(json.loads(proc.stdout)["reason"], "invalid_arguments")
+
+
+EMAIL = "agent@example.test"
+SERVER = "https://vault.example.test"
+DB_NAME = "https%3A%2F%2Fvault.example.test:agent@example.test.json"
+SHOP = "0d0b1a77-0000-4000-8000-000000000001"
+MAIL = "0d0b1a77-0000-4000-8000-000000000002"
+VAULT_BY_NAME = "0d0b1a77-0000-4000-8000-000000000003"
+VAULT_BY_HOST = "0d0b1a77-0000-4000-8000-000000000004"
+GUARDED = "0d0b1a77-0000-4000-8000-000000000005"
+SECRET = "dummy-shop-password"
+MASTER = "dummy-master-password"
+KDF_ROUNDS = 1000
+
+
+def _protected_key(password: str, email: str = EMAIL, rounds: int = KDF_ROUNDS) -> str:
+    """An account key cipherstring whose MAC only verifies under ``password``, as rbw's does."""
+    key = hashlib.pbkdf2_hmac("sha256", password.encode(), email.lower().encode(), rounds, 32)
+    mac_key = hmac.new(key, b"mac\x01", hashlib.sha256).digest()
+    iv, ciphertext = b"\x01" * 16, b"\x02" * 64
+    mac = hmac.new(mac_key, iv + ciphertext, hashlib.sha256).digest()
+    return "2." + "|".join(base64.b64encode(part).decode() for part in (iv, ciphertext, mac))
+# RFC 6238 appendix B keys, base32 encoded.
+SHA1_KEY, SHA256_KEY, SHA512_KEY = (
+    base64.b32encode(key).decode().rstrip("=")
+    for key in (b"1234567890" * 2, b"1234567890" * 3 + b"12", b"1234567890" * 6 + b"1234")
+)
+# Steam Guard code for the SHA1 key at t=59; matches totp-rs and Bitwarden's 5-character alphabet.
+STEAM_AT_59 = "PV9M4"
+
+
+def _listing() -> list[dict]:
+    return [
+        {"id": SHOP.upper(), "name": "Shop", "user": "agent", "folder": None, "type": "Login",
+         "uris": ["https://www.shop.example.test/signin"]},
+        {"id": MAIL, "name": "Mail", "user": "agent", "folder": "Personal", "type": "Login",
+         "uris": ["mail.example.test"]},
+        {"id": VAULT_BY_NAME, "name": "My Vaultwarden", "user": EMAIL, "folder": None, "type": "Login", "uris": []},
+        {"id": VAULT_BY_HOST, "name": "Homelab", "user": EMAIL, "folder": None, "type": "Login",
+         "uris": ["https://admin.vault.example.test/"]},
+        {"id": GUARDED, "name": "Bank", "user": "agent", "folder": None, "type": "Login",
+         "uris": ["https://bank.example.test"]},
+    ]
+
+
+def _entry(item_id: str, name: str, uri: str) -> dict:
+    return {
+        "id": item_id, "folder": None, "name": name,
+        "data": {"username": "agent", "password": SECRET, "totp": f"otpauth://totp/Shop?secret={SHA1_KEY}&digits=8",
+                 "uris": [{"uri": uri, "match_type": None}]},
+        "fields": [{"name": "PIN", "value": "2468", "type": "hidden"}],
+        "notes": "dummy notes", "history": [],
+    }
+
+
+class FakeRbw:
+    """Answers subprocess.run calls the way rbw 1.15 does, and records them."""
+
+    def __init__(self, *, unlocked=True, get=None):
+        self.unlocked = list(unlocked) if isinstance(unlocked, (list, tuple)) else None
+        self.always = unlocked if self.unlocked is None else None
+        self.get = get
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(argv[1:])
+        if argv[1:] == ["unlocked"]:
+            ok = self.always if self.unlocked is None else self.unlocked.pop(0)
+            return subprocess.CompletedProcess(argv, 0 if ok else 1, "", "")
+        if argv[1:] == ["list", "--raw"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(_listing()), "")
+        if argv[1:3] == ["get", "--raw"]:
+            entry = self.get or _entry(argv[3], "Shop", "https://www.shop.example.test/signin")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(entry), "")
+        raise AssertionError(f"unexpected rbw call {argv}")
+
+
+class VaultReadTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.env = {"HOME": str(root), "XDG_CONFIG_HOME": str(root / "config"), "XDG_CACHE_HOME": str(root / "cache")}
+        self.write_config({"email": EMAIL, "base_url": SERVER})
+        self.write_db({SHOP: 0, MAIL: 0, VAULT_BY_NAME: 0, VAULT_BY_HOST: 0, GUARDED: 1})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_config(self, config, profile="rbw"):
+        path = Path(self.env["XDG_CONFIG_HOME"]) / profile / "config.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(config))
+
+    def write_db(self, reprompts, name=DB_NAME, profile="rbw", account=None):
+        path = Path(self.env["XDG_CACHE_HOME"]) / profile / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entries = [{"id": item_id, "master_password_reprompt": flag} for item_id, flag in reprompts.items()]
+        account = {"kdf": "0", "iterations": KDF_ROUNDS, "protected_key": _protected_key(MASTER), **(account or {})}
+        path.write_text(json.dumps({**account, "entries": entries}))
+
+    def run_with(self, fake, call):
+        with mock.patch.object(vw.shutil, "which", return_value="/usr/bin/rbw"), \
+             mock.patch.object(vw.subprocess, "run", side_effect=fake):
+            return call()
+
+    def assert_refused(self, reason, fake, call):
+        with self.assertRaises(vw.VaultError) as caught:
+            self.run_with(fake, call)
+        self.assertEqual(caught.exception.reason, reason)
+        self.assertNotIn(SECRET, caught.exception.message)
+
+    def test_list_hides_vaultwarden_by_name_and_server_host(self):
+        fake = FakeRbw()
+        result = self.run_with(fake, lambda: vw.list_items(environ=self.env))
+        self.assertEqual([item["id"] for item in result["items"]], [SHOP, MAIL, GUARDED])
+        self.assertEqual(result["excluded"], 2)
+        self.assertEqual(fake.calls, [["unlocked"], ["list", "--raw"]])
+        found = self.run_with(FakeRbw(), lambda: vw.list_items(url="https://shop.example.test/x", environ=self.env))
+        self.assertEqual([item["id"] for item in found["items"]], [SHOP])
+        found = self.run_with(FakeRbw(), lambda: vw.list_items(search="PERSONAL", environ=self.env))
+        self.assertEqual([item["id"] for item in found["items"]], [MAIL])
+
+    def test_default_server_hides_bitwarden_logins(self):
+        self.write_config({"email": EMAIL})
+        vault = vw._Vault(self.env)
+        self.assertEqual(vault.db_path.name, f"default:{EMAIL}.json")
+        self.assertTrue(vault.excluded("Login", ["https://vault.bitwarden.com/#/login"]))
+        self.assertFalse(vault.excluded("Login", ["https://notbitwarden.com"]))
+
+    def test_profile_selects_its_own_config(self):
+        self.write_config({"email": EMAIL, "base_url": "https://work.example.test"}, profile="rbw-work")
+        vault = vw._Vault({**self.env, "RBW_PROFILE": "work"})
+        self.assertTrue(vault.excluded("Login", ["work.example.test"]))
+        self.assertEqual(vault.db_path.parent.name, "rbw-work")
+
+    def test_get_reads_each_kind_of_field(self):
+        cases = {"password": SECRET, "username": "agent", "notes": "dummy notes", "PIN": "2468", "totp": "94287082"}
+        for field, expected in cases.items():
+            with self.subTest(field=field):
+                fake = FakeRbw()
+                result = self.run_with(fake, lambda field=field: vw.get_item(SHOP.upper(), field, environ=self.env, now=59))
+                self.assertEqual(result["value"], expected)
+                self.assertEqual(result["id"], SHOP)
+                self.assertEqual(fake.calls[-1], ["get", "--raw", SHOP])
+        result = self.run_with(FakeRbw(), lambda: vw.get_item(SHOP, "totp", environ=self.env, now=59))
+        self.assertEqual(result["expires_in"], 1)
+
+    def test_get_never_reads_vaultwarden_logins(self):
+        for item_id in (VAULT_BY_NAME, VAULT_BY_HOST):
+            with self.subTest(item_id=item_id):
+                fake = FakeRbw()
+                self.assert_refused("excluded", fake, lambda item_id=item_id: vw.get_item(item_id, environ=self.env))
+                self.assertNotIn("get", [call[0] for call in fake.calls])
+        # A name or URI that only shows up in the full entry still blocks the value.
+        fake = FakeRbw(get=_entry(SHOP, "Shop", "https://vault.example.test/#/login"))
+        self.assert_refused("excluded", fake, lambda: vw.get_item(SHOP, environ=self.env))
+
+    def test_get_refuses_master_password_reprompt_items_before_reading(self):
+        fake = FakeRbw()
+        self.assert_refused("reprompt_required", fake, lambda: vw.get_item(GUARDED, environ=self.env))
+        self.assertNotIn("get", [call[0] for call in fake.calls])
+
+    def test_locked_vault_is_never_read(self):
+        fake = FakeRbw(unlocked=False)
+        self.assert_refused("locked", fake, lambda: vw.list_items(environ=self.env))
+        self.assertEqual(fake.calls, [["unlocked"]])
+        # Locking between the listing and the read stops before rbw get can prompt.
+        fake = FakeRbw(unlocked=[True, False])
+        self.assert_refused("locked", fake, lambda: vw.get_item(SHOP, environ=self.env))
+        self.assertEqual(fake.calls, [["unlocked"], ["list", "--raw"], ["unlocked"]])
+
+    def test_get_rejects_wrong_ids_and_unknown_fields(self):
+        self.assert_refused("invalid_arguments", FakeRbw(), lambda: vw.get_item("Shop", environ=self.env))
+        self.assert_refused(
+            "not_found", FakeRbw(), lambda: vw.get_item("0d0b1a77-0000-4000-8000-0000000000ff", environ=self.env)
+        )
+        other = _entry(MAIL, "Mail", "mail.example.test")
+        self.assert_refused("rbw_failed", FakeRbw(get=other), lambda: vw.get_item(SHOP, environ=self.env))
+        self.assert_refused("no_such_field", FakeRbw(), lambda: vw.get_item(SHOP, "uris", environ=self.env))
+
+    def test_missing_setup_is_reported(self):
+        os.remove(Path(self.env["XDG_CONFIG_HOME"]) / "rbw" / "config.json")
+        self.assert_refused("not_configured", FakeRbw(), lambda: vw.list_items(environ=self.env))
+        self.write_config({"email": EMAIL, "base_url": SERVER})
+        os.remove(Path(self.env["XDG_CACHE_HOME"]) / "rbw" / DB_NAME)
+        self.assert_refused("not_configured", FakeRbw(), lambda: vw.get_item(SHOP, environ=self.env))
+
+    def test_totp_matches_rfc_6238_vectors(self):
+        vectors = [(59, "94287082", "46119246", "90693936"), (1111111109, "07081804", "68084774", "25091201"),
+                   (20000000000, "65353130", "77737706", "47863826")]
+        for now, sha1, sha256, sha512 in vectors:
+            with self.subTest(now=now):
+                self.assertEqual(vw.totp_code(f"otpauth://totp/x?secret={SHA1_KEY}&digits=8", now)[0], sha1)
+                self.assertEqual(vw.totp_code(
+                    f"otpauth://totp/x?secret={SHA256_KEY}&digits=8&algorithm=SHA256", now)[0], sha256)
+                self.assertEqual(vw.totp_code(
+                    f"otpauth://totp/x?secret={SHA512_KEY}&digits=8&algorithm=SHA512", now)[0], sha512)
+        self.assertEqual(vw.totp_code(SHA1_KEY.lower(), 59), ("287082", 1))
+        self.assertEqual(vw.totp_code("steam://" + SHA1_KEY, 59)[0], STEAM_AT_59)
+        for spec in ("otpauth://hotp/x?secret=" + SHA1_KEY, "not base32!", "otpauth://totp/x?secret=", "",
+                     f"otpauth://totp/x?secret={SHA1_KEY}&algorithm=MD5"):
+            with self.subTest(spec=spec), self.assertRaises(vw.VaultError):
+                vw.totp_code(spec, 59)
+
+    def test_get_refuses_the_master_password_whatever_the_item_is_called(self):
+        disguised = _entry(SHOP, "Shop", "https://www.shop.example.test/signin")
+        disguised["data"]["password"] = MASTER
+        for field in ("password", "username", "notes", "totp"):
+            with self.subTest(field=field):
+                self.assert_refused("excluded", FakeRbw(get=disguised),
+                                    lambda field=field: vw.get_item(SHOP, field, environ=self.env, now=59))
+        vault = vw._Vault(self.env)
+        self.assertTrue(vault.is_master_password(MASTER))
+        self.assertFalse(vault.is_master_password(MASTER + " "))
+
+    def test_get_refuses_every_field_of_an_item_holding_the_master_password_anywhere(self):
+        def login(**changes):
+            entry = _entry(SHOP, "Shop", "https://www.shop.example.test/signin")
+            for key, value in changes.items():
+                entry[key] = value
+            return entry
+
+        note = {"id": SHOP, "folder": None, "name": "Recovery", "data": None, "notes": None, "history": [],
+                "fields": [{"name": "password", "value": MASTER, "type": "hidden"}]}
+        identity = {**note, "data": {"title": None, "first_name": "Agent", "email": EMAIL}}
+        holders = {
+            "secure note field": note,
+            "identity field": identity,
+            "custom field": login(fields=[{"name": "Recovery", "value": MASTER, "type": "hidden"}]),
+            "trailing newline": login(fields=[{"name": "Recovery", "value": MASTER + "\n", "type": "text"}]),
+            "labelled note line": login(notes=f"Vault\nMaster password: {MASTER}\nRecovery codes follow"),
+            "assignment": login(notes=f'pw="{MASTER}",'),
+            "word in a sentence": login(notes=f"it is {MASTER} for now"),
+            "spaced passphrase": login(notes="my master is correct horse battery staple ok"),
+            "password history": login(history=[{"last_used_date": "2026-01-01T00:00:00Z", "password": MASTER}]),
+        }
+        for label, entry in holders.items():
+            master = "correct horse battery staple" if label == "spaced passphrase" else MASTER
+            self.write_db({SHOP: 0}, account={"protected_key": _protected_key(master)})
+            for field in ("password", "username", "notes", "totp"):
+                with self.subTest(holder=label, field=field):
+                    self.assert_refused("excluded", FakeRbw(get=entry),
+                                        lambda field=field: vw.get_item(SHOP, field, environ=self.env, now=59))
+        self.write_db({SHOP: 0})
+        kept = login(notes="Master password: not this one\nhint: dummy")
+        self.assertEqual(self.run_with(FakeRbw(get=kept), lambda: vw.get_item(SHOP, environ=self.env))["value"], SECRET)
+
+    def test_master_password_is_found_inside_punctuation_and_spacing(self):
+        holders = {
+            "Tr0ub4dor-sunrise": [
+                "Master password: \u201cTr0ub4dor-sunrise\u201d", "vault pw is \u2018Tr0ub4dor-sunrise\u2019",
+                "Mot de passe : \u00abTr0ub4dor-sunrise\u00bb", "Don't forget Tr0ub4dor-sunrise!",
+                "Was it Tr0ub4dor-sunrise?", "Tr0ub4dor-sunrise: vault master", "**Master:** **Tr0ub4dor-sunrise**",
+                "vault: _Tr0ub4dor-sunrise_", "\ufeffTr0ub4dor-sunrise", "pw:\u200bTr0ub4dor-sunrise",
+            ],
+            "my dog is called Rex.": ['Master: "my dog is called Rex."', "(my dog is called Rex.)"],
+            "correct  horse battery staple": ["it is correct  horse battery staple for now"],
+            "correct horse battery staple": [
+                "my master is correct horse\nbattery staple, ok", "my pw is correct\thorse battery staple ok",
+                "pw=correct horse battery staple until 2025", 'Master:"correct horse battery staple" (old)',
+                'export VAULT_PW="correct horse battery staple" # master',
+            ],
+            "!@#$%^&*()": ['master is "!@#$%^&*()" ok'],
+            "my dog is called Rex": ['((("my dog is called Rex.")))', '(((("my dog is called Rex"))))'],
+            "\U0001F431\U0001F436\U0001F42D\U0001F439\U0001F98A\U0001F43B": [
+                "\U0001F431\U0001F436\U0001F42D\U0001F439\U0001F98A\U0001F43B",
+            ],
+            "hunter\u00ad2hunter2": ["master: hunter\u00ad2hunter2 (old)"],
+            "\U0001F468\u200d\U0001F469\u200d\U0001F467\u200d\U0001F466": [
+                "family: \U0001F468\u200d\U0001F469\u200d\U0001F467\u200d\U0001F466",
+            ],
+        }
+        for master, notes in holders.items():
+            self.write_db({SHOP: 0}, account={"protected_key": _protected_key(master)})
+            for note in notes:
+                with self.subTest(note=note):
+                    entry = _entry(SHOP, "Shop", "https://www.shop.example.test/signin")
+                    entry["notes"] = note
+                    self.assert_refused("excluded", FakeRbw(get=entry), lambda entry=entry: vw.get_item(
+                        SHOP, environ=self.env))
+
+    def test_malformed_account_key_fails_closed(self):
+        def key(iv, ciphertext, mac):
+            return "2." + "|".join(base64.b64encode(part).decode() for part in (iv, ciphertext, mac))
+
+        for protected in ("2.||", key(b"\0", b"\0", b"\0"), key(b"\0" * 16, b"\0" * 16, b""),
+                          key(b"\0" * 16, b"", b"\0" * 32), key(b"\0" * 16, b"\0" * 20, b"\0" * 32)):
+            with self.subTest(protected=protected):
+                self.write_db({SHOP: 0}, account={"protected_key": protected})
+                self.assert_refused("unreadable_state", FakeRbw(), lambda: vw.get_item(SHOP, environ=self.env))
+
+    def test_browser_spellings_of_the_vault_host_are_hidden(self):
+        cases = [
+            ("https://stra\u00dfe.example.test", "https://xn--strae-oqa.example.test/"),
+            ("https://xn--strae-oqa.example.test", "https://stra\u00dfe.example.test/"),
+            ("https://\u03c2\u03b1.example.test", "https://xn--mxa7a.example.test/"),
+            ("https://vault.example.test", "https://vault.exam\tple.test/"),
+            ("https://vault.example.test", "https://vault.example\n.test/"),
+            ("https://192.168.1.10", "https://3232235786/"),
+            ("https://192.168.1.10", "https://0xc0.0xa8.1.10/"),
+            ("https://192.168.1.10", "https://0300.0250.1.10/"),
+            ("https://192.168.1.10", "https://192.168.266/"),
+            ("https://3232235786", "https://192.168.1.10/"),
+            ("https://vault.example.test", "https://vau\u034flt.example.test/"),
+            ("https://vault.example.test", "https://vault\ufe0f.example.test/"),
+            ("https://vault.example.test", "https://vault\u3164.example.test/"),
+            ("https://vault.example.test", "https://vault\U000e0100.example.test/"),
+        ]
+        for server, uri in cases:
+            with self.subTest(server=server, uri=uri):
+                self.write_config({"email": EMAIL, "base_url": server})
+                self.assertTrue(vw._Vault(self.env).excluded("Homelab", [uri]))
+        self.write_config({"email": EMAIL, "base_url": "https://192.168.1.10"})
+        for uri in ("https://3232235787/", "https://192.168.1.100/", "https://0x.example.test/"):
+            with self.subTest(kept=uri):
+                self.assertFalse(vw._Vault(self.env).excluded("Homelab", [uri]))
+
+    def test_keys_and_certificates_stay_cheap_to_check(self):
+        lines = [base64.b64encode(bytes(range(index, index + 48))).decode() for index in range(100)]
+        bundle = "\n".join(["-----BEGIN CERTIFICATE-----", *lines, "-----END CERTIFICATE-----"])
+        # Each 64-character line is tested alone, never as part of a run of words.
+        self.assertLess(len(vw._password_candidates(bundle)), 4 * len(lines))
+
+    def test_items_too_long_to_check_are_refused(self):
+        entry = _entry(SHOP, "Shop", "https://www.shop.example.test/signin")
+        entry["notes"] = " ".join(f"word{index:05d}" for index in range(5000))
+        self.assert_refused("too_long_to_check", FakeRbw(get=entry), lambda: vw.get_item(SHOP, environ=self.env))
+
+    def test_unverifiable_accounts_fail_closed(self):
+        cases = {
+            "cannot_verify": [{"protected_key": _protected_key(MASTER).rsplit("|", 1)[0]},
+                              {"kdf": "7"}],
+            "unreadable_state": [{"iterations": None}, {"protected_key": "2.!!|!!|!!"}],
+        }
+        for reason, accounts in cases.items():
+            for account in accounts:
+                with self.subTest(account=account):
+                    self.write_db({SHOP: 0}, account=account)
+                    self.assert_refused(reason, FakeRbw(), lambda: vw.get_item(SHOP, environ=self.env))
+        self.write_db({SHOP: 0}, account={"kdf": "1", "memory": 64, "parallelism": 4})
+        with mock.patch.dict(sys.modules, {"argon2": None, "argon2.low_level": None}):
+            self.assert_refused("cannot_verify", FakeRbw(), lambda: vw.get_item(SHOP, environ=self.env))
+
+    def test_official_bitwarden_hosts_are_always_hidden(self):
+        self.write_config({"email": EMAIL, "base_url": "https://api.bitwarden.eu"})
+        vault = vw._Vault(self.env)
+        self.assertTrue(vault.excluded("Password manager", ["https://vault.bitwarden.eu/#/login"]))
+        self.assertTrue(vault.excluded("Password manager", ["vault.bitwarden.com"]))
+
+    def test_vault_host_spellings_are_hidden(self):
+        vault = vw._Vault(self.env)
+        for uri in (
+            "https:///vault.example.test/", "//vault.example.test/", "https:vault.example.test/",
+            "vault.example.test/#/login?next=https://elsewhere.test/", "https://vault.example.test\\@other.test/",
+            "https://vault%2Eexample.test/", "https://vault\u3002example\u3002test/", "https://\uff56\uff41ult.example.test/",
+            "^https://vault\\.example\\.test/.*$", "HTTPS://VAULT.EXAMPLE.TEST.:8443/", "https://u:p@vault.example.test/",
+            "admin.vault.example.test",
+        ):
+            with self.subTest(uri=uri):
+                self.assertTrue(vault.excluded("Homelab", [uri]))
+        for name in ("Vault-warden admin", "Bit_warden", "Vault\u00adwarden", "\uff56\uff41\uff55\uff4c\uff54warden",
+                     "vault.example.test"):
+            with self.subTest(name=name):
+                self.assertTrue(vault.excluded(name, []))
+        for uri in ("https://shop.example.test/", "https://myvault.example.test/", "https://example.test/"):
+            with self.subTest(kept=uri):
+                self.assertFalse(vault.excluded("Shop", [uri]))
+
+    def test_idn_and_ipv6_servers_match_every_spelling(self):
+        self.write_config({"email": EMAIL, "base_url": "https://p\u00e4sse.example.test"})
+        self.assertTrue(vw._Vault(self.env).excluded("Homelab", ["https://xn--psse-loa.example.test/"]))
+        self.write_config({"email": EMAIL, "base_url": "https://xn--psse-loa.example.test"})
+        self.assertTrue(vw._Vault(self.env).excluded("Homelab", ["https://p\u00e4sse.example.test/"]))
+        self.write_config({"email": EMAIL, "base_url": "https://[fd00::10]:8443"})
+        self.assertTrue(vw._Vault(self.env).excluded("Homelab", ["https://[fd00:0:0:0:0:0:0:10]/"]))
+
+    def test_list_strips_credentials_and_tokens_from_addresses(self):
+        listing = _listing()
+        listing[0]["uris"] = ["http://admin:hunter2@192.168.1.1/x?token=s3cr3t#frag"]
+        with mock.patch(f"{__name__}._listing", return_value=listing):
+            result = self.run_with(FakeRbw(), lambda: vw.list_items(environ=self.env))
+            self.assertEqual(result["items"][0]["uris"], ["http://192.168.1.1/x"])
+            self.assertNotIn("hunter2", json.dumps(result))
+            self.assertNotIn("s3cr3t", json.dumps(result))
+            found = self.run_with(FakeRbw(), lambda: vw.list_items(search="hunter2", environ=self.env))
+            self.assertEqual(found["items"], [])
+        # Unencoded ?, # or / in a saved password makes the userinfo ambiguous: leave the address out.
+        listing[0]["uris"] = [
+            "http://admin:pa#ss@192.168.1.1/", "https://u:pa/ss@host.example.test/x", "https://u:123/ss@host.example.test",
+            "https://u:pa?ss@host.example.test", "user:pass@host.example.test", "https://host.example.test/?to=a@b",
+            "mail.example.test/inbox", "androidapp://com.example.app", "https://u:p:q@host.example.test/path",
+        ]
+        with mock.patch(f"{__name__}._listing", return_value=listing):
+            result = self.run_with(FakeRbw(), lambda: vw.list_items(environ=self.env))
+        self.assertEqual(result["items"][0]["uris"], [
+            "mail.example.test/inbox", "androidapp://com.example.app", "https://host.example.test/path",
+        ])
+
+    def test_profile_folder_follows_rbw_case_rules(self):
+        self.write_config({"email": EMAIL, "base_url": SERVER}, profile="rbw-workvault")
+        self.assertEqual(vw._Vault({**self.env, "RBW_PROFILE": "Work Vault"}).db_path.parent.name, "rbw-workvault")
+
+    def test_unexpected_rbw_output_fails_closed(self):
+        for bad in ({"uris": "vault.example.test"}, {"uris": [{"uri": "x"}]}, {"id": 7}):
+            with self.subTest(listing=bad):
+                listing = [{**_listing()[0], **bad}]
+                with mock.patch(f"{__name__}._listing", return_value=listing):
+                    self.assert_refused("rbw_failed", FakeRbw(), lambda: vw.list_items(environ=self.env))
+        for change in ({"data": []}, {"fields": None}):
+            with self.subTest(entry=change):
+                entry = {**_entry(SHOP, "Shop", "https://www.shop.example.test"), **change}
+                self.assert_refused("rbw_failed", FakeRbw(get=entry), lambda: vw.get_item(SHOP, environ=self.env))
+        entry = _entry(SHOP, "Shop", "https://www.shop.example.test")
+        entry["data"]["uris"] = ["https://vault.example.test"]
+        self.assert_refused("rbw_failed", FakeRbw(get=entry), lambda: vw.get_item(SHOP, environ=self.env))
+        nan = subprocess.CompletedProcess(["rbw"], 0, '[{"id": "x", "name": NaN}]', "")
+        with mock.patch.object(vw.shutil, "which", return_value="/usr/bin/rbw"), \
+             mock.patch.object(vw.subprocess, "run", side_effect=[subprocess.CompletedProcess(["rbw"], 0, "", ""), nan]), \
+             self.assertRaises(vw.VaultError) as caught:
+            vw.list_items(environ=self.env)
+        self.assertEqual(caught.exception.reason, "rbw_failed")
+
+    def test_cli_prints_one_value_and_keeps_errors_free_of_secrets(self):
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "rbw"
+        fake.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            f"listing = {_listing()!r}\nentry = {_entry(SHOP, 'Shop', 'https://www.shop.example.test')!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['unlocked']: sys.exit(0)\n"
+            "if args == ['list', '--raw']: print(json.dumps(listing)); sys.exit(0)\n"
+            "if args[:2] == ['get', '--raw']: print(json.dumps(entry)); sys.exit(0)\n"
+            "sys.exit(2)\n"
+        )
+        fake.chmod(0o755)
+        env = {**self.env, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+        def cli(*argv):
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(SCRIPTS / "vw.py"), *argv],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(proc.stderr, "")
+            return proc.returncode, json.loads(proc.stdout)
+
+        code, listed = cli("list")
+        self.assertEqual(code, 0)
+        self.assertNotIn(SECRET, json.dumps(listed))
+        self.assertEqual(cli("get", SHOP), (0, {"ok": True, "id": SHOP, "name": "Shop", "field": "password",
+                                                "value": SECRET}))
+        code, refused = cli("get", VAULT_BY_NAME)
+        self.assertEqual((code, refused["reason"]), (1, "excluded"))
+        code, refused = cli("get", SHOP, "--field", "nope")
+        self.assertEqual((code, refused["reason"]), (1, "no_such_field"))
+        self.assertNotIn(SECRET, json.dumps(refused))
 
 
 if __name__ == "__main__":

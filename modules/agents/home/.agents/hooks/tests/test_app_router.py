@@ -416,8 +416,9 @@ class GuardAndMatchingTests(unittest.TestCase):
                 reason = app_router.guard_secret_command({"tool_name": "Bash", "tool_input": {"command": cmd}})
                 self.assertIsNotNone(reason)
                 assert reason is not None
-                self.assertIn("vw.py status", reason)
-                self.assertIn("rbw list", reason)
+                self.assertIn("vaultwarden/scripts/vw.py", reason)
+                self.assertIn("`get <id>`", reason)
+                self.assertIn("rbw unlock", reason)
                 self.assertNotIn("get_login", reason)
                 self.assertNotIn("fill-login", reason)
 
@@ -447,6 +448,8 @@ class GuardAndMatchingTests(unittest.TestCase):
             "cat <<'EOF'\nrbw get x\nEOF",
             "gh pr create --body \"$(cat <<'EOF'\ndon't run `rbw get` or `rbw config show`\nEOF\n)\"",
             "python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py status",
+            "python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py list --url https://shop.example.test",
+            "python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py get 0d0b1a77-0000-4000-8000-000000000001",
         ]
         for cmd in allowed:
             with self.subTest(allowed=cmd):

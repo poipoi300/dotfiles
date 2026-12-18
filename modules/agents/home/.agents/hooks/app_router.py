@@ -83,8 +83,9 @@ _RBW_PROSE_ALLOW = frozenset({
 
 RBW_DENY_MESSAGE = (
     "Direct rbw command blocked by the cooperative secret-exposure guardrail. "
-    "Use `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py status` to check lock state. "
-    "Run `rbw config set`, `rbw login`, `rbw unlock`, `rbw sync`, and `rbw list` directly in your own terminal."
+    "Use `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py` instead: `status` for the lock state, "
+    "`list` to find an item and `get <id>` to read one of its fields. "
+    "Only the user runs `rbw config set`, `rbw login`, and `rbw unlock`, in their own terminal."
 )
 RETRY_SUFFIX = "App playbook injected for this session; follow it and retry the call if still needed."
 
