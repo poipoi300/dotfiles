@@ -20,6 +20,7 @@ try:
 except ImportError:
     app_router = None  # type: ignore[assignment]
 import model_guard
+import vcs_guard
 from sync import SyncError, provider_enabled, sync_lock
 
 # Antigravity's hooks.json is shared by named hooks; this is the one these scripts own.
@@ -96,7 +97,8 @@ def handlers(home: Path, provider: str) -> dict:
                                             "mcp_t3-code_t3_thread_send",
                                             "mcp_t3-code_t3_thread_configure",
                                             "mcp_t3-code_t3_thread_transfer",
-                                            *(app_router.ANTIGRAVITY_BROWSER_TOOL_MAP.keys() if app_router is not None else ()))],
+                                            *(app_router.ANTIGRAVITY_BROWSER_TOOL_MAP.keys() if app_router is not None else ()),
+                                            *vcs_guard.ANTIGRAVITY_PR_TOOLS)],
                 "PostToolUse": [{"matcher": tool, "hooks": [dict(handler)]}
                                 for tool in ("edit_file", "write_file")],
                 "SessionStart": [{**handler, "timeout": 20}],
@@ -126,6 +128,10 @@ def handlers(home: Path, provider: str) -> dict:
         result["PreToolUse"].append({"matcher": app_router.BROWSER_TOOL_MATCHER, "hooks": [
             {"type": "command", "command": command, "timeout": 5},
         ]})
+    # T3's PR tool gets the route guard's gh pr create decision.
+    result["PreToolUse"].append({"matcher": vcs_guard.PR_TOOL_MATCHER, "hooks": [
+        {"type": "command", "command": command, "timeout": 5},
+    ]})
     return result
 
 

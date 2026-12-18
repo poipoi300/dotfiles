@@ -2143,6 +2143,19 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(register.handlers(Path.home(), provider)["PreToolUse"][1]["matcher"],
                              model_guard.MATCHER)
 
+    def test_t3_pull_request_create_reaches_the_route_guard(self):
+        # dotfiles#47: T3's PR tool must not route around a denied gh pr create.
+        for provider in ("claude", "codex"):
+            matchers = [group["matcher"] for group in register.handlers(self.home, provider)["PreToolUse"]]
+            for tool in ("mcp__t3-code__pull_request_create", "mcp__t3_code__pull_request_create",
+                         "mcp__t3-code-direct__pull_request_create", "mcp__t3-code__tool_call"):
+                with self.subTest(provider=provider, tool=tool):
+                    self.assertTrue(any(re.fullmatch(matcher, tool) for matcher in matchers))
+            for tool in ("mcp__t3-code__pull_request_read", "mcp__t3-code__pull_request_merge",
+                         "mcp__other__pull_request_create", "mcp__t3-code__pull_request_create_x"):
+                with self.subTest(provider=provider, tool=tool):
+                    self.assertFalse(any(re.fullmatch(matcher, tool) for matcher in matchers))
+
     def test_thread_transfer_matches_registered_hook(self):
         for provider in ("claude", "codex"):
             matcher = register.handlers(self.home, provider)["PreToolUse"][1]["matcher"]
