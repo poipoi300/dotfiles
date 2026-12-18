@@ -23,10 +23,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
 from typing import NoReturn
 import unicodedata
-from urllib.parse import SplitResult, parse_qs, unquote, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, quote, unquote, urlsplit, urlunsplit
 
 DEFAULT_TIMEOUT_SECONDS = 15
 READ_TIMEOUT_SECONDS = 60
@@ -64,6 +65,15 @@ _DIAGNOSTIC_ENV = {
     "DEBUG", "DEBUGP", "PWDEBUG", "NODE_DEBUG", "NODE_DEBUG_NATIVE", "NODE_OPTIONS", "SSLKEYLOGFILE",
 }
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_CREDENTIAL_ACTIONS = frozenset({"get", "store", "erase"})
+# A host name or IPv4 address with an optional port, as git names it; _https_url checks it further.
+_CREDENTIAL_HOST = re.compile(r"[A-Za-z0-9.-]+(?::[0-9]{1,5})?")
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+# Commands whose standard output belongs to another program: their own errors go to stderr.
+_PASSTHROUGH_COMMANDS = ("exec", "git-credential")
+_MAX_CREDENTIAL_REQUEST = 65536
+_EXEC_STATUS = {"exec_failed": 126, "command_not_found": 127}
 
 _CHECK_LOGIN_FORM = r"""
 ({origin, selectors}) => {
@@ -762,14 +772,8 @@ def _field_value(entry: Mapping[str, object], field: str, now: float) -> dict[st
     return {"value": value}
 
 
-def get_item(
-    item_id: str, field: str = "password", *, environ: Mapping[str, str] = os.environ, now: float | None = None,
-) -> dict[str, object]:
-    """Read one field of one item, identified by its exact id."""
-    item_id = item_id.lower()
-    if not _UUID.fullmatch(item_id) or not _FIELD_NAME.fullmatch(field):
-        raise VaultError("invalid_arguments", "Invalid arguments.")
-    vault = _Vault(environ)
+def _read_entry(item_id: str, vault: _Vault) -> Mapping[str, object]:
+    """Read one whole item by its exact lowercase id, refusing Vaultwarden's own login however it is saved."""
     listed = next((item for item in _listed_items() if item["id"] == item_id), None)
     if listed is None:
         raise VaultError("not_found", "No item with that id. Run `vw.py list` to find one.")
@@ -804,8 +808,111 @@ def get_item(
     # item when any value in it unlocks the vault, whichever field was asked for.
     if vault.holds_master_password(_leaf_strings(entry)):
         raise VaultError("excluded", "Agents can't read Vaultwarden's own login.")
+    return entry
+
+
+def _item_id(item_id: str) -> str:
+    item_id = item_id.lower()
+    if not _UUID.fullmatch(item_id):
+        raise VaultError("invalid_arguments", "Invalid arguments.")
+    return item_id
+
+
+def get_item(
+    item_id: str, field: str = "password", *, environ: Mapping[str, str] = os.environ, now: float | None = None,
+) -> dict[str, object]:
+    """Read one field of one item, identified by its exact id."""
+    item_id = _item_id(item_id)
+    if not _FIELD_NAME.fullmatch(field):
+        raise VaultError("invalid_arguments", "Invalid arguments.")
+    entry = _read_entry(item_id, _Vault(environ))
     value = _field_value(entry, field, time.time() if now is None else now)
     return {"ok": True, "id": item_id, "name": entry.get("name"), "field": field, **value}
+
+
+def _credential_request(text: str) -> dict[str, str]:
+    """Parse git's credential request: ``key=value`` lines up to a blank line, the last value winning."""
+    end = text.find("\n\n")
+    if end < 0 and len(text) > _MAX_CREDENTIAL_REQUEST:
+        raise VaultError("invalid_request", "Git sent a malformed credential request.")
+    request: dict[str, str] = {}
+    for line in text[:end if end >= 0 else len(text)].split("\n"):
+        if not line:
+            break
+        key, separator, value = line.partition("=")
+        if not separator or not key or _CONTROL.search(line):
+            raise VaultError("invalid_request", "Git sent a malformed credential request.")
+        request[key] = value
+    return request
+
+
+def git_credential(
+    item_id: str, action: str, request_text: str, *, environ: Mapping[str, str] = os.environ,
+) -> str:
+    """Answer one git credential helper request with an item's username and password.
+
+    Only ``get`` is answered, and only for an HTTPS host the item is saved for: the vault stays
+    the one copy, so ``store`` and ``erase`` do nothing. The answer is git's ``key=value`` text,
+    empty when the request is for another site or user, so git goes on to its next helper.
+    """
+    item_id = _item_id(item_id)
+    if action not in _CREDENTIAL_ACTIONS:
+        raise VaultError("invalid_arguments", "Invalid arguments.")
+    if action != "get":
+        return ""
+    request = _credential_request(request_text)
+    host = request.get("host", "")
+    if request.get("protocol") != "https" or not _CREDENTIAL_HOST.fullmatch(host):
+        return ""
+    # Git sends the path decoded: encode it again so a "?" or "#" in it can't end the path early
+    # and hide dot segments from the saved-prefix check.
+    path = quote(request.get("path", ""), safe="/")
+    url = f"https://{host}/{path}" if path else f"https://{host}"
+    entry = _read_entry(item_id, _Vault(environ))
+    data = entry.get("data") if isinstance(entry.get("data"), Mapping) else {}
+    if not saved_uri_allows(url, data.get("uris") or ()):
+        return ""
+    username = data.get("username") if isinstance(data.get("username"), str) else ""
+    if request.get("username", username) != username:
+        return ""
+    password = _field_value(entry, "password", time.time())["value"]
+    if _CONTROL.search(username) or _CONTROL.search(password):
+        raise VaultError("unsendable", "Git's credential format can't carry this item's values.")
+    # A token-only item has no user name: git then takes it from the remote URL or asks for it.
+    return (f"username={username}\n" if username else "") + f"password={password}\n"
+
+
+def exec_with_secrets(
+    item_id: str, mappings: list[str], command: list[str], *, environ: Mapping[str, str] = os.environ,
+    now: float | None = None,
+) -> NoReturn:
+    """Replace this process with ``command``, with fields of one item in its environment.
+
+    Each mapping is ``NAME=FIELD``, with fields named as for ``get``. The values reach only the
+    command's environment, never this script's output.
+    """
+    item_id = _item_id(item_id)
+    pairs = [mapping.partition("=") for mapping in mappings]
+    if (
+        not command or not pairs
+        or not all(sep and _ENV_NAME.fullmatch(name) and _FIELD_NAME.fullmatch(field) for name, sep, field in pairs)
+        or len({name for name, _, _ in pairs}) != len(pairs)
+    ):
+        raise VaultError("invalid_arguments", "Invalid arguments.")
+    entry = _read_entry(item_id, _Vault(environ))
+    stamp = time.time() if now is None else now
+    child_environ = dict(environ)
+    for name, _, field in pairs:
+        value = _field_value(entry, field, stamp)["value"]
+        if "\0" in value:
+            raise VaultError("unsendable", "An environment variable can't carry this field's value.")
+        child_environ[name] = value
+    try:
+        os.execvpe(command[0], command, child_environ)
+    except FileNotFoundError:
+        raise VaultError("command_not_found", "The command was not found.") from None
+    except OSError:
+        raise VaultError("exec_failed", "The command could not be started.") from None
 
 
 def _build_parser() -> _SilentArgumentParser:
@@ -821,33 +928,66 @@ def _build_parser() -> _SilentArgumentParser:
         "--field", default="password",
         help="password (default), username, totp (current code), notes, or another field's name.",
     )
+    # No -h on these: help text would land in git's input or skip the command with status 0.
+    helper = subparsers.add_parser(
+        "git-credential", add_help=False, help="Act as git's credential helper for one item: credential.helper = '!vw.py git-credential --item ID'.",
+    )
+    helper.add_argument("--item", required=True, help="The item's id from `list`.")
+    helper.add_argument("action", help="get, store or erase, as git passes it.")
+    running = subparsers.add_parser("exec", add_help=False, help="Run a command with fields of one item in its environment: exec ID --env NAME=FIELD... -- COMMAND...")
+    running.add_argument("id", help="The item's id from `list`.")
+    running.add_argument("--env", action="append", required=True, help="NAME=FIELD, with FIELD named as for get.")
     return parser
 
 
+def _report_error(command: str | None, reason: str, message: str) -> int:
+    report = json.dumps({"ok": False, "reason": reason, "error": message})
+    if command in _PASSTHROUGH_COMMANDS:
+        print(report, file=sys.stderr)
+        # exec answers as env(1) does, so its own failures differ from the command's usual codes.
+        return _EXEC_STATUS.get(reason, 125) if command == "exec" else 1
+    print(report)
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint emitting a single JSON object to stdout and nothing to stderr on errors."""
+    """CLI entrypoint emitting a single JSON object to stdout and nothing to stderr on errors.
+
+    ``exec`` and ``git-credential`` hand their output to another program, so they report their own
+    errors as that JSON object on stderr instead.
+    """
+    argv = sys.argv[1:] if argv is None else argv
+    command = argv[0] if argv and argv[0] in _PASSTHROUGH_COMMANDS else None
+    child: list[str] = []
+    if command == "exec":
+        if "--" not in argv:
+            return _report_error(command, "invalid_arguments", "Invalid arguments.")
+        split = argv.index("--")
+        argv, child = argv[:split], argv[split + 1:]
     try:
         args = _build_parser().parse_args(argv)
         if args.command == "list":
             payload = list_items(search=args.search, url=args.url)
         elif args.command == "get":
             payload = get_item(args.id, args.field)
+        elif args.command == "git-credential":
+            request = sys.stdin.read(_MAX_CREDENTIAL_REQUEST + 1)
+            print(git_credential(args.item, args.action, request), end="")
+            return 0
+        elif args.command == "exec":
+            exec_with_secrets(args.id, args.env, child)
         else:
             payload = status()
     except argparse.ArgumentError:
-        print(json.dumps({"ok": False, "reason": "invalid_arguments", "error": "Invalid arguments."}))
-        return 1
+        return _report_error(command, "invalid_arguments", "Invalid arguments.")
     except VaultError as error:
-        print(json.dumps({"ok": False, "reason": error.reason, "error": error.message}))
-        return 1
+        return _report_error(command, error.reason, error.message)
     except SystemExit as exc:
         if exc.code == 0:
             return 0
-        print(json.dumps({"ok": False, "reason": "invalid_arguments", "error": "Invalid arguments."}))
-        return 1
+        return _report_error(command, "invalid_arguments", "Invalid arguments.")
     except Exception:
-        print(json.dumps({"ok": False, "reason": "internal_error", "error": "Unexpected error."}))
-        return 1
+        return _report_error(command, "internal_error", "Unexpected error.")
     print(json.dumps(payload, ensure_ascii=True))
     return 0
 

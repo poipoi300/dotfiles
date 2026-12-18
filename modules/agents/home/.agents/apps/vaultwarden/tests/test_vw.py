@@ -549,6 +549,196 @@ class VaultReadTests(unittest.TestCase):
         self.assertEqual((code, refused["reason"]), (1, "no_such_field"))
         self.assertNotIn(SECRET, json.dumps(refused))
 
+    def credential(self, request, fake=None, action="get", item=SHOP):
+        return self.run_with(fake or FakeRbw(), lambda: vw.git_credential(item, action, request, environ=self.env))
+
+    def test_git_credential_answers_only_its_saved_https_host(self):
+        request = "protocol=https\nhost=www.shop.example.test\ncapability[]=authtype\n\nprotocol=http\n"
+        self.assertEqual(self.credential(request), f"username=agent\npassword={SECRET}\n")
+        self.assertEqual(self.credential("protocol=https\nhost=www.shop.example.test\nusername=agent\n"),
+                         f"username=agent\npassword={SECRET}\n")
+        answer = f"username=agent\npassword={SECRET}\n"
+        for request in (
+            "protocol=https\nhost=WWW.Shop.Example.TEST\n",
+            "protocol=https\nhost=www.shop.example.test:443\n",
+            "protocol=https\nhost=www.shop.example.test\nurl=https://attacker.test/\n",
+            "protocol=http\nprotocol=https\nhost=www.shop.example.test\n",
+            "protocol=https\nhost=www.shop.example.test",
+        ):
+            with self.subTest(request=request):
+                self.assertEqual(self.credential(request), answer)
+        # Requests for another site or user get no answer, so git moves on to its next helper.
+        for request in (
+            "protocol=http\nhost=www.shop.example.test\n",
+            "protocol=https\n",
+            "protocol=https\nhost=shop.example.test\n",
+            "protocol=https\nhost=www.shop.example.test.\n",
+            "protocol=https\nhost=www.shop.example.test.attacker.test\n",
+            "protocol=https\nhost=www.shop.example.test:8443\n",
+            "protocol=https\nhost=[::1]\n",
+            "protocol=https\nhost=attacker.test/@www.shop.example.test\n",
+            "protocol=https\nhost=agent@www.shop.example.test\n",
+            "protocol=https\nhost=www.shop.example.test\nhost=attacker.test\n",
+            "protocol=https\nhost=www.shop.example.test\nprotocol=http\n",
+            "protocol=https\nhost=www.shop.example.test\nusername=someone-else\n",
+            "protocol=https\nhost=www.shop.example.test\nusername=\n",
+            "\nprotocol=https\nhost=www.shop.example.test\n",
+        ):
+            with self.subTest(request=request):
+                self.assertEqual(self.credential(request), "")
+        for request in (
+            "protocol=https\nhost=www.shop.example.test\x00\n",
+            "protocol=https\nhost=www.shop.example.test\r\n",
+            "protocol=https\nnot a pair\n",
+            "protocol=https\nhost=www.shop.example.test\npath=" + "a" * vw._MAX_CREDENTIAL_REQUEST,
+        ):
+            with self.subTest(request=request[:60]):
+                self.assert_refused("invalid_request", FakeRbw(), lambda request=request: vw.git_credential(
+                    SHOP, "get", request, environ=self.env))
+        # A path the item's saved prefix doesn't cover is refused; one under it is answered.
+        prefixed = _entry(SHOP, "Shop", "https://git.example.test/team")
+        prefixed["data"]["uris"][0]["match_type"] = 2
+        self.assertEqual(self.credential("protocol=https\nhost=git.example.test\npath=team/repo.git\n",
+                                         FakeRbw(get=prefixed)), f"username=agent\npassword={SECRET}\n")
+        for path in ("other/repo.git", "team/../other/repo.git", "teamwork/repo.git", "team?/../other.git",
+                     "team#/../other.git", "team%3F/../other.git"):
+            with self.subTest(path=path):
+                self.assertEqual(self.credential(f"protocol=https\nhost=git.example.test\npath={path}\n",
+                                                 FakeRbw(get=prefixed)), "")
+        exact = _entry(SHOP, "Shop", "https://git.example.test")
+        exact["data"]["uris"][0]["match_type"] = 3
+        self.assertEqual(self.credential("protocol=https\nhost=git.example.test\n", FakeRbw(get=exact)),
+                         f"username=agent\npassword={SECRET}\n")
+        self.assertEqual(self.credential("protocol=https\nhost=git.example.test\npath=x\n", FakeRbw(get=exact)), "")
+
+    def test_git_credential_sends_a_token_without_a_user_name(self):
+        token = _entry(SHOP, "Shop", "https://www.shop.example.test/signin")
+        del token["data"]["username"]
+        request = "protocol=https\nhost=www.shop.example.test\n"
+        self.assertEqual(self.credential(request, FakeRbw(get=token)), f"password={SECRET}\n")
+        self.assertEqual(self.credential(request + "username=\n", FakeRbw(get=token)), f"password={SECRET}\n")
+        self.assertEqual(self.credential(request + "username=agent\n", FakeRbw(get=token)), "")
+
+    def test_git_credential_keeps_every_get_protection(self):
+        request = "protocol=https\nhost=admin.vault.example.test\n"
+        fake = FakeRbw()
+        self.assert_refused("excluded", fake, lambda: vw.git_credential(VAULT_BY_HOST, "get", request, environ=self.env))
+        self.assertNotIn("get", [call[0] for call in fake.calls])
+        self.assert_refused("reprompt_required", FakeRbw(), lambda: vw.git_credential(
+            GUARDED, "get", "protocol=https\nhost=bank.example.test\n", environ=self.env))
+        holder = _entry(SHOP, "Shop", "https://www.shop.example.test/signin")
+        holder["notes"] = MASTER
+        self.assert_refused("excluded", FakeRbw(get=holder), lambda: vw.git_credential(
+            SHOP, "get", "protocol=https\nhost=www.shop.example.test\n", environ=self.env))
+        broken = _entry(SHOP, "Shop", "https://www.shop.example.test/signin")
+        broken["data"]["password"] = "line\nusername=other"
+        self.assert_refused("unsendable", FakeRbw(get=broken), lambda: vw.git_credential(
+            SHOP, "get", "protocol=https\nhost=www.shop.example.test\n", environ=self.env))
+        fake = FakeRbw(unlocked=[True, False])
+        self.assert_refused("locked", fake, lambda: vw.git_credential(
+            SHOP, "get", "protocol=https\nhost=www.shop.example.test\n", environ=self.env))
+        self.assertNotIn("get", [call[0] for call in fake.calls])
+
+    def test_git_credential_never_stores_or_erases(self):
+        for action in ("store", "erase"):
+            with self.subTest(action=action):
+                fake = FakeRbw()
+                self.assertEqual(self.credential("protocol=https\nhost=x\npassword=p\n", fake, action), "")
+                self.assertEqual(fake.calls, [])
+        self.assert_refused("invalid_arguments", FakeRbw(), lambda: vw.git_credential(SHOP, "list", "", environ=self.env))
+
+    def test_exec_hands_fields_to_the_command_environment_only(self):
+        launched = {}
+
+        def fake_exec(file, args, env):
+            launched.update(file=file, args=args, env=env)
+            raise SystemExit(0)
+
+        with mock.patch.object(vw.os, "execvpe", side_effect=fake_exec), self.assertRaises(SystemExit):
+            self.run_with(FakeRbw(), lambda: vw.exec_with_secrets(
+                SHOP, ["SHOP_USER=username", "SHOP_PASS=password", "SHOP_CODE=totp"], ["tool", "--flag"],
+                environ=self.env, now=59))
+        self.assertEqual((launched["file"], launched["args"]), ("tool", ["tool", "--flag"]))
+        self.assertEqual(
+            {name: launched["env"][name] for name in ("SHOP_USER", "SHOP_PASS", "SHOP_CODE", "HOME")},
+            {"SHOP_USER": "agent", "SHOP_PASS": SECRET, "SHOP_CODE": "94287082", "HOME": self.env["HOME"]},
+        )
+        with mock.patch.object(vw.os, "execvpe", side_effect=FileNotFoundError):
+            self.assert_refused("command_not_found", FakeRbw(), lambda: vw.exec_with_secrets(
+                SHOP, ["P=password"], ["missing-tool"], environ=self.env))
+
+    def test_exec_checks_arguments_before_reading_and_keeps_get_protections(self):
+        for mappings, command in ((["P=password"], []), ([], ["tool"]), (["1P=password"], ["tool"]),
+                                  (["P"], ["tool"]), (["P=password", "P=username"], ["tool"])):
+            with self.subTest(mappings=mappings, command=command):
+                fake = FakeRbw()
+                self.assert_refused("invalid_arguments", fake, lambda mappings=mappings, command=command:
+                                    vw.exec_with_secrets(SHOP, mappings, command, environ=self.env))
+                self.assertEqual(fake.calls, [])
+        with mock.patch.object(vw.os, "execvpe") as launched:
+            self.assert_refused("locked", FakeRbw(unlocked=False), lambda: vw.exec_with_secrets(
+                SHOP, ["P=password"], ["tool"], environ=self.env))
+            self.assert_refused("reprompt_required", FakeRbw(), lambda: vw.exec_with_secrets(
+                GUARDED, ["P=password"], ["tool"], environ=self.env))
+            self.assert_refused("excluded", FakeRbw(), lambda: vw.exec_with_secrets(
+                VAULT_BY_NAME, ["P=password"], ["tool"], environ=self.env))
+            self.assert_refused("no_such_field", FakeRbw(), lambda: vw.exec_with_secrets(
+                SHOP, ["P=password", "Q=missing"], ["tool"], environ=self.env))
+        launched.assert_not_called()
+
+    def test_cli_helpers_keep_secrets_out_of_their_own_output(self):
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "rbw"
+        fake.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            f"listing = {_listing()!r}\nentry = {_entry(SHOP, 'Shop', 'https://www.shop.example.test')!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['unlocked']: sys.exit(0)\n"
+            "if args == ['list', '--raw']: print(json.dumps(listing)); sys.exit(0)\n"
+            "if args[:2] == ['get', '--raw']: print(json.dumps(entry)); sys.exit(0)\n"
+            "sys.exit(2)\n"
+        )
+        fake.chmod(0o755)
+        env = {**self.env, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+        def cli(*argv, stdin=""):
+            return subprocess.run([sys.executable, "-I", "-B", str(SCRIPTS / "vw.py"), *argv],
+                                  input=stdin, capture_output=True, text=True, check=False, env=env)
+
+        proc = cli("git-credential", "--item", SHOP, "get", stdin="protocol=https\nhost=www.shop.example.test\n\n")
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, f"username=agent\npassword={SECRET}\n", ""))
+        proc = cli("git-credential", "--item", SHOP, "get", stdin="protocol=https\nhost=attacker.test\n\n")
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
+        proc = cli("git-credential", "--item", VAULT_BY_NAME, "get", stdin="protocol=https\nhost=x.test\n\n")
+        self.assertEqual((proc.returncode, proc.stdout), (1, ""))
+        self.assertEqual(json.loads(proc.stderr)["reason"], "excluded")
+        proc = cli("git-credential", "--item", SHOP, "store", stdin="protocol=https\nhost=x\npassword=p\n\n")
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
+        script = "import os, sys; sys.stdout.write(str(os.environ['SHOP_PASS'] == sys.argv[1]))"
+        proc = cli("exec", SHOP, "--env", "SHOP_PASS=password", "--", sys.executable, "-I", "-c", script, SECRET)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "True", ""))
+        proc = cli("exec", SHOP, "--env", "SHOP_PASS=password", "--", sys.executable, "-I", "-c", "raise SystemExit(7)")
+        self.assertEqual(proc.returncode, 7)
+        proc = cli("exec", VAULT_BY_NAME, "--env", "P=password", "--", "true")
+        self.assertEqual((proc.returncode, proc.stdout), (125, ""))
+        self.assertEqual(json.loads(proc.stderr)["reason"], "excluded")
+        proc = cli("exec", SHOP, "--env", "P=password", "true")
+        self.assertEqual((proc.returncode, json.loads(proc.stderr)["reason"]), (125, "invalid_arguments"))
+        for argv in (("exec", SHOP, "--env", "P=password", "-h", "--", "true"), ("git-credential", "--item", SHOP, "get", "-h")):
+            with self.subTest(argv=argv):
+                proc = cli(*argv)
+                self.assertEqual((proc.returncode != 0, proc.stdout), (True, ""))
+                self.assertEqual(json.loads(proc.stderr)["reason"], "invalid_arguments")
+        proc = cli("exec", SHOP, "--env", "P=password", "--", "no-such-command-for-vw-tests")
+        self.assertEqual((proc.returncode, proc.stdout), (127, ""))
+        self.assertEqual(json.loads(proc.stderr)["reason"], "command_not_found")
+        self.assertNotIn(SECRET, proc.stderr)
+        # Only the first -- ends vw.py's own arguments; later ones belong to the command.
+        script = "import sys; sys.stdout.write(' '.join(sys.argv[1:]))"
+        proc = cli("exec", SHOP, "--env", "P=password", "--", sys.executable, "-I", "-c", script, "--", "--env")
+        self.assertEqual((proc.returncode, proc.stdout), (0, "-- --env"))
+
 
 if __name__ == "__main__":
     unittest.main()
