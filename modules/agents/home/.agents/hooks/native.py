@@ -116,6 +116,18 @@ def shell_directory(session: object, requested: object) -> object:
     return os.path.normpath(path)
 
 
+def session_directory(provider: str) -> str | None:
+    """The folder the agent's session started in, where T3 Code opens the thread's pull requests.
+
+    Claude's hook ``cwd`` follows the agent's ``cd``; ``CLAUDE_PROJECT_DIR`` stays the folder the
+    session started in. The other CLIs report their session folder as ``cwd``. Only Claude sets the
+    variable, and a Codex started from a Claude hook would inherit it, so it is read for Claude alone."""
+    if provider != "claude":
+        return None
+    directory = os.environ.get("CLAUDE_PROJECT_DIR", "")
+    return directory if os.path.isabs(directory) else None
+
+
 def canonical(provider: str, payload: dict) -> dict:
     """The payload in the Claude shape the shared guards and design hook read."""
     if provider == "grok":
@@ -760,7 +772,7 @@ def dispatch(provider: str, payload: dict) -> dict:
             return denied
         # The route guard runs for both providers. A deny wins; Codex still rewrites what it allows.
         try:
-            denied = vcs_guard.guard(payload)
+            denied = vcs_guard.guard(payload, session_dir=session_directory(provider))
         except Exception:
             denied = None
         if denied:

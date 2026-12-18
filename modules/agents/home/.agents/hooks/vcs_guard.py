@@ -6,7 +6,8 @@ in front of reviewers again, so ``gh pr reopen`` of this repository's PR gets ``
 decision. A reopen pushes nothing, so it is allowed where the route takes PRs (``pr``) and for a PR
 it names on a repository other than origin. T3 Code's ``pull_request_create``, and its
 ``pull_request_update`` with ``state: "open"``, get the decision of the matching gh command, judged in
-the directory the tool call reports, so the tools are not a way around a denied ``gh pr create``.
+the repository T3 opens the PR from (``t3_folders``), so the tools are not a way around a denied
+``gh pr create``.
 PostToolUse reminds the agent to carry a change, or to ask about carrying it, after its upstream
 PR opens.
 
@@ -34,6 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import fix_route
+import t3_folders
 
 
 class _Op(str):
@@ -128,10 +130,13 @@ class Replay:
     args: tuple[str, ...]
 
 
-def guard(payload: dict) -> dict | None:
-    """Deny decision for a Bash or T3 pull request PreToolUse payload, or None to leave the call alone."""
+def guard(payload: dict, session_dir: str | None = None) -> dict | None:
+    """Deny decision for a Bash or T3 pull request PreToolUse payload, or None to leave the call alone.
+
+    ``session_dir`` is the folder the agent's session started in, for a provider whose ``cwd``
+    follows the agent's ``cd`` (native.session_directory)."""
     try:
-        return _guard(payload)
+        return _guard(payload, session_dir)
     except Exception:
         return None
 
@@ -144,22 +149,19 @@ def remind(payload: dict) -> dict | None:
         return None
 
 
-def _guard(payload: dict) -> dict | None:
+def _guard(payload: dict, session_dir: str | None) -> dict | None:
     if payload.get("hook_event_name") not in (None, "PreToolUse"):
         return None
     created = _t3_pr_open(payload)
     if created is not None:
-        raw_cwd = payload.get("cwd")
-        directory = Path(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else Path.cwd()
-        cache: dict[str, object] = {}
-        if _cached_route(directory, cache) is _NOT_A_REPO:
-            # T3 opens the PR of a folder that is not a repository from the one repository in it.
-            nested = _only_nested_repository(directory)
-            if nested is None:
-                return None
-            directory = nested
+        # T3 opens the PR from the thread's folder, where it started the agent, not from wherever the
+        # agent cd'd since.
+        raw_dir = session_dir or payload.get("cwd")
+        directory = t3_folders.pr_folder(Path(raw_dir) if isinstance(raw_dir, str) and raw_dir else Path.cwd())
+        if directory is None:
+            return None
         # T3's server is its own process: the hook's GH_REPO does not steer it.
-        return _decide(directory, cache, moved=False, gh_repo=None, created=created)
+        return _decide(directory, {}, moved=False, gh_repo=None, created=created)
     script = _script(payload)
     if script is None:
         return None
@@ -282,21 +284,6 @@ def _t3_pr_open(payload: dict) -> GhCreate | None:
     head = arguments.get("head")
     head = head.strip() if isinstance(head, str) else ""
     return GhCreate(repo=None, head=head or None)
-
-
-def _only_nested_repository(directory: Path) -> Path | None:
-    """The single repository directly inside ``directory``, or None for none, several, or an unreadable folder.
-
-    Like T3's folder scan, it skips hidden folders, ``node_modules`` and links that leave the folder.
-    It does not read T3's ``t3.json`` or look a level deeper, so there it allows what T3 may open."""
-    try:
-        root = directory.resolve()
-        found = [child for child in directory.iterdir()
-                 if not child.name.startswith(".") and child.name != "node_modules"
-                 and (child / ".git").exists() and child.resolve().is_relative_to(root)]
-    except OSError:
-        return None
-    return found[0] if len(found) == 1 else None
 
 
 def _may_match(command: str) -> bool:

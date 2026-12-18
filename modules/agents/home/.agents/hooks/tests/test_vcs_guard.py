@@ -805,6 +805,14 @@ REOPEN = {"state": "open"}
 class PullRequestFixture(test_fix_route.RepoFixture):
     """Shell ``gh`` payloads and the reason the guard denies one with."""
 
+    def setUp(self):
+        super().setUp()
+        # T3's task folders live under its home; the user's own must never be read.
+        self.t3_home = self.root / "t3-home"
+        home = patch.dict(os.environ, {"T3CODE_HOME": str(self.t3_home)})
+        home.start()
+        self.addCleanup(home.stop)
+
     def gh(self, cwd, command="gh pr create"):
         return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(cwd),
                 "tool_input": {"command": command}}
@@ -975,6 +983,131 @@ class T3PullRequestToolTests(PullRequestFixture, unittest.TestCase):
         nested = {"tool_name": "t3-code__pull_request_create", "tool_input": {"title": "t", "body": "b"}}
         decision = native.dispatch("grok", {**grok, "toolInput": nested, "tool_input": nested})
         self.assertEqual(decision["hookSpecificOutput"]["permissionDecisionReason"], expected)
+
+
+class T3FolderTests(PullRequestFixture, unittest.TestCase):
+    """The repository the guard judges for T3's PR tools is the one T3 opens the PR from.
+
+    Pinned to ``t3_folders.T3_SOURCE``; the module lists the T3 code it mirrors."""
+
+    def tool(self, cwd, name=T3_PR_CREATE):
+        return {"hook_event_name": "PreToolUse", "tool_name": name, "cwd": str(cwd),
+                "tool_input": {"title": "t", "body": "b"}}
+
+    def project(self, name="project"):
+        folder = self.root / name
+        folder.mkdir()
+        return folder
+
+    def place(self, name, folder, *, route=None):
+        """A direct repository (or one with ``route``) moved to ``folder``; its seed clone stays outside."""
+        work = self.repository(fork=False, name=name)
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        work = work.rename(folder)
+        if route is not None:
+            self.git("-C", str(work), "config", "agents.route", route)
+        return work
+
+    def test_a_repository_two_folders_deep_is_judged_and_a_third_level_is_not(self):
+        project = self.project()
+        direct = self.place("deep", project / "src" / "deep")
+        self.assertEqual(self.reason(self.tool(project)), self.reason(self.gh(direct)))
+        update = {**self.tool(project, T3_PR_UPDATE), "tool_input": REOPEN}
+        self.assertEqual(self.reason(update), self.reason(self.gh(direct, "gh pr reopen 1")))
+        # T3 looks into a plain folder once, so a third level is not its repository.
+        other = self.project("deeper")
+        self.place("third", other / "a" / "b" / "third")
+        self.assertIsNone(vcs_guard.guard(self.tool(other)))
+        # A repository that takes PRs, two deep and on a branch, keeps its PR.
+        pr = self.project("pr-project")
+        work = self.place("deep-pr", pr / "packages" / "deep-pr", route="pr")
+        self.git("-C", str(work), "switch", "-c", "feature")
+        self.assertIsNone(vcs_guard.guard(self.tool(pr)))
+
+    def test_repositories_t3_json_ignores_are_set_aside(self):
+        project = self.project()
+        direct = self.place("kept", project / "kept")
+        self.place("big", project / "vendor" / "big", route="pr")
+        # Two repositories: T3 refuses to pick one.
+        self.assertIsNone(vcs_guard.guard(self.tool(project)))
+        # t3.json is lenient JSON, as T3 reads it.
+        (project / "t3.json").write_text(
+            '{\n  // vendored\n  "ignoreRepositories": ["vendor/big",],\n}\n', encoding="utf-8")
+        self.assertEqual(self.reason(self.tool(project)), self.reason(self.gh(direct)))
+        # Ignoring the folder itself, or a parent of it, leaves T3 nothing to find.
+        for entry in (".", ".."):
+            with self.subTest(entry=entry):
+                (project / "t3.json").write_text(json.dumps({"ignoreRepositories": [entry]}), encoding="utf-8")
+                self.assertIsNone(vcs_guard.guard(self.tool(project)))
+
+    def test_a_worktree_beside_its_repository_is_set_aside(self):
+        project = self.project()
+        direct = self.place("main-checkout", project / "main-checkout")
+        self.git("-C", str(direct), "worktree", "add", "-q", "-b", "side", str(project / "side"))
+        self.assertEqual(self.reason(self.tool(project)), self.reason(self.gh(direct)))
+
+    def test_a_task_folder_is_judged_by_its_only_checkout(self):
+        # T3 makes a task folder at <worktrees>/<anchor>/<name> and records worktrees of the project's
+        # checkouts in it, as deep as they sit below the anchor.
+        direct = self.place("checkout", self.root / "projects" / "checkout")
+        task = self.t3_home / "worktrees" / "projects" / "feature-0123456789abcdef"
+        self.git("-C", str(direct), "worktree", "add", "-q", "-b", "task", str(task / "group" / "checkout"))
+        self.assertEqual(self.reason(self.tool(task)), self.reason(self.gh(task / "group" / "checkout")))
+        # The thread may sit in a folder below the root, with the PR's worktree beside it.
+        (task / "app").mkdir()
+        self.assertEqual(self.reason(self.tool(task / "app")), self.reason(self.gh(task / "group" / "checkout")))
+        # With two, T3 refuses to pick one, wherever the second one sits.
+        second = self.place("second", self.root / "projects" / "second")
+        self.git("-C", str(second), "worktree", "add", "-q", "-b", "task", str(task / "app" / "second"))
+        self.assertIsNone(vcs_guard.guard(self.tool(task)))
+        self.assertIsNone(vcs_guard.guard(self.tool(task / "app")))
+
+    def test_a_task_folder_under_the_configured_worktree_folder_is_one_too(self):
+        configured = self.root / "my-worktrees"
+        (self.t3_home / "userdata").mkdir(parents=True)
+        (self.t3_home / "userdata" / "settings.json").write_text(
+            json.dumps({"worktreesDirectory": str(configured)}), encoding="utf-8")
+        direct = self.place("configured", self.root / "projects" / "configured")
+        task = configured / "projects" / "feature-0123456789abcdef"
+        self.git("-C", str(direct), "worktree", "add", "-q", "-b", "task", str(task / "configured"))
+        self.assertEqual(self.reason(self.tool(task)), self.reason(self.gh(task / "configured")))
+
+    def test_a_project_folder_does_not_count_a_worktree_of_another_repository(self):
+        # Outside a task folder T3 takes only repositories with their own history.
+        direct = self.place("elsewhere", self.root / "elsewhere")
+        project = self.project()
+        self.git("-C", str(direct), "worktree", "add", "-q", "-b", "linked", str(project / "linked"))
+        self.assertIsNone(vcs_guard.guard(self.tool(project)))
+
+    def test_a_code_workspace_lists_repositories_inside_the_folder_only(self):
+        project = self.project()
+        direct = self.place("listed", project / "a" / "b" / "listed")
+        outside = self.place("outside", self.root / "elsewhere" / "outside")
+        (project / "x.code-workspace").write_text(json.dumps({"folders": [
+            {"path": "a/b/listed"}, {"path": str(outside)}]}), encoding="utf-8")
+        self.assertEqual(self.reason(self.tool(project)), self.reason(self.gh(direct)))
+
+    def test_claude_tools_are_judged_where_the_session_started_and_shell_commands_where_it_is(self):
+        # T3 opens the PR in the thread's folder, where it started the agent, wherever the agent cd'd since.
+        thread = self.place("thread-direct", self.root / "thread-direct")
+        visited = self.place("visited-pr", self.root / "visited-pr", route="pr")
+        self.git("-C", str(visited), "switch", "-c", "feature")
+        expected = self.reason(self.gh(thread))
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(thread)}):
+            decision = native.dispatch("claude", self.tool(visited))
+            self.assertEqual(decision["hookSpecificOutput"]["permissionDecisionReason"], expected)
+            # A shell command runs where the agent is.
+            self.assertIsNone(vcs_guard.guard(self.gh(visited)))
+            self.assertEqual(native.dispatch("claude", self.gh(visited)), {})
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(visited)}):
+            self.assertEqual(native.dispatch("claude", self.tool(thread)), {})
+            # Codex reports its session folder as cwd and never sets this variable.
+            decision = native.dispatch("codex", self.tool(thread))
+            self.assertEqual(decision["hookSpecificOutput"]["permissionDecisionReason"], expected)
+        for unusable in ("", "relative/dir"):
+            with self.subTest(unusable=unusable), patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": unusable}):
+                decision = native.dispatch("claude", self.tool(thread))
+                self.assertEqual(decision["hookSpecificOutput"]["permissionDecisionReason"], expected)
 
 
 class ReopenTests(PullRequestFixture, unittest.TestCase):

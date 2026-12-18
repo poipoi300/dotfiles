@@ -280,15 +280,23 @@ T3 Code's `pull_request_create` is judged like `gh pr create` without `--repo`, 
 `--repo`), even when they name another `environmentId`, so they are no way around a denied `gh pr
 create`; their deny reasons name `gh pr create`. An update that sets `state: "open"` is judged as a
 reopen even when it also changes other fields or the PR is already open; one without it (title,
-body, labels, reviewers, `ready`, `state: "closed"`) is allowed. A call is judged in its `cwd`, or,
-when that folder is not a repository, in the one repository directly inside it, which is where T3
-opens the PR. Like T3, that search skips hidden folders, `node_modules` and links that leave the
-folder; unlike T3, it doesn't read `t3.json`, look a level deeper, or set aside a worktree beside
-the repository, and where it finds no single repository it allows the call. T3 goes by the thread's
-folder, not the agent's current directory, so after a `cd` into another repository the guard judges
-a different repository than the one T3 uses. Each provider registers the tools, named once in
-`vcs_guard.PR_OPEN_TOOLS`: `vcs_guard.PR_TOOL_MATCHER` for Claude and Codex, the exact names for
-Antigravity, and `*` for Grok.
+body, labels, reviewers, `ready`, `state: "closed"`) is allowed. Each provider registers the
+tools, named once in `vcs_guard.PR_OPEN_TOOLS`: `vcs_guard.PR_TOOL_MATCHER` for Claude and Codex,
+the exact names for Antigravity, and `*` for Grok.
+A T3 tool call is judged in the repository T3 opens the PR from (`hooks/t3_folders.py`, which
+mirrors T3's source at the commit it names; re-read the line ranges it lists when T3 is upgraded).
+That is the thread's folder, where T3 started the agent: Claude's `CLAUDE_PROJECT_DIR` rather than a
+`cwd` that follows the agent's `cd`, and the `cwd` the other CLIs report. When that folder is not a
+repository (nor inside one whose remote is not a local path), T3 opens the PR from the only
+repository it finds there. As T3 does, the guard looks two folders deep and in a `.code-workspace`
+file's folders, and skips hidden folders, `node_modules`, Mix `deps`, submodules, worktrees, links
+that leave the folder and what `t3.json` ignores. In a task folder (under T3's worktrees folder) it
+counts every checkout under the task folder's root. It judges the call only when it finds exactly
+one repository; it allows the call when it finds none or several, or when the search can't tell: it
+ran past a second or 5000 folders, or met a link to a repository in a task folder. T3 also goes by
+state a hook cannot read, so these are allowed unchecked: folders added to the project in T3's
+settings, a T3 started with `--base-dir` instead of `T3CODE_HOME`, and a `claude -p` the agent
+starts in another folder.
 A call through T3's `tool_call` dispatcher reaches the guard through the browser router's
 `tool_call` registration, so it goes unguarded while `app_router` fails to import. Two things about
 T3's server are assumed, not checked: it opens the PR on origin, and it follows gh's recorded
