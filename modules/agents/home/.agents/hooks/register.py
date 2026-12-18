@@ -128,7 +128,7 @@ def handlers(home: Path, provider: str) -> dict:
         result["PreToolUse"].append({"matcher": app_router.BROWSER_TOOL_MATCHER, "hooks": [
             {"type": "command", "command": command, "timeout": 5},
         ]})
-    # T3's PR tool gets the route guard's gh pr create decision.
+    # T3's PR tools get the route guard's decision for the gh command they stand for.
     result["PreToolUse"].append({"matcher": vcs_guard.PR_TOOL_MATCHER, "hooks": [
         {"type": "command", "command": command, "timeout": 5},
     ]})

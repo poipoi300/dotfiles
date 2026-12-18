@@ -973,7 +973,7 @@ class RegistrationTests(unittest.TestCase):
             "mcp_t3-code_t3_thread_launch", "mcp_t3-code_create_threads",
             "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_t3_thread_transfer",
             "mcp_t3-code_tool_call", "mcp_t3-code_preview_open", "mcp_t3-code_preview_navigate",
-            "mcp_t3-code_pull_request_create",
+            "mcp_t3-code_pull_request_create", "mcp_t3-code_pull_request_update",
         ])
         self.assertEqual([group["matcher"] for group in entry["PostToolUse"]], ["edit_file", "write_file"])
         self.assertTrue(all(group["hooks"][0]["timeout"] == 10 for group in entry["PostToolUse"]))

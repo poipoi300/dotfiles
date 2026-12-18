@@ -789,14 +789,12 @@ class GuardTests(test_fix_route.RepoFixture, unittest.TestCase):
 
 
 T3_PR_CREATE = "mcp__t3-code__pull_request_create"
+T3_PR_UPDATE = "mcp__t3-code__pull_request_update"
+REOPEN = {"state": "open"}
 
 
-class T3PullRequestToolTests(test_fix_route.RepoFixture, unittest.TestCase):
-    """T3's pull_request_create gets the decision ``gh pr create`` gets, so it can't route around it."""
-
-    def tool(self, cwd, arguments=None, name=T3_PR_CREATE):
-        return {"hook_event_name": "PreToolUse", "tool_name": name, "cwd": str(cwd),
-                "tool_input": {"title": "t", "body": "b", **(arguments or {})}}
+class PullRequestFixture(test_fix_route.RepoFixture):
+    """Shell ``gh`` payloads and the reason the guard denies one with."""
 
     def gh(self, cwd, command="gh pr create"):
         return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(cwd),
@@ -807,6 +805,14 @@ class T3PullRequestToolTests(test_fix_route.RepoFixture, unittest.TestCase):
         self.assertIsNotNone(decision, payload)
         self.assertEqual(decision["hookSpecificOutput"]["permissionDecision"], "deny")
         return decision["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+class T3PullRequestToolTests(PullRequestFixture, unittest.TestCase):
+    """T3's pull_request_create gets the decision ``gh pr create`` gets, so it can't route around it."""
+
+    def tool(self, cwd, arguments=None, name=T3_PR_CREATE):
+        return {"hook_event_name": "PreToolUse", "tool_name": name, "cwd": str(cwd),
+                "tool_input": {"title": "t", "body": "b", **(arguments or {})}}
 
     def assert_same_deny(self, cwd, payload):
         gh = self.reason(self.gh(cwd))
@@ -930,8 +936,8 @@ class T3PullRequestToolTests(test_fix_route.RepoFixture, unittest.TestCase):
 
     def test_other_tools_are_left_alone(self):
         direct = self.repository(fork=False, name="elsewhere")
-        for name in ("mcp__t3-code__pull_request_read", "mcp__t3-code__pull_request_update",
-                     "mcp__t3-code__pull_request_merge", "mcp__other__pull_request_create", "Edit"):
+        for name in ("mcp__t3-code__pull_request_read", "mcp__t3-code__pull_request_merge",
+                     "mcp__other__pull_request_create", "Edit"):
             with self.subTest(name=name):
                 self.assertIsNone(vcs_guard.guard(self.tool(direct, name=name)))
         post = {**self.tool(direct), "hook_event_name": "PostToolUse"}
@@ -960,6 +966,185 @@ class T3PullRequestToolTests(test_fix_route.RepoFixture, unittest.TestCase):
         nested = {"tool_name": "t3-code__pull_request_create", "tool_input": {"title": "t", "body": "b"}}
         decision = native.dispatch("grok", {**grok, "toolInput": nested, "tool_input": nested})
         self.assertEqual(decision["hookSpecificOutput"]["permissionDecisionReason"], expected)
+
+
+class ReopenTests(PullRequestFixture, unittest.TestCase):
+    """Reopening a closed PR puts it in front of reviewers again, so it gets ``gh pr create``'s decision."""
+
+    def update(self, cwd, arguments=None, name=T3_PR_UPDATE):
+        return {"hook_event_name": "PreToolUse", "tool_name": name, "cwd": str(cwd),
+                "tool_input": dict(arguments or {})}
+
+    def test_direct_route_denies_a_reopen_with_the_gh_pr_create_message(self):
+        direct = self.repository(fork=False, name="reopen-direct")
+        reason = self.reason(self.gh(direct))
+        self.assertIn("takes no PRs", reason)
+        for command in ("gh pr reopen 7", "gh pr reopen", "gh pr reopen 7 --comment 'back again'",
+                        "gh pr reopen -c 'back again' 7", "gh pr reopen feature",
+                        "gh pr reopen https://github.com/solo-owner/widget/pull/7",
+                        "gh pr reopen 7 -R solo-owner/widget", "gh -R solo-owner/widget pr reopen 7",
+                        "cd . && gh pr reopen 7",
+                        # A comment is not the selector, even when it is another repository's PR URL.
+                        "gh pr reopen -c https://github.com/someone/else/pull/1 7",
+                        "gh pr reopen --comment=https://github.com/someone/else/pull/1 7"):
+            with self.subTest(command=command):
+                self.assertEqual(self.reason(self.gh(direct, command)), reason)
+        for name in (T3_PR_UPDATE, "mcp__t3_code__pull_request_update", "mcp__t3-code-direct__pull_request_update",
+                     "mcp_t3-code_pull_request_update", "t3-code__pull_request_update"):
+            with self.subTest(name=name):
+                self.assertEqual(self.reason(self.update(direct, REOPEN, name=name)), reason)
+        for arguments in ({**REOPEN, "number": 7}, {**REOPEN, "title": "again"}, {"state": " Open "},
+                          {**REOPEN, "repository": "solo-owner/widget"}):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.reason(self.update(direct, arguments)), reason)
+        for wrapper_input in ({"name": "pull_request_update", "arguments": REOPEN},
+                              {"tool_name": "t3-code__pull_request_update", "tool_input": json.dumps(REOPEN)},
+                              {"tool_name": "mcp__t3-code__pull_request_update", "tool_input": REOPEN}):
+            with self.subTest(dispatched=wrapper_input):
+                payload = {"hook_event_name": "PreToolUse", "tool_name": "mcp__t3-code__tool_call",
+                           "cwd": str(direct), "tool_input": wrapper_input}
+                self.assertEqual(self.reason(payload), reason)
+
+    def test_direct_route_allows_every_other_pull_request_change(self):
+        direct = self.repository(fork=False, name="reopen-edit")
+        for arguments in ({"title": "t"}, {"state": "closed"}, {"ready": True}, {"ready": False},
+                          {"body": "b", "addLabels": ["x"]}, {"number": 7}, {}, {"state": None},
+                          {"state": ["open"]}):
+            with self.subTest(arguments=arguments):
+                self.assertIsNone(vcs_guard.guard(self.update(direct, arguments)))
+        dispatched = {"hook_event_name": "PreToolUse", "tool_name": "mcp__t3-code__tool_call", "cwd": str(direct),
+                      "tool_input": {"name": "pull_request_update", "arguments": {"state": "closed"}}}
+        self.assertIsNone(vcs_guard.guard(dispatched))
+        for command in ("gh pr close 7", "gh pr edit 7 --title x", "gh pr ready 7", "gh pr view 7",
+                        "gh pr list --state closed", "echo reopen", "gh pr comment 7 --body reopen"):
+            with self.subTest(command=command):
+                self.assertIsNone(vcs_guard.guard(self.gh(direct, command)))
+
+    def test_pr_route_allows_every_reopen(self):
+        work = self.repository(fork=False, name="reopen-pr")
+        self.git("-C", str(work), "config", "agents.route", "pr")
+        # A reopen pushes nothing, so the checked-out default branch is not its head.
+        self.assertIsNotNone(vcs_guard.guard(self.gh(work)))
+        # Several GitHub remotes leave gh pr create's base to gh; a reopen names its PR.
+        self.git("-C", str(work), "remote", "add", "other", "https://github.com/someone/else.git")
+        for command in ("gh pr reopen 7", "gh pr reopen https://github.com/solo-owner/widget/pull/7",
+                        "gh pr reopen 7 --repo someone/else", "gh pr reopen https://github.com/someone/else/pull/7"):
+            with self.subTest(command=command):
+                self.assertIsNone(vcs_guard.guard(self.gh(work, command)))
+        for repository in (None, "solo-owner/widget", "someone/else"):
+            with self.subTest(repository=repository):
+                arguments = {**REOPEN, "repository": repository} if repository else REOPEN
+                self.assertIsNone(vcs_guard.guard(self.update(work, arguments)))
+        # Without origin's default branch, gh pr create is denied, but a reopen has no head to check.
+        self.git("-C", str(work), "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+        self.assertIn("default branch of origin is unknown", self.reason(self.gh(work)))
+        self.assertIsNone(vcs_guard.guard(self.gh(work, "gh pr reopen 7")))
+        self.assertIsNone(vcs_guard.guard(self.update(work, REOPEN)))
+
+    def test_direct_route_allows_a_reopen_on_another_repository(self):
+        direct = self.repository(fork=False, name="reopen-other")
+        for configured in (False, True):
+            if configured:
+                self.git("-C", str(direct), "config", "agents.route", "direct")
+            with self.subTest(configured=configured):
+                reason = self.reason(self.gh(direct))
+                for command in ("gh pr reopen 7 --repo someone/else",
+                                "gh pr reopen https://github.com/someone/else/pull/7",
+                                # gh takes the repository from a URL over --repo.
+                                "gh pr reopen https://github.com/someone/else/pull/7 -R solo-owner/widget"):
+                    with self.subTest(command=command):
+                        self.assertIsNone(vcs_guard.guard(self.gh(direct, command)))
+                self.assertIsNone(vcs_guard.guard(self.update(direct, {**REOPEN, "repository": "someone/else"})))
+                # Any spelling of origin is still this repository's PR, and gh ignores an empty --repo.
+                for command in ("gh pr reopen 7 --repo ''", "gh pr reopen 7 --repo=", "gh pr reopen 7 -R ' '",
+                                "gh pr reopen 7 -R someone/else --repo ''",
+                                "gh pr reopen https://github.com/solo-owner/widget/pull/7 -R someone/else",
+                                "gh pr reopen 7 --repo github.com/Solo-Owner/Widget",
+                                "gh pr reopen HTTPS://GITHUB.COM/solo-owner/widget/pull/7/files"):
+                    with self.subTest(command=command):
+                        self.assertEqual(self.reason(self.gh(direct, command)), reason)
+                self.assertEqual(self.reason(self.update(direct, {**REOPEN, "repository": "Solo-Owner/widget"})),
+                                 reason)
+
+    def test_fork_routes_reopen_only_on_upstream(self):
+        for ahead in (False, True):
+            work = self.repository(ahead=ahead, name=f"reopen-fork-{ahead}")
+            with self.subTest(carry=ahead):
+                reason = self.reason(self.gh(work))
+                self.assertIn("gh pr create --repo upstream-owner/widget", reason)
+                self.assertEqual(self.reason(self.gh(work, "gh pr reopen 7")), reason)
+                self.assertEqual(self.reason(self.update(work, REOPEN)), reason)
+                self.assertIsNone(vcs_guard.guard(self.gh(work, "gh pr reopen 7 --repo upstream-owner/widget")))
+                self.assertIsNone(vcs_guard.guard(
+                    self.gh(work, "gh pr reopen https://github.com/upstream-owner/widget/pull/7")))
+                self.assertIsNone(vcs_guard.guard(
+                    self.update(work, {**REOPEN, "repository": "upstream-owner/widget"})))
+                # The fork's own PRs are the ones it does not take.
+                self.assertEqual(self.reason(self.gh(work, "gh pr reopen 7 --repo origin-owner/widget")), reason)
+                self.assertEqual(self.reason(self.update(work, {**REOPEN, "repository": "origin-owner/widget"})),
+                                 reason)
+                self.assertEqual(self.reason(self.gh(work, "gh pr reopen 7 --repo ''")), reason)
+                self.assertEqual(self.reason(self.update(work, {**REOPEN, "repository": " "})), reason)
+
+    def test_external_route_allows_a_reopen(self):
+        external = self.repository(fork=False, name="reopen-theirs")
+        self.write_hosts_user("other-person")
+        self.assertIsNone(vcs_guard.guard(self.gh(external, "gh pr reopen 7")))
+        self.assertIsNone(vcs_guard.guard(self.update(external, REOPEN)))
+
+    def test_a_reopen_does_not_ask_to_carry_the_change(self):
+        # The carry reminder belongs to the PR's opening, not to a reopen that echoes its URL.
+        fork = self.repository(ahead=False, name="reopen-remind")
+        output = {"stdout": "Reopened https://github.com/upstream-owner/widget/pull/7"}
+        payload = {**self.gh(fork, "gh pr reopen 7 --repo upstream-owner/widget"),
+                   "hook_event_name": "PostToolUse", "tool_response": output}
+        self.assertIsNone(vcs_guard.remind(payload))
+        created = {**payload, "tool_input": {"command": "gh pr create --repo upstream-owner/widget"}}
+        self.assertIsNotNone(vcs_guard.remind(created))
+
+    def test_reopen_parsing_edge_cases(self):
+        self.assertEqual(vcs_guard.parse_gh(["gh", "pr", "close", "7", "-c", "will reopen"]), None)
+        # As in pflag, a value-taking letter takes the rest of its bundle: -Rc is --repo c.
+        self.assertEqual(vcs_guard.parse_gh(["gh", "pr", "reopen", "-Rc", "a/b", "7"]),
+                         vcs_guard.GhCreate("c", reopen=True))
+        self.assertEqual(vcs_guard.parse_gh(["gh", "-R", "a/b", "pr", "reopen", "#7"]),
+                         vcs_guard.GhCreate("a/b", reopen=True))
+        self.assertEqual(vcs_guard.parse_gh(["gh", "pr", "reopen", "-c", "https://github.com/x/y/pull/1", "7"]),
+                         vcs_guard.GhCreate(None, reopen=True))
+        self.assertEqual(vcs_guard.parse_gh(["gh", "pr", "reopen", "https://github.com/x/y/pull/1", "-R", "a/b"]),
+                         vcs_guard.GhCreate("x/y", reopen=True))
+        # A value-taking option without its value leaves the command to gh.
+        self.assertIsNone(vcs_guard.guard(self.gh(self.root, "gh pr reopen 7 --comment")))
+        self.assertEqual(vcs_guard.parse_gh(["gh", "pr", "reopen", "https://www.github.com/x/y/pull/1"]),
+                         vcs_guard.GhCreate("x/y", reopen=True))
+
+    def test_every_provider_dispatches_a_reopen_to_the_guard(self):
+        direct = self.repository(fork=False, name="reopen-providers")
+        expected = self.reason(self.gh(direct))
+        for provider in ("claude", "codex"):
+            with self.subTest(provider=provider):
+                decision = native.dispatch(provider, self.update(direct, REOPEN))
+                self.assertEqual(decision["hookSpecificOutput"]["permissionDecisionReason"], expected)
+                self.assertEqual(native.dispatch(provider, self.update(direct, {"title": "t"})), {})
+        antigravity = {"conversationId": "c", "cwd": str(direct), "hookEventName": "PreToolUse",
+                       "workspacePaths": [str(direct)],
+                       "toolCall": {"id": "call_1", "name": "mcp_t3-code_pull_request_update", "args": REOPEN}}
+        self.assertEqual(native.dispatch("antigravity", antigravity), {"decision": "deny", "reason": expected})
+        grok = {"hookEventName": "pre_tool_use", "hook_event_name": "PreToolUse", "sessionId": "s",
+                "session_id": "s", "cwd": str(direct), "toolName": "t3-code__pull_request_update",
+                "tool_name": "t3-code__pull_request_update", "toolInput": REOPEN, "tool_input": REOPEN,
+                "toolInputTruncated": False}
+        decision = native.dispatch("grok", grok)
+        self.assertEqual(decision["hookSpecificOutput"]["permissionDecisionReason"], expected)
+        for state in ("open", " OPEN "):
+            with self.subTest(grok_nested=state):
+                nested = {"tool_name": "t3-code__pull_request_update", "tool_input": {"state": state}}
+                decision = native.dispatch("grok", {**grok, "toolInput": nested, "tool_input": nested})
+                self.assertEqual(decision["hookSpecificOutput"]["permissionDecisionReason"], expected)
+        edit = {"conversationId": "c", "cwd": str(direct), "hookEventName": "PreToolUse",
+                  "workspacePaths": [str(direct)],
+                  "toolCall": {"id": "call_2", "name": "mcp_t3-code_pull_request_update", "args": {"ready": True}}}
+        self.assertNotIn("decision", native.dispatch("antigravity", edit) or {})
 
 
 if __name__ == "__main__":

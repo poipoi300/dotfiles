@@ -266,16 +266,29 @@ or pull on the default branch (mid-operation too) unless it only fast-forwards f
 default branch (`git pull --ff-only`, optionally `origin <default>`; `git merge --ff-only
 origin/<default>`), and a `gh pr create` that targets another repository, runs on the default
 branch (or names it with `--head`), or leaves gh to pick the base among several GitHub remotes
-without `--repo <origin>`. T3 Code's `pull_request_create` is judged like `gh pr create` without
-`--repo`, even when it names another `environmentId`, so it is no way around a denied `gh pr
-create`; its deny reasons name `gh pr create`. It is judged in the call's `cwd`, or, when that
-folder is not a repository, in the one repository directly inside it, which is where T3 opens the
-PR. Like T3, that search skips hidden folders, `node_modules` and links that leave the folder;
-unlike T3, it doesn't read `t3.json`, look a level deeper, or set aside a worktree beside the
-repository, and where it finds no single repository it allows the call. T3 goes by the thread's
+without `--repo <origin>`. Reopening a closed PR puts it in front of reviewers again, so `gh pr
+reopen` of this repository's PR gets `gh pr create`'s decision, deny reason included. A reopen
+pushes nothing, so a `pr` repository allows every reopen, even before origin's default branch is
+known, and the other routes allow one that names a repository other than origin (a non-empty
+`--repo`, or the repository of a PR URL selector, which gh prefers); a fork's PR goes to upstream,
+so reopening one on the fork is denied. A configured route that can't be applied still denies every
+reopen. Closing, editing or marking a PR ready stays allowed. `gh api` (a `PATCH` to `state=open`,
+GraphQL `reopenPullRequest`) is not recognized, as it is not for creating PRs, and a GitHub
+Enterprise PR URL is not read as naming a repository, so the reopen is judged as this repository's.
+T3 Code's `pull_request_create` is judged like `gh pr create` without `--repo`, and its
+`pull_request_update` with `state: "open"` like `gh pr reopen` (its `repository` argument as
+`--repo`), even when they name another `environmentId`, so they are no way around a denied `gh pr
+create`; their deny reasons name `gh pr create`. An update that sets `state: "open"` is judged as a
+reopen even when it also changes other fields or the PR is already open; one without it (title,
+body, labels, reviewers, `ready`, `state: "closed"`) is allowed. A call is judged in its `cwd`, or,
+when that folder is not a repository, in the one repository directly inside it, which is where T3
+opens the PR. Like T3, that search skips hidden folders, `node_modules` and links that leave the
+folder; unlike T3, it doesn't read `t3.json`, look a level deeper, or set aside a worktree beside
+the repository, and where it finds no single repository it allows the call. T3 goes by the thread's
 folder, not the agent's current directory, so after a `cd` into another repository the guard judges
-a different repository than the one T3 uses. Each provider registers the tool:
-`vcs_guard.PR_TOOL_MATCHER` for Claude and Codex, the exact name for Antigravity, and `*` for Grok.
+a different repository than the one T3 uses. Each provider registers the tools, named once in
+`vcs_guard.PR_OPEN_TOOLS`: `vcs_guard.PR_TOOL_MATCHER` for Claude and Codex, the exact names for
+Antigravity, and `*` for Grok.
 A call through T3's `tool_call` dispatcher reaches the guard through the browser router's
 `tool_call` registration, so it goes unguarded while `app_router` fails to import. Two things about
 T3's server are assumed, not checked: it opens the PR on origin, and it follows gh's recorded

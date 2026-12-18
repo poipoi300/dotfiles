@@ -111,9 +111,9 @@ state, `config.json`, `projects/`, or `skills`).
   and native edits to managed entries are refused as drift.
 - Hooks: both get the route guard and the model guard (rate-derived ultra-tier opt-in, Antigravity
   `3p` inheritance block, and Claude `>150k` transcript fork block) on their shell and delegation
-  calls, the route guard also on T3 `pull_request_create`, and Grok also gets the RTK rewrite and
-  the route reminder after a PR opens. Grok cuts the long strings of a tool input over 128 KiB but
-  runs the whole command, so a truncated shell call is
+  calls, the route guard also on T3 `pull_request_create` and `pull_request_update`, and Grok
+  also gets the RTK rewrite and the route reminder after a PR opens. Grok cuts the long strings of
+  a tool input over 128 KiB but runs the whole command, so a truncated shell call is
   denied with a reason asking for a shorter command. Antigravity gets the usage snapshot at
   `SessionStart`. Grok Build 1.0.92 discards `additionalContext` on both `SessionStart` and
   `UserPromptSubmit`, so Grok registers a `*` `PreToolUse` matcher that injects the usage snapshot

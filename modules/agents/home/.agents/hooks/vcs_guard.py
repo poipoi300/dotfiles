@@ -1,9 +1,12 @@
 """Steer git work to where ``fix-route`` says it goes, without the agent knowing the route.
 
 PreToolUse denies a commit, push, or ``gh pr create`` that misses the route; each reason is
-the whole instruction for an agent that has never heard of routes. T3 Code's
-``pull_request_create`` gets the decision ``gh pr create`` without ``--repo`` gets, judged in the
-directory the tool call reports, so the tool is not a way around a denied ``gh pr create``.
+the whole instruction for an agent that has never heard of routes. Reopening a closed PR puts it
+in front of reviewers again, so ``gh pr reopen`` of this repository's PR gets ``gh pr create``'s
+decision. A reopen pushes nothing, so it is allowed where the route takes PRs (``pr``) and for a PR
+it names on a repository other than origin. T3 Code's ``pull_request_create``, and its
+``pull_request_update`` with ``state: "open"``, get the decision of the matching gh command, judged in
+the directory the tool call reports, so the tools are not a way around a denied ``gh pr create``.
 PostToolUse reminds the agent to carry a change, or to ask about carrying it, after its upstream
 PR opens.
 
@@ -52,10 +55,11 @@ _GIT_VALUES = {"-c", "--exec-path", "--namespace", "--config-env", "--super-pref
 _PUSH_VALUES = {"--repo", "--receive-pack", "--exec", "-o", "--push-option"}
 _GH_VALUES = {
     "--repo", "--hostname", "--title", "--body", "--body-file", "--assignee", "--reviewer", "--label",
-    "--project", "--milestone", "--head", "--base", "--template", "--recover", "--jq",
+    "--project", "--milestone", "--head", "--base", "--template", "--recover", "--jq", "--comment",
 }
-# Short options of ``gh pr create`` that take a value, alone or at the end of a bundle such as ``-fR``.
-_GH_SHORT_VALUES = set("RtbFarlpmHBT")
+# Short options of ``gh pr create`` and ``gh pr reopen`` that take a value, alone or at the end of a
+# bundle such as ``-fR``.
+_GH_SHORT_VALUES = set("RtbFarlpmHBTc")
 # ``git rebase`` options whose value is the next word.
 _REBASE_VALUES = {"--onto", "-s", "--strategy", "-X", "--strategy-option", "-x", "--exec", "--empty",
                   "--whitespace", "-C"}
@@ -73,18 +77,22 @@ _COMMIT_VALUES = {"-m", "--message", "-F", "--file", "-C", "--reuse-message", "-
                   "--trailer", "--pathspec-from-file", "-S", "--gpg-sign"}
 _FORK_ROUTES = ("upstream", "upstream+carry")
 
-# T3 Code's tools that push a branch and open its pull request. The only owner of these names:
-# register.py builds the provider matchers from them.
-PR_CREATE_TOOLS = ("pull_request_create",)
-_PR_NAMES = "|".join(PR_CREATE_TOOLS)
+# T3 Code's tools that can open a pull request: ``pull_request_create`` pushes a branch and opens its
+# PR, and ``pull_request_update`` reopens a closed one. The only owner of these names: register.py
+# builds the provider matchers from them.
+PR_OPEN_TOOLS = ("pull_request_create", "pull_request_update")
+_PR_NAMES = "|".join(PR_OPEN_TOOLS)
 # Claude and Codex name MCP tools mcp__<server>__<tool>; the T3 server is t3-code or t3-code-direct.
 PR_TOOL_MATCHER = rf"^mcp__t3[-_]code(?:[-_]direct)?__(?:{_PR_NAMES})$"
-ANTIGRAVITY_PR_TOOLS = tuple(f"mcp_t3-code_{name}" for name in PR_CREATE_TOOLS)
+ANTIGRAVITY_PR_TOOLS = tuple(f"mcp_t3-code_{name}" for name in PR_OPEN_TOOLS)
 # The same tools as Claude, Codex, Antigravity (mcp_t3-code_) and Grok (t3-code__) name them.
 _T3_PREFIX = r"(?:mcp__t3[-_]code(?:[-_]direct)?__|mcp_t3[-_]code(?:[-_]direct)?_|t3[-_]code(?:[-_]direct)?__)"
-_PR_TOOL = re.compile(rf"^{_T3_PREFIX}(?:{_PR_NAMES})$")
+_PR_TOOL = re.compile(rf"^{_T3_PREFIX}(?P<tool>{_PR_NAMES})$")
 # T3's deferred-tool dispatcher names the tool it calls, with or without the server prefix.
-_PR_TOOL_INNER = re.compile(rf"^{_T3_PREFIX}?(?:{_PR_NAMES})$")
+_PR_TOOL_INNER = re.compile(rf"^{_T3_PREFIX}?(?P<tool>{_PR_NAMES})$")
+# ``gh pr reopen`` takes the PR's repository from a URL selector.
+_PR_URL = re.compile(r"^https?://(?:www\.)?github\.com/(?P<repo>[^/\s]+/[^/\s]+)/pull/\d+(?:[/?#].*)?$",
+                     re.IGNORECASE)
 _T3_DISPATCH = re.compile(rf"^{_T3_PREFIX}tool_call$")
 
 
@@ -101,8 +109,11 @@ class Push:
 
 @dataclass(frozen=True)
 class GhCreate:
+    """A PR that ``gh pr create`` opens, or that ``gh pr reopen`` (``reopen``) opens again; a reopen has no head."""
+
     repo: str | None
     head: str | None = None
+    reopen: bool = False
 
 
 @dataclass(frozen=True)
@@ -136,7 +147,7 @@ def remind(payload: dict) -> dict | None:
 def _guard(payload: dict) -> dict | None:
     if payload.get("hook_event_name") not in (None, "PreToolUse"):
         return None
-    created = _t3_pr_create(payload)
+    created = _t3_pr_open(payload)
     if created is not None:
         raw_cwd = payload.get("cwd")
         directory = Path(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else Path.cwd()
@@ -184,7 +195,8 @@ def _remind(payload: dict) -> dict | None:
     cache: dict[str, object] = {}
     for cwd, argv, _gh_repo in script:
         created = parse_gh(argv)
-        if cwd is None or not isinstance(created, GhCreate) or created.repo is None:
+        # A reopened PR was announced when it opened.
+        if cwd is None or not isinstance(created, GhCreate) or created.repo is None or created.reopen:
             continue
         route = _cached_route(cwd, cache)
         if route is _NOT_A_REPO and base is not None:
@@ -228,23 +240,27 @@ def _script(payload: dict) -> list[tuple[Path | None, list[str], object]] | None
     return _parse_script(command, base)
 
 
-def _t3_pr_create(payload: dict) -> GhCreate | None:
-    """The pull request a T3 PR tool call opens, as ``gh pr create`` would see it; None for any other call.
+def _t3_pr_open(payload: dict) -> GhCreate | None:
+    """The pull request a T3 PR tool call opens, as gh would see it; None for any other call.
 
-    The tool has no repository argument, and ``head`` names a branch to push in place of the
-    current one. Grok nests a deferred tool's arguments one level down, and T3's ``tool_call``
-    dispatcher carries them as a dict or a JSON string."""
+    ``pull_request_create`` has no repository argument, and ``head`` names a branch to push in place
+    of the current one. ``pull_request_update`` opens a PR only with ``state: "open"``, which is
+    ``gh pr reopen``, on its ``repository`` argument if given. Grok nests a deferred tool's
+    arguments one level down, and T3's ``tool_call`` dispatcher carries them as a dict or a JSON
+    string."""
     name = payload.get("tool_name")
     arguments = payload.get("tool_input")
     if not isinstance(name, str) or not isinstance(arguments, dict):
         return None
     dispatched = _T3_DISPATCH.fullmatch(name) is not None
-    if not dispatched and _PR_TOOL.fullmatch(name) is None:
+    matched = None if dispatched else _PR_TOOL.fullmatch(name)
+    if not dispatched and matched is None:
         return None
     inner = arguments.get("name") or arguments.get("tool_name")
     if isinstance(inner, str) and ("arguments" in arguments or "tool_input" in arguments):
         # The dispatcher trims the name it calls.
-        if _PR_TOOL_INNER.fullmatch(inner.strip()) is None:
+        matched = _PR_TOOL_INNER.fullmatch(inner.strip())
+        if matched is None:
             return None
         arguments = arguments["arguments"] if "arguments" in arguments else arguments["tool_input"]
         if isinstance(arguments, str):
@@ -256,6 +272,13 @@ def _t3_pr_create(payload: dict) -> GhCreate | None:
         return None
     if not isinstance(arguments, dict):
         return None
+    if matched["tool"] == "pull_request_update":
+        state = arguments.get("state")
+        if not isinstance(state, str) or state.strip().lower() != "open":
+            return None
+        repository = arguments.get("repository")
+        repository = repository.strip() if isinstance(repository, str) else ""
+        return GhCreate(repo=repository or None, reopen=True)
     head = arguments.get("head")
     head = head.strip() if isinstance(head, str) else ""
     return GhCreate(repo=None, head=head or None)
@@ -279,7 +302,7 @@ def _only_nested_repository(directory: Path) -> Path | None:
 def _may_match(command: str) -> bool:
     if "git" in command and _GIT_MUTATION.search(command):
         return True
-    return "gh" in command and "pr" in command and "create" in command
+    return "gh" in command and "pr" in command and ("create" in command or "reopen" in command)
 
 
 def _consider(cwd: Path | None, argv: list[str], cache: dict[str, object], moved: bool = False,
@@ -308,7 +331,7 @@ def _decide(cwd: Path, cache: dict[str, object], *, moved: bool, gh_repo: object
     if route is _NOT_A_REPO:
         return None
     if isinstance(route, fix_route.DefaultBranchUnknown):
-        return _unknown_default(route, push, replay)
+        return _unknown_default(route, push, replay, created)
     if isinstance(route, fix_route.ConfiguredRouteError):
         return _configured_failure(route, directory, cache, moved, push, replay)
     # Login unknown: nothing here is a clear violation. A crashed decide() is not this route,
@@ -350,11 +373,12 @@ def _decide(cwd: Path, cache: dict[str, object], *, moved: bool, gh_repo: object
         return None
     if known.route == "external":
         return None
+    if created.reopen and (known.route == "pr" or _names_another_repo(created, known)):
+        return None
     if known.route == "pr":
         return _pr_create_decision(known, created, directory, moved, gh_repo)
     if known.route == "direct":
-        if known.source != "config" and created.repo is not None and known.origin_repo \
-                and not fix_route.same_repo(created.repo, known.origin_repo):
+        if known.source != "config" and _names_another_repo(created, known):
             # Offline, a fork without an upstream remote looks like the user's own repository.
             return None
         repo = known.origin_repo or "This repository"
@@ -382,12 +406,16 @@ def _configured_failure(error: fix_route.ConfiguredRouteError, directory: Path, 
                  f"opened until it is fixed: {problem}")
 
 
-def _unknown_default(error: fix_route.DefaultBranchUnknown, push: object, replay: object) -> dict | None:
+def _unknown_default(error: fix_route.DefaultBranchUnknown, push: object, replay: object,
+                     created: GhCreate | None = None) -> dict | None:
     """A configured route is stated in terms of origin's default branch, which cannot be read.
 
     Without it a commit on the default branch looks like any other, so deny rather than allow.
     """
     if isinstance(push, Push) and push.dry_run:
+        return None
+    # A pr route takes every reopen, whatever its default branch.
+    if isinstance(created, GhCreate) and created.reopen and error.route == "pr":
         return None
     if isinstance(replay, Replay) and (error.route != "pr" or not _replays_commits(replay, None)):
         return None
@@ -425,6 +453,12 @@ def _pr_create_decision(route: fix_route.Route, created: GhCreate, directory: Pa
                      f"not from its {route.default_branch}. git switch -c <branch>, commit there, "
                      "git push -u origin HEAD, then gh pr create.")
     return None
+
+
+def _names_another_repo(created: GhCreate, route: fix_route.Route) -> bool:
+    """True when a PR names its repository and that repository is not origin's."""
+    return created.repo is not None and bool(route.origin_repo) \
+        and not fix_route.same_repo(created.repo, route.origin_repo)
 
 
 def _head_is_default(head: str, route: fix_route.Route) -> bool:
@@ -954,12 +988,13 @@ def _git_subcommand(argv: list[str], cwd: Path) -> tuple[Path, str, list[str]] |
 
 
 def parse_gh(argv: list[str]) -> GhCreate | object | None:
-    """``gh pr create`` and the last ``--repo``/``-R`` value, or None when it is a different command."""
+    """``gh pr create`` or ``gh pr reopen`` and the PR's repository, or None when it is a different command.
+
+    The repository is the last ``--repo``/``-R`` value, or for a reopen the one a PR URL names."""
     if not argv or Path(argv[0]).name != "gh":
         return None
     repo = None
     head = None
-    saw_repo = False
     positionals: list[str] = []
     index = 1
     while index < len(argv):
@@ -974,7 +1009,6 @@ def parse_gh(argv: list[str]) -> GhCreate | object | None:
             found_repo, found_head, used = group
             if found_repo is not None:
                 repo = found_repo
-                saw_repo = True
             if found_head is not None:
                 head = found_head
             index += used
@@ -983,12 +1017,10 @@ def parse_gh(argv: list[str]) -> GhCreate | object | None:
             if index + 1 >= len(argv):
                 return _AMBIGUOUS
             repo = argv[index + 1]
-            saw_repo = True
             index += 2
             continue
         if token.startswith("--repo="):
             repo = token.split("=", 1)[1]
-            saw_repo = True
             index += 1
             continue
         if token == "--head":
@@ -1014,9 +1046,18 @@ def parse_gh(argv: list[str]) -> GhCreate | object | None:
             continue
         positionals.append(token)
         index += 1
+    if repo is not None and not repo.strip():
+        # gh ignores an empty --repo (falling back to GH_REPO or its default) and rejects a blank one.
+        repo = None
+    if positionals[:2] == ["pr", "reopen"]:
+        # gh takes the repository from a URL selector over --repo.
+        url = _PR_URL.match(positionals[2]) if len(positionals) > 2 else None
+        if url:
+            return GhCreate(url["repo"], reopen=True)
+        return GhCreate(repo, reopen=True)
     if positionals[:2] != ["pr", "create"]:
         return None
-    return GhCreate(repo if saw_repo else None, head)
+    return GhCreate(repo, head)
 
 
 def _gh_short_group(argv: list[str], index: int) -> tuple[str | None, str | None, int] | object:
