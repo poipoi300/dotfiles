@@ -108,6 +108,32 @@ _CHECK_LOGIN_FORM = r"""
 }
 """
 
+# Runs in one call, in a realm the page's scripts can't reach (a WebDriver BiDi sandbox): checks the
+# top-level page and its form, sets both values through the native setter, checks again after the
+# page's input handlers ran, and only then submits. Values go into properties, never attributes.
+FILL_LOGIN_FORM = (
+    "({origin, url, selectors, username, password}) => {\n"
+    "    const check = " + _CHECK_LOGIN_FORM.strip() + ";\n"
+    r"""
+    const unchanged = () => window.top === window && document.URL === url && check({origin, selectors});
+    if (!unchanged()) return false;
+    const [form, user, secret, submit] = selectors.map(selector => document.querySelector(selector));
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    for (const [input, value] of [[user, username], [secret, password]]) {
+        setValue.call(input, value);
+        for (const type of ["input", "change"]) input.dispatchEvent(new Event(type, {bubbles: true}));
+    }
+    if (!unchanged()) {
+        setValue.call(secret, "");
+        return false;
+    }
+    form.requestSubmit(submit);
+    return true;
+}
+"""
+)
+_MAX_SELECTOR = 1024
+
 
 class VaultError(Exception):
     """Sanitized failure with a fixed machine-readable reason code."""
@@ -913,6 +939,50 @@ def exec_with_secrets(
         raise VaultError("command_not_found", "The command was not found.") from None
     except OSError:
         raise VaultError("exec_failed", "The command could not be started.") from None
+
+
+def fill_login(
+    item_id: str, page_url: str, selectors: tuple[str, str, str, str] | list[str], *,
+    evaluate: Callable[[str, dict[str, object]], object], environ: Mapping[str, str] = os.environ,
+) -> dict[str, object]:
+    """Fill and submit a page's login form with one item's username and password.
+
+    ``page_url`` is the browser's current top-level address; the item must be saved for it, as for
+    ``git-credential``. ``evaluate(source, arguments)`` runs ``FILL_LOGIN_FORM`` in that page, in a
+    realm its scripts can't reach, and returns its result. The values go only to ``evaluate``. A
+    ``VaultError`` it raises, such as a timeout, passes through with its own reason; any other
+    exception counts as a page that didn't match.
+    """
+    item_id = _item_id(item_id)
+    if (
+        not isinstance(selectors, (tuple, list)) or len(selectors) != 4
+        or not all(isinstance(selector, str) and 0 < len(selector) <= _MAX_SELECTOR for selector in selectors)
+    ):
+        raise VaultError("invalid_arguments", "Invalid arguments.")
+    requested = _https_url(page_url)
+    not_saved = VaultError("not_saved_for_site", "This item isn't saved for the page's address.")
+    if requested is None:
+        raise not_saved
+    entry = _read_entry(item_id, _Vault(environ))
+    data = entry.get("data") if isinstance(entry.get("data"), Mapping) else {}
+    if not saved_uri_allows(page_url, data.get("uris") or ()):
+        raise not_saved
+    stamp = time.time()
+    username = _field_value(entry, "username", stamp)["value"]
+    password = _field_value(entry, "password", stamp)["value"]
+    arguments = {"origin": requested[0], "url": page_url, "selectors": list(selectors),
+                 "username": username, "password": password}
+    try:
+        filled = evaluate(FILL_LOGIN_FORM, arguments) is True
+    except VaultError:
+        raise
+    except Exception:
+        filled = False
+    if not filled:
+        raise VaultError(
+            "form_mismatch", "The page's login form didn't match the selectors, or the page changed while filling.",
+        )
+    return {"ok": True, "id": item_id, "filled": True}
 
 
 def _build_parser() -> _SilentArgumentParser:

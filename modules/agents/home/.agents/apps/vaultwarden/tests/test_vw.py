@@ -105,6 +105,7 @@ GUARDED = "0d0b1a77-0000-4000-8000-000000000005"
 SECRET = "dummy-shop-password"
 MASTER = "dummy-master-password"
 KDF_ROUNDS = 1000
+FILL_SELECTORS = ("#login", "#user", "#password", "#submit")
 
 
 def _protected_key(password: str, email: str = EMAIL, rounds: int = KDF_ROUNDS) -> str:
@@ -685,6 +686,81 @@ class VaultReadTests(unittest.TestCase):
             self.assert_refused("no_such_field", FakeRbw(), lambda: vw.exec_with_secrets(
                 SHOP, ["P=password", "Q=missing"], ["tool"], environ=self.env))
         launched.assert_not_called()
+
+    def fill(self, page_url, fake=None, item=SHOP, answer=True):
+        calls = []
+
+        def evaluate(source, arguments):
+            calls.append((source, arguments))
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        result = self.run_with(fake or FakeRbw(), lambda: vw.fill_login(
+            item, page_url, FILL_SELECTORS, evaluate=evaluate, environ=self.env))
+        return result, calls
+
+    def test_fill_login_hands_values_only_to_its_saved_site(self):
+        page = "https://www.shop.example.test/signin?next=%2Fcart"
+        result, calls = self.fill(page)
+        self.assertEqual(result, {"ok": True, "id": SHOP, "filled": True})
+        [(source, arguments)] = calls
+        self.assertIs(source, vw.FILL_LOGIN_FORM)
+        self.assertEqual(arguments, {"origin": "https://www.shop.example.test", "url": page,
+                                     "selectors": list(FILL_SELECTORS), "username": "agent", "password": SECRET})
+        for page in ("https://shop.example.test/signin", "http://www.shop.example.test/signin",
+                     "https://www.shop.example.test.attacker.test/signin", "https://www.shop.example.test:8443/",
+                     "https://agent@www.shop.example.test/signin", "about:blank", "javascript:void(0)", ""):
+            with self.subTest(page=page):
+                calls = []
+                with self.assertRaises(vw.VaultError) as caught:
+                    _, calls = self.fill(page)
+                self.assertEqual(caught.exception.reason, "not_saved_for_site")
+                self.assertEqual(calls, [])
+        prefixed = _entry(SHOP, "Shop", "https://www.shop.example.test/account")
+        prefixed["data"]["uris"][0]["match_type"] = 2
+        self.assertTrue(self.fill("https://www.shop.example.test/account/login", FakeRbw(get=prefixed))[0]["filled"])
+        with self.assertRaises(vw.VaultError) as caught:
+            self.fill("https://www.shop.example.test/other/login", FakeRbw(get=prefixed))
+        self.assertEqual(caught.exception.reason, "not_saved_for_site")
+
+    def test_fill_login_reports_a_page_that_refused_without_its_values(self):
+        for answer in (False, None, "true", RuntimeError(f"echo {SECRET}")):
+            with self.subTest(answer=answer):
+                with self.assertRaises(vw.VaultError) as caught:
+                    self.fill("https://www.shop.example.test/signin", answer=answer)
+                self.assertEqual(caught.exception.reason, "form_mismatch")
+                self.assertNotIn(SECRET, caught.exception.message)
+                self.assertIsNone(caught.exception.__context__)
+
+    def test_fill_login_passes_on_the_transport_s_own_errors(self):
+        # A timeout or a dead browser isn't a form mismatch: a retry could submit the form twice.
+        refusal = vw.VaultError("timeout", "The browser didn't answer in time.")
+        with self.assertRaises(vw.VaultError) as caught:
+            self.fill("https://www.shop.example.test/signin", answer=refusal)
+        self.assertIs(caught.exception, refusal)
+
+    def test_fill_login_keeps_every_get_protection(self):
+        page = "https://www.shop.example.test/signin"
+        for reason, item, fake in (("excluded", VAULT_BY_NAME, FakeRbw()), ("reprompt_required", GUARDED, FakeRbw()),
+                                   ("locked", SHOP, FakeRbw(unlocked=False)), ("invalid_arguments", "nope", FakeRbw())):
+            with self.subTest(reason=reason):
+                with self.assertRaises(vw.VaultError) as caught:
+                    self.fill(page, fake, item=item)
+                self.assertEqual(caught.exception.reason, reason)
+        anonymous = _entry(SHOP, "Shop", page)
+        anonymous["data"]["username"] = ""
+        with self.assertRaises(vw.VaultError) as caught:
+            self.fill(page, FakeRbw(get=anonymous))
+        self.assertEqual(caught.exception.reason, "field_empty")
+        for selectors in ((), ("#a", "#b", "#c"), ("#a", "#b", "#c", ""), ("#a", "#b", "#c", 4)):
+            with self.subTest(selectors=selectors):
+                fake = FakeRbw()
+                with self.assertRaises(vw.VaultError) as caught:
+                    self.run_with(fake, lambda selectors=selectors: vw.fill_login(
+                        SHOP, page, selectors, evaluate=lambda *_: True, environ=self.env))
+                self.assertEqual(caught.exception.reason, "invalid_arguments")
+                self.assertEqual(fake.calls, [])
 
     def test_cli_helpers_keep_secrets_out_of_their_own_output(self):
         bin_dir = Path(self.tmp.name) / "bin"
