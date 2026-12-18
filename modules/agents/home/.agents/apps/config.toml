@@ -1,0 +1,2 @@
+# App id that `requires = ["password-manager"]` resolves to.
+password_manager = "vaultwarden"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 import hashlib
 import json
@@ -51,6 +51,11 @@ _ACCOUNT_KEYS = frozenset({
     "triggers", "preferences", "procedures", "settings",
 })
 _SCALAR_TYPES = (str, int, float, bool)
+
+# Apps that sign in require this alias; `apps/config.toml` names the manager app it resolves to.
+PASSWORD_MANAGER_ALIAS = "password-manager"
+DEFAULT_PASSWORD_MANAGER = "vaultwarden"
+APPS_CONFIG_FILE = "config.toml"
 
 _CONTROL_KEYWORDS = frozenset({
     "if", "then", "elif", "else", "do", "while", "until", "coproc", "{", "}", "!",
@@ -461,9 +466,59 @@ def _load_catalog(apps_root: Path, skills_root: Path | None, *, strict: bool) ->
     return manifests
 
 
+def configured_password_manager(apps_root: Path) -> str:
+    """Return the app id `apps/config.toml` names as password manager, or the default."""
+    path = apps_root / APPS_CONFIG_FILE
+    if not path.is_file():
+        return DEFAULT_PASSWORD_MANAGER
+    try:
+        table = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise ManifestError(f"{path}: unreadable: {error}") from None
+    _check_keys(table, frozenset({"password_manager"}), str(path))
+    manager = table.get("password_manager", DEFAULT_PASSWORD_MANAGER)
+    if not isinstance(manager, str) or not _ID_RE.fullmatch(manager):
+        raise ManifestError(f"{path}: password_manager must be an app id")
+    return manager
+
+
+def _resolve_password_manager(manifests: dict[str, AppManifest], apps_root: Path, *, strict: bool) -> dict[str, AppManifest]:
+    """Point every ``password-manager`` requirement at the configured manager app.
+
+    Strict validation raises on a bad config, a missing manager, or an app claiming the alias id.
+    Live routing drops the alias instead, so apps still route without a manager playbook.
+    """
+    if PASSWORD_MANAGER_ALIAS in manifests:
+        if strict:
+            raise ManifestError(f"App id {PASSWORD_MANAGER_ALIAS!r} is reserved for the configured password manager")
+        manifests = {app_id: m for app_id, m in manifests.items() if app_id != PASSWORD_MANAGER_ALIAS}
+    needed = any(PASSWORD_MANAGER_ALIAS in m.requires for m in manifests.values())
+    if not (needed or strict):
+        return manifests
+    try:
+        manager: str | None = configured_password_manager(apps_root)
+    except ManifestError:
+        if strict:
+            raise
+        manager = None
+    if not needed:
+        return manifests
+    if manager is not None and manager not in manifests:
+        if strict:
+            raise ManifestError(f"Configured password manager {manager!r} has no app playbook")
+        manager = None
+    resolved: dict[str, AppManifest] = {}
+    for app_id, manifest in manifests.items():
+        if PASSWORD_MANAGER_ALIAS in manifest.requires:
+            deps = (manager if dep == PASSWORD_MANAGER_ALIAS else dep for dep in manifest.requires)
+            manifest = replace(manifest, requires=_dedupe_order(d for d in deps if d is not None and d != app_id))
+        resolved[app_id] = manifest
+    return resolved
+
+
 def validate_all(apps_root: Path, *, skills_root: Path | None = None) -> dict[str, AppManifest]:
     """Strictly validate apps, accounts, and any opted-in shared skills."""
-    manifests = _load_catalog(apps_root, skills_root, strict=True)
+    manifests = _resolve_password_manager(_load_catalog(apps_root, skills_root, strict=True), apps_root, strict=True)
     _check_requires_graph(manifests)
     return manifests
 
@@ -491,7 +546,7 @@ def _has_valid_requires(manifests: dict[str, AppManifest], start_id: str) -> boo
 
 def load_manifests(apps_root: Path, *, skills_root: Path | None = None) -> dict[str, AppManifest]:
     """Load valid apps and opted-in skills, giving apps precedence on ID collisions."""
-    manifests = _load_catalog(apps_root, skills_root, strict=False)
+    manifests = _resolve_password_manager(_load_catalog(apps_root, skills_root, strict=False), apps_root, strict=False)
     return {app_id: manifest for app_id, manifest in manifests.items() if _has_valid_requires(manifests, app_id)}
 
 
@@ -1042,6 +1097,23 @@ def _render_injection(
         return "", [], []
     header_ids = ", ".join(emitted_ids or emitted_hints)
     return f"[App router · {header_ids}]\n" + "\n\n".join(sections), emitted_ids, emitted_hints
+
+
+def render_playbooks(manifests: dict[str, AppManifest], targets: Iterable[tuple[str, str | None]]) -> str:
+    """Render full playbooks for ``(app, account)`` targets and all they require, without session dedupe.
+
+    An app named without an account gets its only account, or a list of its accounts to choose from.
+    """
+    chosen: list[tuple[str, str | None]] = []
+    hints: list[HintTarget] = []
+    for app_id, account_id in targets:
+        manifest = manifests.get(app_id)
+        accounts = sorted(manifest.accounts) if manifest is not None and account_id is None else []
+        chosen.append((app_id, accounts[0] if len(accounts) == 1 else account_id))
+        if len(accounts) > 1:
+            hints += [_account_hint(manifest, manifest.accounts[a]) for a in accounts]
+    text, _, _ = _render_injection(manifests, _expand_requires(manifests, chosen), set(), hints, tier="exact")
+    return text
 
 
 def _check_private_dir_fd(fd: int, *, tighten: bool) -> None:

@@ -1,7 +1,7 @@
 +++
 id = "omnivox"
 description = "Quebec college Omnivox portal metadata and account rules"
-requires = ["vaultwarden"]
+requires = ["password-manager"]
 
 [triggers]
 exact = ["omnivox"]

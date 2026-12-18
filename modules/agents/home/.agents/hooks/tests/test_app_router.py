@@ -266,6 +266,43 @@ class ManifestValidationTests(unittest.TestCase):
         with self.assertRaises(app_router.ManifestError):
             app_router.validate_all(cycle)
 
+    def test_password_manager_alias_resolves_to_the_configured_manager(self):
+        apps = self.root / "alias"
+        _write(apps / "vaultwarden/APP.md", '+++\nid = "vaultwarden"\ndescription = "vw"\n+++\nVW\n')
+        _write(apps / "keepass/APP.md", '+++\nid = "keepass"\ndescription = "kp"\n+++\nKP\n')
+        _write(apps / "portal/APP.md", '+++\nid = "portal"\ndescription = "p"\nrequires = ["password-manager"]\n+++\nP\n')
+        self.assertEqual(app_router.validate_all(apps)["portal"].requires, ("vaultwarden",))
+        _write(apps / "config.toml", 'password_manager = "keepass"\n')
+        self.assertEqual(app_router.validate_all(apps)["portal"].requires, ("keepass",))
+        self.assertEqual(app_router.load_manifests(apps)["portal"].requires, ("keepass",))
+
+    def test_password_manager_alias_errors_strictly_and_degrades_live(self):
+        apps = self.root / "alias-missing"
+        _write(apps / "portal/APP.md", '+++\nid = "portal"\ndescription = "p"\nrequires = ["password-manager"]\n+++\nP\n')
+        _write(apps / "config.toml", 'password_manager = "absent"\n')
+        with self.assertRaises(app_router.ManifestError):
+            app_router.validate_all(apps)
+        self.assertEqual(app_router.load_manifests(apps)["portal"].requires, ())
+        for bad in ('password_manager = 3\n', 'password_manager = "Bad Id"\n', 'other = "x"\n', "not toml ["):
+            with self.subTest(config=bad):
+                _write(apps / "config.toml", bad)
+                with self.assertRaises(app_router.ManifestError):
+                    app_router.validate_all(apps)
+                self.assertEqual(app_router.load_manifests(apps)["portal"].requires, ())
+        (apps / "config.toml").unlink()
+        _write(apps / "password-manager/APP.md", '+++\nid = "password-manager"\ndescription = "x"\n+++\nX\n')
+        with self.assertRaises(app_router.ManifestError):
+            app_router.validate_all(apps)
+        self.assertNotIn("password-manager", app_router.load_manifests(apps))
+
+    def test_password_manager_config_is_validated_even_when_no_app_needs_it(self):
+        apps = self.root / "alias-unused"
+        _write(apps / "plain/APP.md", '+++\nid = "plain"\ndescription = "p"\n+++\nP\n')
+        _write(apps / "config.toml", 'password_manager = "Bad Id"\n')
+        with self.assertRaises(app_router.ManifestError):
+            app_router.validate_all(apps)
+        self.assertIn("plain", app_router.load_manifests(apps))
+
     def test_platform_and_shared_account_host_and_repo_promotion(self):
         apps = self.root / "shared"
         shared_repo = (self.root / "shared-repo").resolve()
@@ -854,6 +891,16 @@ class SessionStateAndDispatchTests(unittest.TestCase):
             self.root,
         )
         self.assertIn("App `omnivox`", injected)
+
+    def test_password_manager_is_injected_once_per_session_for_any_app_needing_it(self):
+        _write(self.root / "apps/shop/APP.md", '+++\nid = "shop"\ndescription = "Shop"\nrequires = ["password-manager"]\n[triggers]\nexact = ["shopapp"]\n+++\nShop\n')
+        _write(self.root / "apps/bank/APP.md", '+++\nid = "bank"\ndescription = "Bank"\nrequires = ["password-manager"]\n[triggers]\nexact = ["bankapp"]\n+++\nBank\n')
+        first = app_router.route_prompt("claude", {"session_id": "s-pm", "prompt": "open shopapp", "cwd": str(self.home)}, self.root)
+        self.assertIn("App `shop`", first)
+        self.assertIn("App `vaultwarden`", first)
+        second = app_router.route_prompt("claude", {"session_id": "s-pm", "prompt": "open bankapp", "cwd": str(self.home)}, self.root)
+        self.assertIn("App `bank`", second)
+        self.assertNotIn("App `vaultwarden`", second)
 
     def test_live_routing_excludes_apps_with_missing_or_cyclic_requires(self):
         shutil.rmtree(self.root / "apps/vaultwarden")
