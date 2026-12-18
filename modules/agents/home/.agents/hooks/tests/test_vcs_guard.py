@@ -787,6 +787,15 @@ class GuardTests(test_fix_route.RepoFixture, unittest.TestCase):
         self.assertEqual(vcs_guard.parse_script('echo "" && git status', base),
                          [(base, ["echo", ""]), (base, ["git", "status"])])
 
+    def test_gh_help_opens_nothing(self):
+        direct = self.repository(fork=False, name="help")
+        for command in ("gh pr create --help", "gh pr create -h", "gh pr reopen --help", "gh pr reopen 7 -h",
+                        "gh -R solo-owner/widget pr create --help"):
+            with self.subTest(command=command):
+                self.assertIsNone(vcs_guard.guard(self.payload(command, direct)))
+        # A help word that is an option's value is not help.
+        self.assertIsNotNone(vcs_guard.guard(self.payload("gh pr create --title --help", direct)))
+
 
 T3_PR_CREATE = "mcp__t3-code__pull_request_create"
 T3_PR_UPDATE = "mcp__t3-code__pull_request_update"

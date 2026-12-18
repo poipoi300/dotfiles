@@ -995,6 +995,7 @@ def parse_gh(argv: list[str]) -> GhCreate | object | None:
         return None
     repo = None
     head = None
+    shows_help = False
     positionals: list[str] = []
     index = 1
     while index < len(argv):
@@ -1002,6 +1003,10 @@ def parse_gh(argv: list[str]) -> GhCreate | object | None:
         if token == "--":
             positionals.extend(argv[index + 1:])
             break
+        if token in ("-h", "--help"):
+            shows_help = True
+            index += 1
+            continue
         if token.startswith("-") and not token.startswith("--"):
             group = _gh_short_group(argv, index)
             if group is _AMBIGUOUS:
@@ -1046,6 +1051,9 @@ def parse_gh(argv: list[str]) -> GhCreate | object | None:
             continue
         positionals.append(token)
         index += 1
+    if shows_help:
+        # gh prints the command's help and opens nothing.
+        return None
     if repo is not None and not repo.strip():
         # gh ignores an empty --repo (falling back to GH_REPO or its default) and rejects a blank one.
         repo = None
