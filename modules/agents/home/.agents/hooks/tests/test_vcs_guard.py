@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import unittest
@@ -785,6 +786,180 @@ class GuardTests(test_fix_route.RepoFixture, unittest.TestCase):
                          [(base, ["echo", "&&", "||", "|", ">"])])
         self.assertEqual(vcs_guard.parse_script('echo "" && git status', base),
                          [(base, ["echo", ""]), (base, ["git", "status"])])
+
+
+T3_PR_CREATE = "mcp__t3-code__pull_request_create"
+
+
+class T3PullRequestToolTests(test_fix_route.RepoFixture, unittest.TestCase):
+    """T3's pull_request_create gets the decision ``gh pr create`` gets, so it can't route around it."""
+
+    def tool(self, cwd, arguments=None, name=T3_PR_CREATE):
+        return {"hook_event_name": "PreToolUse", "tool_name": name, "cwd": str(cwd),
+                "tool_input": {"title": "t", "body": "b", **(arguments or {})}}
+
+    def gh(self, cwd, command="gh pr create"):
+        return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(cwd),
+                "tool_input": {"command": command}}
+
+    def reason(self, payload):
+        decision = vcs_guard.guard(payload)
+        self.assertIsNotNone(decision, payload)
+        self.assertEqual(decision["hookSpecificOutput"]["permissionDecision"], "deny")
+        return decision["hookSpecificOutput"]["permissionDecisionReason"]
+
+    def assert_same_deny(self, cwd, payload):
+        gh = self.reason(self.gh(cwd))
+        self.assertEqual(self.reason(payload), gh)
+        return gh
+
+    def test_direct_route_denies_the_tool_with_the_gh_message(self):
+        direct = self.repository(fork=False, name="direct")
+        reason = self.assert_same_deny(direct, self.tool(direct))
+        self.assertIn("solo-owner/widget is the user's own and takes no PRs", reason)
+        for name in ("mcp__t3_code__pull_request_create", "mcp__t3-code-direct__pull_request_create",
+                     "mcp__t3_code_direct__pull_request_create",
+                     "mcp_t3-code_pull_request_create", "t3-code__pull_request_create"):
+            with self.subTest(name=name):
+                self.assert_same_deny(direct, self.tool(direct, name=name))
+        for arguments in ({"head": "feature"}, {"draft": True, "private": True, "base": "main"}):
+            with self.subTest(arguments=arguments):
+                self.assert_same_deny(direct, self.tool(direct, arguments))
+
+    def test_direct_route_denies_the_tool_through_the_deferred_tool_dispatcher(self):
+        direct = self.repository(fork=False, name="dispatch")
+        arguments = {"title": "t", "body": "b"}
+        for wrapper in ("mcp__t3-code__tool_call", "mcp__t3_code__tool_call"):
+            for inner in ({"tool_name": "t3-code__pull_request_create", "tool_input": json.dumps(arguments)},
+                          {"name": "pull_request_create", "arguments": arguments},
+                          {"tool_name": "mcp__t3-code__pull_request_create", "tool_input": arguments},
+                          {"name": " pull_request_create\n", "arguments": arguments}):
+                with self.subTest(wrapper=wrapper, inner=inner):
+                    payload = {"hook_event_name": "PreToolUse", "tool_name": wrapper, "cwd": str(direct),
+                               "tool_input": inner}
+                    self.assert_same_deny(direct, payload)
+        for inner in ({"tool_name": "t3-code__pull_request_read", "tool_input": "{}"},
+                      {"tool_name": "t3-code__preview_open", "tool_input": "{}"},
+                      {"tool_name": "t3-code__pull_request_create", "tool_input": "{not json"}):
+            with self.subTest(inner=inner):
+                payload = {"hook_event_name": "PreToolUse", "tool_name": "mcp__t3-code__tool_call",
+                           "cwd": str(direct), "tool_input": inner}
+                self.assertIsNone(vcs_guard.guard(payload))
+
+    def test_pr_route_allows_the_tool_from_a_branch_and_denies_it_on_the_default_branch(self):
+        work = self.repository(fork=False, name="own-pr")
+        self.git("-C", str(work), "config", "agents.route", "pr")
+        reason = self.assert_same_deny(work, self.tool(work))
+        self.assertIn("open the pull request from a branch", reason)
+        # A branch from another worktree is the PR's head, as with gh pr create --head.
+        self.assertIsNone(vcs_guard.guard(self.gh(work, "gh pr create --head feature")))
+        self.assertIsNone(vcs_guard.guard(self.tool(work, {"head": "feature"})))
+        self.assertIsNone(vcs_guard.guard(self.gh(work, "gh pr create --head someone:main")))
+        self.assertIsNone(vcs_guard.guard(self.tool(work, {"head": "someone:main"})))
+        # Naming the default branch as the head is opening the PR from it.
+        for head in ("main", "solo-owner:main", "Solo-Owner:main"):
+            with self.subTest(head=head):
+                reason = self.reason(self.gh(work, f"gh pr create --head {head}"))
+                self.assertIn("open the pull request from a branch", reason)
+                self.assertEqual(self.reason(self.tool(work, {"head": head})), reason)
+        self.assertEqual(self.reason(self.tool(work, {"head": " main "})), reason)
+        self.git("-C", str(work), "switch", "-c", "feature")
+        self.assertIsNone(vcs_guard.guard(self.gh(work)))
+        self.assertIsNone(vcs_guard.guard(self.tool(work)))
+        self.assertIsNone(vcs_guard.guard(self.tool(work, {"draft": True, "base": "main"})))
+        # The hook's GH_REPO is not T3's: it steers gh, not the tool.
+        with patch.dict(os.environ, {"GH_REPO": "someone/else"}):
+            self.assertIsNotNone(vcs_guard.guard(self.gh(work)))
+            self.assertIsNone(vcs_guard.guard(self.tool(work)))
+        # gh's recorded default is a repository-level choice, so it is honoured for both.
+        self.git("-C", str(work), "remote", "add", "other", "https://github.com/someone/else.git")
+        self.git("-C", str(work), "config", "remote.other.gh-resolved", "base")
+        self.assert_same_deny(work, self.tool(work))
+
+    def test_fork_routes_send_the_pr_to_upstream_with_gh(self):
+        fork = self.repository(ahead=False, name="fork")
+        carry = self.repository(ahead=True, name="carry")
+        for work in (fork, carry):
+            with self.subTest(work=work.name):
+                reason = self.assert_same_deny(work, self.tool(work))
+                self.assertIn("gh pr create --repo upstream-owner/widget", reason)
+
+    def test_routes_that_allow_gh_allow_the_tool(self):
+        external = self.repository(fork=False, name="theirs")
+        self.write_hosts_user("other-person")
+        self.assertIsNone(vcs_guard.guard(self.gh(external)))
+        self.assertIsNone(vcs_guard.guard(self.tool(external)))
+        self.assertIsNone(vcs_guard.guard(self.tool(self.root)))
+
+    def test_a_route_that_cannot_be_applied_denies_the_tool(self):
+        work = self.repository(fork=False, name="broken")
+        self.git("-C", str(work), "config", "agents.route", "sideways")
+        self.assertIn("agents.route must be", self.assert_same_deny(work, self.tool(work)))
+        self.git("-C", str(work), "config", "agents.route", "pr")
+        self.git("-C", str(work), "symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+        self.assertIn("default branch of origin is unknown", self.assert_same_deny(work, self.tool(work)))
+
+    def test_another_environment_is_still_judged_here(self):
+        direct = self.repository(fork=False, name="elsewhere-env")
+        # An environment id must not become a way around the route.
+        for environment in ("env-remote", ""):
+            with self.subTest(environment=environment):
+                self.assert_same_deny(direct, self.tool(direct, {"environmentId": environment}))
+
+    def test_a_folder_that_is_not_a_repository_is_judged_by_its_only_repository(self):
+        # T3 opens the PR of a project folder that is not a repository from the one repository in it.
+        project = self.root / "project"
+        project.mkdir()
+        # The fixture's seed clone is a repository too, so each one moves into the project alone.
+        direct = self.repository(fork=False, name="only").rename(project / "only")
+        (project / "notes").mkdir()
+        # T3 counts none of these, so neither does the guard.
+        for skipped in (".tooling", "node_modules"):
+            (project / skipped / ".git").mkdir(parents=True)
+        outside = self.root / "outside"
+        (outside / ".git").mkdir(parents=True)
+        (project / "linked").symlink_to(outside)
+        self.assertEqual(self.reason(self.tool(project)), self.reason(self.gh(direct)))
+        # With several, T3 refuses to pick one, so the call is left to it.
+        self.repository(fork=False, name="second").rename(project / "second")
+        self.assertIsNone(vcs_guard.guard(self.tool(project)))
+        empty = self.root / "empty"
+        empty.mkdir()
+        self.assertIsNone(vcs_guard.guard(self.tool(empty)))
+        self.assertIsNone(vcs_guard.guard(self.tool(self.root / "missing")))
+
+    def test_other_tools_are_left_alone(self):
+        direct = self.repository(fork=False, name="elsewhere")
+        for name in ("mcp__t3-code__pull_request_read", "mcp__t3-code__pull_request_update",
+                     "mcp__t3-code__pull_request_merge", "mcp__other__pull_request_create", "Edit"):
+            with self.subTest(name=name):
+                self.assertIsNone(vcs_guard.guard(self.tool(direct, name=name)))
+        post = {**self.tool(direct), "hook_event_name": "PostToolUse"}
+        self.assertIsNone(vcs_guard.guard(post))
+        self.assertIsNone(vcs_guard.guard({**self.tool(direct), "tool_input": "not a dict"}))
+
+    def test_every_provider_dispatches_the_tool_to_the_guard(self):
+        direct = self.repository(fork=False, name="providers")
+        expected = self.reason(self.gh(direct))
+        for provider in ("claude", "codex"):
+            with self.subTest(provider=provider):
+                decision = native.dispatch(provider, self.tool(direct))
+                self.assertEqual(decision["hookSpecificOutput"]["permissionDecisionReason"], expected)
+        antigravity = {"conversationId": "c", "cwd": str(direct), "hookEventName": "PreToolUse",
+                       "workspacePaths": [str(direct)],
+                       "toolCall": {"id": "call_1", "name": "mcp_t3-code_pull_request_create",
+                                    "args": {"title": "t", "body": "b"}}}
+        self.assertEqual(native.dispatch("antigravity", antigravity), {"decision": "deny", "reason": expected})
+        grok = {"hookEventName": "pre_tool_use", "hook_event_name": "PreToolUse", "sessionId": "s",
+                "session_id": "s", "cwd": str(direct), "toolName": "t3-code__pull_request_create",
+                "tool_name": "t3-code__pull_request_create", "toolInput": {"title": "t", "body": "b"},
+                "tool_input": {"title": "t", "body": "b"}, "toolInputTruncated": False}
+        decision = native.dispatch("grok", grok)
+        self.assertEqual(decision["hookSpecificOutput"]["permissionDecisionReason"], expected)
+        # Grok nests a deferred tool's arguments one level down.
+        nested = {"tool_name": "t3-code__pull_request_create", "tool_input": {"title": "t", "body": "b"}}
+        decision = native.dispatch("grok", {**grok, "toolInput": nested, "tool_input": nested})
+        self.assertEqual(decision["hookSpecificOutput"]["permissionDecisionReason"], expected)
 
 
 if __name__ == "__main__":

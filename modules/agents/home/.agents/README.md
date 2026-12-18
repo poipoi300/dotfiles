@@ -265,7 +265,21 @@ misses the route. In a `pr` repository it also denies a merge, cherry-pick, reba
 or pull on the default branch (mid-operation too) unless it only fast-forwards from origin's
 default branch (`git pull --ff-only`, optionally `origin <default>`; `git merge --ff-only
 origin/<default>`), and a `gh pr create` that targets another repository, runs on the default
-branch, or leaves gh to pick the base among several GitHub remotes without `--repo <origin>`.
+branch (or names it with `--head`), or leaves gh to pick the base among several GitHub remotes
+without `--repo <origin>`. T3 Code's `pull_request_create` is judged like `gh pr create` without
+`--repo`, even when it names another `environmentId`, so it is no way around a denied `gh pr
+create`; its deny reasons name `gh pr create`. It is judged in the call's `cwd`, or, when that
+folder is not a repository, in the one repository directly inside it, which is where T3 opens the
+PR. Like T3, that search skips hidden folders, `node_modules` and links that leave the folder;
+unlike T3, it doesn't read `t3.json`, look a level deeper, or set aside a worktree beside the
+repository, and where it finds no single repository it allows the call. T3 goes by the thread's
+folder, not the agent's current directory, so after a `cd` into another repository the guard judges
+a different repository than the one T3 uses. Each provider registers the tool:
+`vcs_guard.PR_TOOL_MATCHER` for Claude and Codex, the exact name for Antigravity, and `*` for Grok.
+A call through T3's `tool_call` dispatcher reaches the guard through the browser router's
+`tool_call` registration, so it goes unguarded while `app_router` fails to import. Two things about
+T3's server are assumed, not checked: it opens the PR on origin, and it follows gh's recorded
+default repository.
 A configured route never guesses origin's default branch: when `origin/HEAD` is missing it
 denies and says to run `git remote set-head origin -a`. An explicit route that cannot be applied
 (an invalid `agents.route`, or `upstream` without its remote or refs) denies every mutation with

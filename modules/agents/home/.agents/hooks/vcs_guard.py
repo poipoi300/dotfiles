@@ -1,8 +1,11 @@
 """Steer git work to where ``fix-route`` says it goes, without the agent knowing the route.
 
 PreToolUse denies a commit, push, or ``gh pr create`` that misses the route; each reason is
-the whole instruction for an agent that has never heard of routes. PostToolUse reminds the
-agent to carry a change, or to ask about carrying it, after its upstream PR opens.
+the whole instruction for an agent that has never heard of routes. T3 Code's
+``pull_request_create`` gets the decision ``gh pr create`` without ``--repo`` gets, judged in the
+directory the tool call reports, so the tool is not a way around a denied ``gh pr create``.
+PostToolUse reminds the agent to carry a change, or to ask about carrying it, after its upstream
+PR opens.
 
 A repository configured ``agents.route pr`` (in its own config) is the user's own and integrates
 through pull requests: the guard allows ``gh pr create`` onto that repository from a branch, and
@@ -70,6 +73,20 @@ _COMMIT_VALUES = {"-m", "--message", "-F", "--file", "-C", "--reuse-message", "-
                   "--trailer", "--pathspec-from-file", "-S", "--gpg-sign"}
 _FORK_ROUTES = ("upstream", "upstream+carry")
 
+# T3 Code's tools that push a branch and open its pull request. The only owner of these names:
+# register.py builds the provider matchers from them.
+PR_CREATE_TOOLS = ("pull_request_create",)
+_PR_NAMES = "|".join(PR_CREATE_TOOLS)
+# Claude and Codex name MCP tools mcp__<server>__<tool>; the T3 server is t3-code or t3-code-direct.
+PR_TOOL_MATCHER = rf"^mcp__t3[-_]code(?:[-_]direct)?__(?:{_PR_NAMES})$"
+ANTIGRAVITY_PR_TOOLS = tuple(f"mcp_t3-code_{name}" for name in PR_CREATE_TOOLS)
+# The same tools as Claude, Codex, Antigravity (mcp_t3-code_) and Grok (t3-code__) name them.
+_T3_PREFIX = r"(?:mcp__t3[-_]code(?:[-_]direct)?__|mcp_t3[-_]code(?:[-_]direct)?_|t3[-_]code(?:[-_]direct)?__)"
+_PR_TOOL = re.compile(rf"^{_T3_PREFIX}(?:{_PR_NAMES})$")
+# T3's deferred-tool dispatcher names the tool it calls, with or without the server prefix.
+_PR_TOOL_INNER = re.compile(rf"^{_T3_PREFIX}?(?:{_PR_NAMES})$")
+_T3_DISPATCH = re.compile(rf"^{_T3_PREFIX}tool_call$")
+
 
 @dataclass(frozen=True)
 class Push:
@@ -101,7 +118,7 @@ class Replay:
 
 
 def guard(payload: dict) -> dict | None:
-    """Deny decision for a Bash PreToolUse payload, or None to leave the command alone."""
+    """Deny decision for a Bash or T3 pull request PreToolUse payload, or None to leave the call alone."""
     try:
         return _guard(payload)
     except Exception:
@@ -119,6 +136,19 @@ def remind(payload: dict) -> dict | None:
 def _guard(payload: dict) -> dict | None:
     if payload.get("hook_event_name") not in (None, "PreToolUse"):
         return None
+    created = _t3_pr_create(payload)
+    if created is not None:
+        raw_cwd = payload.get("cwd")
+        directory = Path(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else Path.cwd()
+        cache: dict[str, object] = {}
+        if _cached_route(directory, cache) is _NOT_A_REPO:
+            # T3 opens the PR of a folder that is not a repository from the one repository in it.
+            nested = _only_nested_repository(directory)
+            if nested is None:
+                return None
+            directory = nested
+        # T3's server is its own process: the hook's GH_REPO does not steer it.
+        return _decide(directory, cache, moved=False, gh_repo=None, created=created)
     script = _script(payload)
     if script is None:
         return None
@@ -198,6 +228,54 @@ def _script(payload: dict) -> list[tuple[Path | None, list[str], object]] | None
     return _parse_script(command, base)
 
 
+def _t3_pr_create(payload: dict) -> GhCreate | None:
+    """The pull request a T3 PR tool call opens, as ``gh pr create`` would see it; None for any other call.
+
+    The tool has no repository argument, and ``head`` names a branch to push in place of the
+    current one. Grok nests a deferred tool's arguments one level down, and T3's ``tool_call``
+    dispatcher carries them as a dict or a JSON string."""
+    name = payload.get("tool_name")
+    arguments = payload.get("tool_input")
+    if not isinstance(name, str) or not isinstance(arguments, dict):
+        return None
+    dispatched = _T3_DISPATCH.fullmatch(name) is not None
+    if not dispatched and _PR_TOOL.fullmatch(name) is None:
+        return None
+    inner = arguments.get("name") or arguments.get("tool_name")
+    if isinstance(inner, str) and ("arguments" in arguments or "tool_input" in arguments):
+        # The dispatcher trims the name it calls.
+        if _PR_TOOL_INNER.fullmatch(inner.strip()) is None:
+            return None
+        arguments = arguments["arguments"] if "arguments" in arguments else arguments["tool_input"]
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                return None
+    elif dispatched:
+        return None
+    if not isinstance(arguments, dict):
+        return None
+    head = arguments.get("head")
+    head = head.strip() if isinstance(head, str) else ""
+    return GhCreate(repo=None, head=head or None)
+
+
+def _only_nested_repository(directory: Path) -> Path | None:
+    """The single repository directly inside ``directory``, or None for none, several, or an unreadable folder.
+
+    Like T3's folder scan, it skips hidden folders, ``node_modules`` and links that leave the folder.
+    It does not read T3's ``t3.json`` or look a level deeper, so there it allows what T3 may open."""
+    try:
+        root = directory.resolve()
+        found = [child for child in directory.iterdir()
+                 if not child.name.startswith(".") and child.name != "node_modules"
+                 and (child / ".git").exists() and child.resolve().is_relative_to(root)]
+    except OSError:
+        return None
+    return found[0] if len(found) == 1 else None
+
+
 def _may_match(command: str) -> bool:
     if "git" in command and _GIT_MUTATION.search(command):
         return True
@@ -216,6 +294,14 @@ def _consider(cwd: Path | None, argv: list[str], cache: dict[str, object], moved
         return None
     if _AMBIGUOUS in (push, commit, replay, created):
         return None
+    return _decide(cwd, cache, moved=moved, gh_repo=gh_repo, push=push, commit=commit, replay=replay,
+                   created=created)
+
+
+def _decide(cwd: Path, cache: dict[str, object], *, moved: bool, gh_repo: object, push: Push | None = None,
+            commit: Commit | None = None, replay: Replay | None = None,
+            created: GhCreate | None = None) -> dict | None:
+    """The route's decision on one parsed operation: at most one of push, commit, replay and created is set."""
     directory = (push.directory if isinstance(push, Push) else commit.directory if isinstance(commit, Commit)
                  else replay.directory if isinstance(replay, Replay) else cwd)
     route = _cached_route(directory, cache)
@@ -330,11 +416,25 @@ def _pr_create_decision(route: fix_route.Route, created: GhCreate, directory: Pa
                      f"gh pr create --repo {route.origin_repo} (or set the default once: "
                      f"gh repo set-default {route.origin_repo}).")
     # Without --head, gh pushes the current branch for the PR.
-    if created.head is None and not moved and fix_route.local_branch(directory) == route.default_branch:
+    if created.head is None:
+        from_default = not moved and fix_route.local_branch(directory) == route.default_branch
+    else:
+        from_default = _head_is_default(created.head, route)
+    if from_default:
         return _deny(f"vcs: {repo} integrates through pull requests, so open the pull request from a branch, "
                      f"not from its {route.default_branch}. git switch -c <branch>, commit there, "
                      "git push -u origin HEAD, then gh pr create.")
     return None
+
+
+def _head_is_default(head: str, route: fix_route.Route) -> bool:
+    """True when a PR's head (``branch`` or ``owner:branch``) is origin's default branch."""
+    owner, _, branch = head.rpartition(":")
+    if owner:
+        origin_owner = route.origin_repo.partition("/")[0] if route.origin_repo else None
+        if origin_owner is None or owner.lower() != origin_owner.lower():
+            return False
+    return branch == route.default_branch
 
 
 def _pr_targets(created: GhCreate, env: object, directory: Path) -> list[str]:
