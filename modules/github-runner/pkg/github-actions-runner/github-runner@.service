@@ -13,9 +13,12 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-# Each instance (one per repository) is its own user: one repository's jobs cannot read
-# another's checkout or registration.
+# Each instance (one per repository) is its own user, so running instances share nothing the
+# kernel keeps per user: the user keyring, per-user limits, which processes /proc shows.
+# Without User=, systemd names the user after the template and every instance shares it.
+# systemd refuses user names over 31 characters: github-runner-register caps NAME at 17.
 DynamicUser=yes
+User=github-runner-%i
 StateDirectory=github-runner/%i
 CacheDirectory=github-runner/%i
 WorkingDirectory=%S/github-runner/%i

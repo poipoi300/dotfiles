@@ -12,10 +12,11 @@ Jobs run code from a repository's default branch, so they are kept away from
 the owner's account.
 
 - **A user per repository.** Each instance (`github-runner@NAME`) runs as its
-  own dynamic user (`DynamicUser`). One repository's jobs cannot read another's
-  checkout or registration, and cannot change the runner (`bin/` and
-  `externals/` are mounted read-only from the package) or the `.env` it loads
-  into every job.
+  own dynamic user, `github-runner-NAME`, so running instances share nothing
+  the kernel keeps per user, such as the user keyring. One repository's
+  jobs cannot see another's processes, or read its checkout or registration.
+  They cannot change the runner (`bin/` and `externals/` are mounted read-only
+  from the package) or the `.env` it loads into every job.
 - **No access to the owner's files, devices or processes.** `/home`, `/root`,
   `/run/user`, `/mnt`, `/srv`, `/media`, `/run/media` and `/opt` are hidden.
   The whole filesystem is read-only except the instance's state and cache
@@ -79,6 +80,9 @@ the owner's account.
    `units.system = ["github-runner@myapp.service"]`, then run `arcus apply`.
    It stays idle until registered. Its pasta and network namespace units
    start and stop with it.
+   The name (`myapp` here) is 1 to 17 characters of `a-z`, `0-9` and `-`,
+   starting with a letter or digit: the instance runs as the user
+   `github-runner-myapp`, and systemd refuses user names over 31 characters.
 2. Register it. The one-hour token is read from standard input:
 
    ```sh
@@ -129,7 +133,11 @@ an upgrade, `ip netns list` shows `github-runner-NAME` and
 
 ## Tests
 
-- `test/net-unit-flags.sh` checks the units and the PKGBUILD without root.
+- `test/net-unit-flags.sh` checks the network units and the PKGBUILD without
+  root.
+- `test/instance-user.sh` checks, without root, that each instance gets a user
+  of its own and that `github-runner-register` keeps NAME short enough for one.
 - `test/nspawn-test` boots a throwaway Arch container as root and runs an
-  instance with a fake listener that probes what a job can reach. See the
-  script's header for how to run it.
+  instance with a fake listener that probes what a job can reach, and a
+  second instance to compare their users. See the script's header for how to
+  run it.

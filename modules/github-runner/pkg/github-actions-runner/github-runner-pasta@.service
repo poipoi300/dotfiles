@@ -51,9 +51,10 @@ IPAddressAllow=127.0.0.53
 # keeps CAP_SYS_ADMIN to open sockets in the namespace later. It runs as a user of its own,
 # in an empty root it pivots to, under its own seccomp filter. (As root, it would switch to
 # nobody and lose the capability it needs to enter the namespace.) Every instance's pasta
-# shares the user: systemd refuses user names over 31 characters.
+# shares the user. Its name is outside github-runner-*, the runner instances' users: an
+# instance named pasta would otherwise run as pasta's user.
 DynamicUser=yes
-User=github-runner-pasta
+User=github-runner_pasta
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN
 AmbientCapabilities=CAP_SYS_ADMIN CAP_NET_ADMIN
 NoNewPrivileges=yes
