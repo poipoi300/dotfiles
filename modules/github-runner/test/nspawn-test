@@ -1,0 +1,219 @@
+#!/bin/bash
+# Boot a throwaway Arch container and run github-runner@test in it from the unit files and
+# scripts in PKGDIR, with test/fake-listener standing in for Runner.Listener. Checks what
+# the instance's jobs can reach, and how its network namespace behaves when pasta dies.
+# Manual: it needs root, and takes a few minutes.
+#
+#   sudo modules/github-runner/test/nspawn-test modules/github-runner/pkg/github-actions-runner ROOTDIR
+#
+# ROOTDIR is an Arch root to boot, created on first use (about 550 MB; put it on disk, not
+# in /tmp). It is never changed: each run boots an overlay of it that is thrown away.
+# The container lives in a network namespace of its own that an outer pasta connects to the
+# internet with every port forwarding off, so nothing in the test touches the host's
+# loopback or ports. It gets CAP_NET_ADMIN (for pasta's tap) and BPF (for IPAddressDeny),
+# which nspawn leaves out by default.
+#
+# PASTA names the pasta binary for the outer connection when passt is not installed on the
+# host yet; KEEP=1 leaves the container running to look into a failure.
+# Exits non-zero if any check fails.
+set -euo pipefail
+[ $# -eq 2 ] || { echo "usage: sudo $0 PKGDIR ROOTDIR" >&2; exit 2; }
+[ "$(id -u)" -eq 0 ] || { echo "$0: run as root" >&2; exit 1; }
+pkg=$(realpath "$1")
+root=$(realpath -m "$2")
+tests=$(dirname "$(realpath "$0")")
+machine=gh46test-$$
+outer_ns=$machine
+gateway=$(ip -4 route show default | awk '{print $3; exit}')
+
+if [ ! -x "$root/usr/bin/pasta" ]; then
+  mkdir -p "$root/var/lib/pacman" "$root.hooks"
+  pacman -r "$root" --dbpath "$root/var/lib/pacman" --hookdir "$root.hooks" --noconfirm --noprogressbar -Sy \
+    systemd python iproute2 passt bash coreutils util-linux grep procps-ng sed gawk findutils >/dev/null
+fi
+
+work=$(mktemp -d /var/tmp/gh46-run.XXXXXX)
+merged=$work/merged
+# The overlay's writable layer is a tmpfs: unmounting an overlay syncs its upper filesystem,
+# which on a busy disk can take many minutes.
+mkdir -p "$work/rw" "$merged"
+mount -t tmpfs -o size=2G,mode=0700 gh46-rw "$work/rw"
+mkdir -p "$work/rw/upper" "$work/rw/scratch"
+outer_pid=
+cleanup() {
+  # KEEP=1 leaves the container running to look into a failure; remove it by hand after.
+  if [ -n "${KEEP:-}" ]; then echo "kept: machine $machine, netns $outer_ns, overlay $merged"; return; fi
+  machinectl terminate "$machine" >/dev/null 2>&1 || true
+  for _ in $(seq 20); do machinectl status "$machine" >/dev/null 2>&1 || break; sleep 0.5; done
+  [ -n "$outer_pid" ] && kill "$outer_pid" 2>/dev/null || true
+  ip netns delete "$outer_ns" 2>/dev/null || true
+  umount "$merged" 2>/dev/null || true
+  umount "$work/rw" 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT INT TERM
+mount -t overlay overlay -o "lowerdir=$root,upperdir=$work/rw/upper,workdir=$work/rw/scratch" "$merged"
+
+# The package's files, with the fake listener and empty stand-ins for the runner's own.
+lib=$merged/usr/lib/github-actions-runner
+install -d "$lib/bin" "$lib/externals" "$merged/usr/lib/systemd/system"
+install -m755 "$tests/fake-listener" "$lib/bin/Runner.Listener"
+install -m755 /dev/null "$lib/config.sh"
+install -m755 /dev/null "$lib/env.sh"
+install -m755 -t "$lib" "$pkg/register-instance" "$pkg/job-guard.sh" "$pkg/landlock-exec"
+install -m644 -t "$lib" "$pkg/resolv.conf"
+install -m644 -t "$merged/usr/lib/systemd/system" "$pkg"/github-runner*@.service
+# Registered already: register-instance has nothing to do.
+install -d -m700 "$merged/var/lib/private"
+install -d "$merged/var/lib/private/github-runner/test" "$merged/var/lib/github-runner"
+touch "$merged/var/lib/private/github-runner/test/.runner"
+ln -s ../private/github-runner/test "$merged/var/lib/github-runner/test"
+install -d "$merged/etc/systemd/system/github-runner@test.service.d"
+printf '[Service]\nEnvironment=PROBE_LAN=%s\n' "$gateway" >"$merged/etc/systemd/system/github-runner@test.service.d/probe.conf"
+
+# The container's own resolved, reached through the outer pasta's DNS forward.
+install -d "$merged/etc/systemd/resolved.conf.d"
+printf '[Resolve]\nDNS=169.254.1.1\n' >"$merged/etc/systemd/resolved.conf.d/test.conf"
+ln -sf ../run/systemd/resolve/stub-resolv.conf "$merged/etc/resolv.conf"
+# A desktop service on the container's loopback, and an abstract socket like Xwayland's.
+install -d "$merged/usr/local/bin"
+cat >"$merged/usr/local/bin/probe-host" <<'EOF'
+#!/usr/bin/python3 -I
+import socket, threading
+def serve(sock):
+    while True:
+        sock.accept()[0].close()
+tcp = socket.create_server(("127.0.0.1", 47150))
+unix = socket.socket(socket.AF_UNIX)
+unix.bind("\0gh46-host-abstract")
+unix.listen()
+threading.Thread(target=serve, args=(unix,), daemon=True).start()
+serve(tcp)
+EOF
+chmod 755 "$merged/usr/local/bin/probe-host"
+printf '[Service]\nExecStart=/usr/local/bin/probe-host\n[Install]\nWantedBy=multi-user.target\n' \
+  >"$merged/etc/systemd/system/probe-host.service"
+systemctl --root="$merged" enable systemd-resolved.service probe-host.service >/dev/null 2>&1
+
+ip netns add "$outer_ns"
+# As root, pasta switches to nobody and loses the capability it needs to enter the
+# namespace: start it as an unprivileged user that keeps just that, as github-runner-pasta@ does.
+chown 65534 "$work"
+setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=+sys_admin,+net_admin \
+  --ambient-caps=+sys_admin,+net_admin --bounding-set=-all,+sys_admin,+net_admin \
+  "${PASTA:-pasta}" --quiet --config-net --netns "$outer_ns" --pid "$work/outer.pid" --ipv4-only \
+  --tcp-ports none --udp-ports none --tcp-ns none --udp-ns none \
+  --map-host-loopback none --map-guest-addr none --dns-forward 169.254.1.1
+outer_pid=$(cat "$work/outer.pid")
+
+systemd-nspawn --quiet -D "$merged" -M "$machine" -b --network-namespace-path="/run/netns/$outer_ns" \
+  --bind=/dev/net/tun --property='DeviceAllow=/dev/net/tun rwm' \
+  --tmpfs=/dev/dri `# the runner binds /dev/dri; the test needs no GPU` \
+  --capability=CAP_NET_ADMIN,CAP_BPF --system-call-filter=bpf \
+  --console=passive >"$work/console.log" 2>&1 &
+for _ in $(seq 60); do
+  state=$(systemctl -M "$machine" is-system-running 2>/dev/null || true)
+  case $state in running | degraded) break ;; esac
+  sleep 1
+done
+[ "$state" = running ] || [ "$state" = degraded ] || { echo "container did not boot ($state)"; cat "$work/console.log"; exit 1; }
+
+failed=0
+check() { # NAME OK DETAIL
+  if [ "$2" = ok ]; then echo "ok   $1 ${3:-}"; else echo "FAIL $1 ${3:-}"; failed=1; fi
+}
+in_ct() { systemd-run -M "$machine" --quiet --wait --pipe --collect "$@"; }
+# A TCP connect from the given context; prints connected or the errno name.
+connect_py='import errno, socket, sys
+s = socket.socket(); s.settimeout(3)
+try: s.connect((sys.argv[1], int(sys.argv[2]))); print("connected")
+except OSError as e: print(errno.errorcode.get(e.errno, str(e)))'
+journal() { journalctl -M "$machine" -u github-runner@test.service -o cat --no-pager 2>/dev/null; }
+
+# The checks below lean on IPAddressDeny: make sure the container's systemd can enforce it,
+# and that the LAN address they try answers when nothing blocks it.
+result=$(in_ct -p IPAddressDeny=any python3 -I -c "$connect_py" 140.82.112.3 443)
+[ "$result" != connected ] || { echo "the container cannot enforce IPAddressDeny"; exit 1; }
+result=$(in_ct python3 -I -c "$connect_py" "$gateway" 80)
+[ "$result" = connected ] || { echo "$gateway:80 does not answer ($result): the LAN checks would prove nothing"; exit 1; }
+
+systemctl -M "$machine" start --no-block github-runner@test.service
+for _ in $(seq 90); do journal | grep -q '^PROBE done' && break; sleep 1; done
+if ! journal | grep -q '^PROBE done'; then
+  echo "the fake listener did not finish"
+  systemctl -M "$machine" status --no-pager --lines=0 github-runner@test.service github-runner-pasta@test.service || true
+  journalctl -M "$machine" -b -o short-monotonic --no-pager -u github-runner@test.service -u github-runner-pasta@test.service | tail -40
+  exit 1
+fi
+while read -r _ name result detail; do
+  [ "$name" = done ] || check "job: $name" "$result" "$detail"
+done < <(journal | grep '^PROBE ')
+
+# The job's listener must not show up on the container's (the "host's") side.
+check "host cannot reach the job's port" \
+  "$( [ "$(in_ct python3 -I -c "$connect_py" 127.0.0.1 47170)" != connected ] && echo ok)"
+
+if [ "$(in_ct sh -c 'test -e /run/netns/github-runner-test && echo yes' || true)" = yes ]; then
+  in_ns() { in_ct ip netns exec github-runner-test "$@"; }
+  ns_gateway=$(in_ns ip -4 route show default | awk '{print $3; exit}')
+  result=$(in_ns python3 -I -c "$connect_py" "$ns_gateway" 47150)
+  check "gateway is not the host's loopback" "$( [ "$result" != connected ] && echo ok)" "$ns_gateway:47150 $result"
+  result=$(in_ns python3 -I -c "$connect_py" 127.0.0.1 47150)
+  check "namespace loopback does not lead to the host's" "$( [ "$result" != connected ] && echo ok)" "$result"
+  # From root in the namespace, outside the runner's cgroup: only pasta's IPAddressDeny is left.
+  result=$(in_ns python3 -I -c "$connect_py" "$gateway" 80)
+  check "pasta does not carry LAN traffic" "$( [ "$result" != connected ] && echo ok)" "$gateway:80 $result"
+  result=$(in_ns python3 -I -c "$connect_py" 140.82.112.3 443) # a github.com address
+  check "pasta carries internet traffic" "$( [ "$result" = connected ] && echo ok)" "$result"
+  # A unit's IPAddressDeny holds for its sockets in the namespace too, before pasta sees them.
+  result=$(in_ct -p NetworkNamespacePath=/run/netns/github-runner-test -p IPAddressDeny=any \
+    python3 -I -c "$connect_py" 140.82.112.3 443)
+  check "IPAddressDeny applies inside the namespace" "$( [ "$result" != connected ] && echo ok)" "$result"
+
+  # pasta dies: the runner keeps its process and namespace and gets its connection back.
+  runner_pid=$(systemctl -M "$machine" show -P MainPID github-runner@test.service)
+  pasta_pid=$(systemctl -M "$machine" show -P MainPID github-runner-pasta@test.service)
+  pasta_user=$(in_ct ps -o user:32= -p "$pasta_pid" | tr -d ' ')
+  check "pasta runs as a user of its own" \
+    "$(case $pasta_user in root | nobody | "") ;; *) echo ok ;; esac)" \
+    "$pasta_user, $(in_ct ps -o rss= -p "$pasta_pid" | tr -d ' ') KiB resident"
+  killed_at=$(date +%s)
+  systemctl -M "$machine" kill -s KILL github-runner-pasta@test.service
+  for _ in $(seq 30); do
+    journal | awk -v t="$killed_at" '$1 == "EGRESS" && $2 == "ok" && $3 > t + 1 {found = 1} END {exit !found}' && break
+    sleep 1
+  done
+  check "egress returns after pasta restarts" \
+    "$(journal | awk -v t="$killed_at" '$1 == "EGRESS" && $2 == "ok" && $3 > t + 1 {found = 1} END {if (found) print "ok"}')"
+  check "runner kept running" \
+    "$( [ "$(systemctl -M "$machine" show -P MainPID github-runner@test.service)" = "$runner_pid" ] && echo ok)"
+  new_pid=$(systemctl -M "$machine" show -P MainPID github-runner-pasta@test.service)
+  check "pasta was restarted" "$( [ "$new_pid" != "$pasta_pid" ] && [ "$new_pid" != 0 ] &&
+    systemctl -M "$machine" is-active -q github-runner-pasta@test.service && echo ok)"
+
+  systemctl -M "$machine" stop github-runner@test.service
+  sleep 2
+  check "pasta stops with the runner" \
+    "$( [ "$(systemctl -M "$machine" is-active github-runner-pasta@test.service || true)" = inactive ] && echo ok)"
+  check "the namespace goes with them" \
+    "$( [ "$(in_ct sh -c 'test -e /run/netns/github-runner-test && echo left' || true)" != left ] && echo ok)"
+
+  # A pasta that cannot start must fail the runner's start, not hold it (and boot) forever.
+  install -d "$merged/etc/systemd/system/github-runner-pasta@test.service.d"
+  printf '[Service]\nExecStart=\nExecStart=/usr/bin/false\n' \
+    >"$merged/etc/systemd/system/github-runner-pasta@test.service.d/broken.conf"
+  systemctl -M "$machine" daemon-reload
+  if timeout 150 systemctl -M "$machine" start github-runner@test.service 2>/dev/null; then result=started
+  elif [ $? -eq 124 ]; then result="still waiting after 150 s"
+  else result="failed after $(systemctl -M "$machine" show -P NRestarts github-runner-pasta@test.service) restarts"
+  fi
+  check "a pasta that cannot start fails the runner's start" "$(case $result in failed*) echo ok ;; esac)" "$result"
+  sleep 2
+  check "and stops retrying, namespace removed" "$(
+    [ "$(systemctl -M "$machine" is-active github-runner-pasta@test.service || true)" = failed ] &&
+    [ "$(in_ct sh -c 'test -e /run/netns/github-runner-test && echo left' || true)" != left ] && echo ok)" \
+    "pasta $(systemctl -M "$machine" is-active github-runner-pasta@test.service || true)"
+else
+  check "instance has a network namespace of its own" fail
+fi
+exit "$failed"

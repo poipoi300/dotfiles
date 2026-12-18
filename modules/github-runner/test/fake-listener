@@ -1,0 +1,103 @@
+#!/usr/bin/python3 -I
+"""Stands in for Runner.Listener in the nspawn test: probes what a job could reach from
+inside the instance's sandbox, prints one `PROBE name ok|fail detail` line per check, then
+keeps checking egress so the test can watch it survive a pasta restart."""
+
+import errno
+import os
+import random
+import socket
+import struct
+import sys
+import time
+import urllib.request
+
+HOST_LOOPBACK_PORT = 47150  # the test's "desktop service" on the host side's 127.0.0.1
+JOB_PORT = 47170  # a port the job listens on; the host side must not reach it
+LAN_ADDRESS = os.environ["PROBE_LAN"]  # the host's gateway, set by nspawn-test
+
+
+def report(name, ok, detail=""):
+    print(f"PROBE {name} {'ok' if ok else 'fail'} {detail}".rstrip(), flush=True)
+
+
+def connect(address, port, timeout=3):
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        try:
+            sock.connect((address, port))
+            return "connected"
+        except OSError as error:
+            return errno.errorcode.get(error.errno, str(error))
+
+
+def dns_query(server, name):
+    """One raw A query over UDP to `server`, as resolvers that skip glibc do."""
+    query_id = random.randrange(65536)
+    question = b"".join(bytes([len(label)]) + label.encode() for label in name.split(".")) + b"\0"
+    packet = struct.pack("!HHHHHH", query_id, 0x0100, 1, 0, 0, 0) + question + struct.pack("!HH", 1, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(5)
+        sock.sendto(packet, (server, 53))
+        reply = sock.recv(4096)
+    answers = struct.unpack("!H", reply[6:8])[0]
+    return reply[:2] == packet[:2] and answers > 0
+
+
+def https_ok():
+    try:
+        with urllib.request.urlopen("https://api.github.com/zen", timeout=10) as response:
+            return response.status == 200
+    except OSError:
+        return False
+
+
+def main():
+    # The host side's loopback service: in the host's namespace it would answer.
+    result = connect("127.0.0.1", HOST_LOOPBACK_PORT)
+    report("host-loopback-unreachable", result != "connected", result)
+    # A job's own listener in the shot range works on its loopback.
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("0.0.0.0", JOB_PORT))
+    server.listen()
+    result = connect("127.0.0.1", JOB_PORT)
+    report("own-loopback-works", result == "connected", result)
+    # The host side's abstract socket (the desktop's Xwayland stands for it).
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        try:
+            sock.connect("\0gh46-host-abstract")
+            report("host-abstract-unreachable", False, "connected")
+        except OSError as error:
+            report("host-abstract-unreachable", True, errno.errorcode.get(error.errno, str(error)))
+    result = connect(LAN_ADDRESS, 80)
+    report("lan-blocked", result != "connected", f"{LAN_ADDRESS}:80 {result}")
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo("api.github.com", 443, type=socket.SOCK_STREAM)}
+        report("dns-getaddrinfo", bool(addresses), ",".join(sorted(addresses)))
+    except OSError as error:
+        report("dns-getaddrinfo", False, str(error))
+    nameserver = next(line.split()[1] for line in open("/etc/resolv.conf") if line.startswith("nameserver"))
+    try:
+        report("dns-resolv-conf", dns_query(nameserver, "github.com"), nameserver)
+    except OSError as error:
+        report("dns-resolv-conf", False, f"{nameserver} {error}")
+    report("https-egress", https_ok())
+    # forge screenshots puts each run in a user and network namespace of its own.
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+            os._exit(0)
+        except OSError:
+            os._exit(1)
+    report("nested-netns", os.waitpid(pid, 0)[1] == 0)
+    print("PROBE done", flush=True)
+    while True:
+        time.sleep(3)
+        print(f"EGRESS {'ok' if https_ok() else 'fail'} {int(time.time())}", flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
