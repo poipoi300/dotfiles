@@ -26,6 +26,10 @@ class FolderFixture(unittest.TestCase):
                                       "GIT_CONFIG_GLOBAL": "/dev/null"})
         env.start()
         self.addCleanup(env.stop)
+        # A loaded machine must not turn a slow git call into an allowed call; budget tests set their own.
+        budget = patch.object(t3_folders, "BUDGET_SECONDS", 60.0)
+        budget.start()
+        self.addCleanup(budget.stop)
         self.project = self.root / "project"
         self.project.mkdir()
 

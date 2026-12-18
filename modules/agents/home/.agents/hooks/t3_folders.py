@@ -33,9 +33,10 @@ import fix_route
 # and realpath/relpath keep the same string semantics.
 
 T3_SOURCE = "pingdotgg/t3code@71b792f1ae767ed5f8530877761c60fb8f9478f3"
-# A hook has a few seconds: git and the folder search share this, checked between file-system calls
-# (one call that hangs, on a dead network mount, still holds the hook until the harness kills it).
-BUDGET_SECONDS = 1.0
+# A hook has five seconds: git and the folder search share this part, checked between file-system
+# calls (one call that hangs, on a dead network mount, still holds the hook until the harness kills
+# it). Running out allows the call, as a killed hook does, so the rest is left to the route's git.
+BUDGET_SECONDS = 2.0
 # Folders a task-folder walk may open before it gives up and leaves the call to T3.
 WALK_LIMIT = 5000
 # T3's own files are small; a bigger one is left unread, which only makes the guard allow more.

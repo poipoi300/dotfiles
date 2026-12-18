@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(os.path.abspath(__file__)).parent))
 import behavior
 import fix_route
 import native
+import t3_folders
 import test_fix_route
 import vcs_guard
 
@@ -812,6 +813,10 @@ class PullRequestFixture(test_fix_route.RepoFixture):
         home = patch.dict(os.environ, {"T3CODE_HOME": str(self.t3_home)})
         home.start()
         self.addCleanup(home.stop)
+        # A loaded machine must not turn a slow git call into an allowed call.
+        budget = patch.object(t3_folders, "BUDGET_SECONDS", 60.0)
+        budget.start()
+        self.addCleanup(budget.stop)
 
     def gh(self, cwd, command="gh pr create"):
         return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(cwd),

@@ -293,7 +293,7 @@ file's folders, and skips hidden folders, `node_modules`, Mix `deps`, submodules
 that leave the folder and what `t3.json` ignores. In a task folder (under T3's worktrees folder) it
 counts every checkout under the task folder's root. It judges the call only when it finds exactly
 one repository; it allows the call when it finds none or several, or when the search can't tell: it
-ran past a second or 5000 folders, or met a link to a repository in a task folder. T3 also goes by
+ran past two seconds or 5000 folders, or met a link to a repository in a task folder. T3 also goes by
 state a hook cannot read, so these are allowed unchecked: folders added to the project in T3's
 settings, a T3 started with `--base-dir` instead of `T3CODE_HOME`, and a `claude -p` the agent
 starts in another folder.
