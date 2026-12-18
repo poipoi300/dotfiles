@@ -1,0 +1,17 @@
+[Unit]
+Description=Network namespace of the GitHub Actions runner for %i
+# github-runner@%i runs in this namespace, and github-runner-pasta@%i connects it to the
+# internet. It is made here, outside any sandbox: a sandboxed unit's mounts, including the
+# one `ip netns` makes, stay in that unit's own mount namespace.
+ConditionPathExists=|/var/lib/github-runner/%i/.runner
+ConditionPathExists=|/run/credstore/github-runner-%i.token
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# A namespace left by a failed stop has nothing in it: everything that uses it binds to
+# this unit.
+ExecStartPre=-/usr/bin/ip netns delete github-runner-%i
+ExecStart=/usr/bin/ip netns add github-runner-%i
+ExecStop=/usr/bin/ip netns delete github-runner-%i

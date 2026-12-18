@@ -1,0 +1,80 @@
+[Unit]
+Description=Internet connection of the GitHub Actions runner for %i
+Documentation=man:pasta(1)
+Wants=network-online.target
+BindsTo=github-runner-netns@%i.service
+After=network-online.target github-runner-netns@%i.service
+# The same conditions as github-runner@%i, which binds to this unit and stops it with itself.
+ConditionPathExists=|/var/lib/github-runner/%i/.runner
+ConditionPathExists=|/run/credstore/github-runner-%i.token
+StopWhenUnneeded=yes
+# With RestartMode=direct, a restart is part of the start job, and so is every retry of a
+# pasta that cannot start: the runner's, boot's and an upgrade's start jobs wait on it.
+# Give up after five tries, so they fail and the namespace is removed.
+StartLimitIntervalSec=1min
+StartLimitBurst=5
+
+[Service]
+# pasta connects the instance's network namespace (github-runner-netns@%i) to the internet
+# with ordinary sockets opened here, in the host's namespace, so this unit's IPAddressDeny
+# filters the traffic that actually leaves. It forks once the namespace is configured, so
+# the runner starts only when it has a connection.
+Type=forking
+RuntimeDirectory=github-runner-pasta/%i
+PIDFile=/run/github-runner-pasta/%i/pasta.pid
+# pasta's defaults forward ports both ways between the namespaces and map the gateway
+# address to the host's loopback, which would undo the point of the namespace:
+# -t/-u none: no host port reaches a port a job binds (nothing a job runs is on the LAN);
+# -T/-U none: no port on the job's loopback leads to the host's loopback;
+# --map-host-loopback/--map-guest-addr none: no address in the namespace means the host.
+# -4: the host's own global IPv6 addresses would be reachable through pasta, and GitHub has
+# no IPv6 anyway.
+# DNS: the namespace's resolv.conf names 169.254.1.1, which pasta forwards to resolved's
+# stub. glibc's own lookups go to resolved over its unix socket and need no forwarding.
+ExecStart=/usr/bin/pasta --quiet --config-net --netns github-runner-%i --ns-ifname tap0 \
+    --pid /run/github-runner-pasta/%i/pasta.pid --ipv4-only \
+    --tcp-ports none --udp-ports none --tcp-ns none --udp-ns none \
+    --map-host-loopback none --map-guest-addr none \
+    --dns-forward 169.254.1.1 --dns-host 127.0.0.53
+Restart=always
+RestartSec=2s
+# Restart pasta in place: the runner bound to this unit keeps running, in the same
+# namespace, and gets its connection back.
+RestartMode=direct
+
+# What the jobs' traffic may reach once pasta sends it out: the internet, and resolved's
+# stub for the forwarded DNS queries. Not the LAN or the host's own addresses in it.
+IPAddressDeny=localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
+IPAddressAllow=127.0.0.53
+
+# pasta enters the namespace and makes its tap device with these two capabilities, and
+# keeps CAP_SYS_ADMIN to open sockets in the namespace later. It runs as a user of its own,
+# in an empty root it pivots to, under its own seccomp filter. (As root, it would switch to
+# nobody and lose the capability it needs to enter the namespace.) Every instance's pasta
+# shares the user: systemd refuses user names over 31 characters.
+DynamicUser=yes
+User=github-runner-pasta
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN
+AmbientCapabilities=CAP_SYS_ADMIN CAP_NET_ADMIN
+NoNewPrivileges=yes
+# pasta enters the namespace and isolates itself in new mount, PID, IPC and UTS ones.
+RestrictNamespaces=net mnt pid ipc uts
+ProtectHome=yes
+PrivateDevices=yes
+BindPaths=/dev/net/tun
+DeviceAllow=/dev/net/tun rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Jobs' downloads pass through pasta: give it the jobs' low priority.
+Nice=10
+CPUWeight=20
+IOWeight=20

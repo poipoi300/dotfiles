@@ -26,5 +26,7 @@ post_upgrade() {
 }
 
 pre_remove() {
-  systemctl stop 'github-runner@*.service' 2>/dev/null || true
+  # Their pasta and network namespace units stop with them, but a pasta still retrying its
+  # start is not stopped as unneeded.
+  systemctl stop 'github-runner@*.service' 'github-runner-pasta@*.service' 'github-runner-netns@*.service' 2>/dev/null || true
 }

@@ -1,8 +1,10 @@
 [Unit]
 Description=GitHub Actions runner for %i
 Documentation=https://docs.github.com/actions/hosting-your-own-runners
-Wants=network-online.target
-After=network-online.target
+# The instance's own network namespace, connected to the internet by pasta (which waits
+# for the network).
+BindsTo=github-runner-pasta@%i.service
+After=github-runner-pasta@%i.service
 # Starts once registered, or when github-runner-register has left a token to register with.
 ConditionPathExists=|/var/lib/github-runner/%i/.runner
 ConditionPathExists=|/run/credstore/github-runner-%i.token
@@ -35,15 +37,13 @@ ExecStartPre=/usr/lib/github-actions-runner/landlock-exec --tcp 53,443 --udp 53 
 # Fail every job not started by a push to the default branch or workflow_dispatch.
 # The runner runs hooks only with a .sh, .ps1 or .js name.
 Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/lib/github-actions-runner/job-guard.sh
-# Local services a shot starts listen in these ports (forge screenshots). The range is on
-# the host's loopback, so it is safe only because forge gives each run a private network
-# namespace; anything else listening there would be reachable from jobs.
+# Local services a shot starts listen in these ports (forge screenshots), on the instance's
+# own loopback.
 Environment=FORGE_SCREENSHOTS_PORTS=47100-47199
-# TCP to DNS, HTTP(S) and the shot range; TCP listeners only in the shot range or on
-# ephemeral ports, so a job cannot take over a port the owner's services use; UDP to DNS;
-# path sockets only under resolved and userdb (DynamicUser names). Sockets a job makes
-# itself still work. See landlock-exec for the socket filter that keeps MPTCP, SMC and
-# SCTP off loopback.
+# TCP to DNS, HTTP(S) and the shot range; TCP listeners only in the shot range (forge's
+# services) or on ephemeral ports; UDP to DNS; path sockets only under resolved and userdb (DynamicUser
+# names). Sockets a job makes itself still work. See landlock-exec for the socket filter
+# that keeps MPTCP, SMC and SCTP within these rules.
 ExecStart=/usr/lib/github-actions-runner/landlock-exec --tcp 53,80,443,47100-47199 --tcp-bind 47100-47199 --udp 53 --unix /run/systemd/resolve,/run/systemd/userdb -- %S/github-runner/%i/bin/Runner.Listener run --startuptype service
 # The listener's .NET diagnostic socket sits in the jobs' /tmp and domain: through it a job
 # could change the listener's environment (dropping the job guard) or load a profiler.
@@ -61,6 +61,9 @@ ProtectHome=yes
 ProtectSystem=strict
 # Other disks and add-on software (/opt holds personal apps) are none of a job's business.
 InaccessiblePaths=-/mnt -/srv -/media -/run/media -/opt
+# The names of the other instances' network namespaces (joining one would need
+# CAP_SYS_ADMIN anyway).
+InaccessiblePaths=-/run/netns
 PrivateTmp=yes
 PrivateIPC=yes
 ProtectProc=invisible
@@ -82,8 +85,18 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # forge screenshots puts each desk in its own user, network and mount namespace. A job is
 # root inside namespaces it creates, but gains nothing outside them.
 RestrictNamespaces=user net mnt
-# No LAN: only the internet (and the namespace-local loopback of a shot).
+# A network namespace of its own (github-runner-netns@%i): the loopback holds only what this
+# instance's jobs start, and the host's loopback services, abstract unix sockets (the
+# desktop's Xwayland) and interfaces do not exist in it.
+NetworkNamespacePath=/run/netns/github-runner-%i
+# The host's /etc/resolv.conf names resolved's stub on the host's loopback; in here,
+# 169.254.1.1 is where pasta forwards DNS to it. Lookups through glibc use resolved's
+# unix socket instead; this is for Go, c-ares, dig and other resolvers of their own.
+BindReadOnlyPaths=/usr/lib/github-actions-runner/resolv.conf:/etc/resolv.conf
+# No LAN: only the internet, the forwarded DNS and the instance's own loopback. pasta's
+# unit applies the same list to the traffic it sends on.
 IPAddressDeny=link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
+IPAddressAllow=169.254.1.1
 UMask=0077
 # A private /dev (and /dev/shm) with only the GPUs added back.
 PrivateDevices=yes

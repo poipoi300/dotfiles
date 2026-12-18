@@ -24,26 +24,41 @@ the owner's account.
   processes are invisible. There are no capabilities and no setuid. A job may
   create user, network and mount namespaces (forge screenshots does), and is
   root only inside them.
+- **A network of its own.** Each instance runs in its own network namespace,
+  `github-runner-NAME`, made by `github-runner-netns@NAME`:
+  - Its loopback holds only what that instance's jobs start. The desktop's
+    loopback services, its abstract unix sockets (Xwayland's
+    `@/tmp/.X11-unix/X0`) and the host's interfaces do not exist in it.
+  - `github-runner-pasta@NAME` connects it to the internet with
+    [pasta](https://passt.top), which opens ordinary sockets on the host for
+    each connection. It forwards no port in either direction, and no address
+    in the namespace leads to the host's loopback. It carries IPv4 only:
+    through IPv6 a job could reach the host's own global addresses, and
+    GitHub has no IPv6.
+  - DNS: glibc asks resolved over its unix socket. Other resolvers (Go,
+    c-ares, `dig`) read `/etc/resolv.conf`, which names `169.254.1.1`; pasta
+    forwards that address to resolved's stub on the host.
+  - `IPAddressDeny` blocks the LAN, link-local and multicast addresses, both
+    for the jobs and for pasta, which sends their traffic on. If one of the
+    host's own interfaces has a public address, jobs can reach it.
+  - If pasta stops, it restarts without stopping the runner, which keeps its
+    namespace and reconnects.
 - **Internet only.** The listener runs under Landlock and a seccomp filter
   (`landlock-exec`):
   - TCP connections are allowed to ports 53, 80 and 443 only, plus
-    47100–47199, where a screenshot's own services listen. UDP may only go to
-    port 53. The desktop's other loopback services cannot be reached.
-  - A job may bind only ports 47100–47199 and ephemeral ports, so it cannot
-    take over a port a desktop service listens on. forge gives each run its
-    own network namespace, so its services never touch the host's loopback.
-    Anything else on the host that listens in 47100–47199 would be reachable
-    by a job, so keep that range free.
+    47100–47199, where a screenshot's own services listen on the instance's
+    loopback. UDP may only go to port 53.
+  - A job may bind only ports 47100–47199, where forge's services listen,
+    and ephemeral ports.
   - Internet sockets are limited to TCP, UDP and ICMP. MPTCP, SMC and the
     rest would slip past the port rules, and fail with
     `EPROTONOSUPPORT`. io_uring is unavailable.
   - Unix sockets on disk are reachable only under `/run/systemd/resolve` and
     `/run/systemd/userdb`, so D-Bus, the journal, the SSH agent and libvirt
-    are not. .NET's diagnostic socket is turned off. Abstract unix sockets created outside the job
-    cannot be reached either, so the desktop's Xwayland at
-    `@/tmp/.X11-unix/X0` is off limits. Sockets a job creates itself work.
+    are not. .NET's diagnostic socket is turned off. Abstract unix sockets
+    created outside the job cannot be reached either. Sockets a job creates
+    itself work.
   - Processes outside the job cannot be signalled.
-  - `IPAddressDeny` blocks the LAN, link-local and multicast addresses.
   - Netlink is limited to routing and device events.
   - A Landlock domain refuses every mount, even inside a job's own mount
     namespace. forge screenshots needs none when `/tmp` is private, as it is
@@ -62,7 +77,8 @@ the owner's account.
 
 1. List the instance in a private module, for example
    `units.system = ["github-runner@myapp.service"]`, then run `arcus apply`.
-   It stays idle until registered.
+   It stays idle until registered. Its pasta and network namespace units
+   start and stop with it.
 2. Register it. The one-hour token is read from standard input:
 
    ```sh
@@ -85,7 +101,8 @@ instance as below and register a new one.
 To remove an instance:
 
 1. Delete the runner under the repository's *Settings → Actions → Runners*.
-2. Drop it from the module and run `arcus apply`.
+2. Drop it from the module and run `arcus apply`. Stopping the instance
+   stops its pasta and deletes its network namespace.
 3. Remove `/var/lib/private/github-runner/NAME` and
    `/var/cache/private/github-runner/NAME`, and the
    `/var/lib/github-runner/NAME` and `/var/cache/github-runner/NAME` symlinks
@@ -106,4 +123,13 @@ To update:
 
 The upgrade stops every running instance before the files change and starts
 them again on the new version. A job running at that moment is cancelled;
-the next merge, or a manual run, captures again.
+the next merge, or a manual run, captures again. To check an instance after
+an upgrade, `ip netns list` shows `github-runner-NAME` and
+`systemctl status github-runner-pasta@NAME` shows pasta running.
+
+## Tests
+
+- `test/net-unit-flags.sh` checks the units and the PKGBUILD without root.
+- `test/nspawn-test` boots a throwaway Arch container as root and runs an
+  instance with a fake listener that probes what a job can reach. See the
+  script's header for how to run it.

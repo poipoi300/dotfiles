@@ -4,24 +4,30 @@
 # after a newer release, so bump pkgver here (see the module README).
 pkgname=github-actions-runner
 pkgver=2.339.1
-pkgrel=1
+pkgrel=2
 pkgdesc="GitHub Actions self-hosted runner, one sandboxed instance per repository"
 arch=(x86_64)
 url="https://github.com/actions/runner"
 license=(MIT)
-depends=(glibc gcc-libs icu krb5 openssl zlib python systemd)
+depends=(glibc gcc-libs icu krb5 openssl zlib python systemd passt iproute2)
 options=(!strip !debug)
 install=github-actions-runner.install
 source=("actions-runner-linux-x64-$pkgver.tar.gz::$url/releases/download/v$pkgver/actions-runner-linux-x64-$pkgver.tar.gz"
         "LICENSE-$pkgver::https://raw.githubusercontent.com/actions/runner/v$pkgver/LICENSE"
         github-runner@.service
+        github-runner-netns@.service
+        github-runner-pasta@.service
+        resolv.conf
         github-runner-register
         register-instance
         job-guard.sh
         landlock-exec)
 sha256sums=('54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f'
             '621a1e0b6163b9d63fe780b9d6f5a7f775a5781065024a1ebf8010726c44cec1'
-            '5f48d63ed6ef77010788b3dc7f457c670b9371b632353af7ef99bc47c42d1777'
+            '49b8fe3fb462323c79d55f64a4b2b459ee87ca7d417cd6e2d99628c885aba587'
+            'bc7aaa18bd5898a542326a7aeb08ac81374e5e43049a6ce1e9875e82a9d07c9a'
+            'ee191c917ec963b551b596bab0174b07c3e06aabfc4ec70ce7886709a23f23fd'
+            'cc81ddd3f32816371fefcacad051942f30d15f9b932d0a5c993789d6eeb096ff'
             '2a56c0cb6be2b8c80bccd5c4cc2ac7f8173ba4429164d1c64b0f4979c7dccc59'
             '188e6b2bcca322efd3f3106699fa23cb2fa0abfc0e0f87dfc4d01f1f679c3228'
             '2b74f2b34b7383242a9a5be8357da43c5ee3cfa815e6b0be0764abfb475cd6fd'
@@ -42,7 +48,8 @@ package() {
   cp -a runner/. "$lib/"
   chmod -R u=rwX,go=rX "$lib"
   install -Dm755 -t "$lib" register-instance job-guard.sh landlock-exec
+  install -Dm644 -t "$lib" resolv.conf
   install -Dm755 github-runner-register "$pkgdir/usr/bin/github-runner-register"
-  install -Dm644 github-runner@.service "$pkgdir/usr/lib/systemd/system/github-runner@.service"
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/system" github-runner@.service github-runner-netns@.service github-runner-pasta@.service
   install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
