@@ -11,7 +11,7 @@
     "thumbnails": true
   },
   "items": [
-    { "type": "app", "name": "Zen", "desktop": ["zen", "zen-browser"] },
+    { "type": "app", "name": "Zen", "viral": false, "icon": "icons/zen.svg", "desktop": ["zen", "zen-browser"] },
     { "type": "app", "name": "Steam", "desktop": ["steam"] },
     { "type": "app", "name": "Discord", "desktop": ["discord", "vesktop"] },
     { "type": "app", "name": "YouTube Music", "desktop": ["pear-desktop"] },
@@ -33,7 +33,7 @@
     { "type": "dir", "name": "Anime", "path": "/mnt/bigbois/Anime", "icon": "icons/anime-folder.png" },
     { "type": "app", "name": "Krita", "desktop": ["org.kde.krita", "krita"] },
     { "type": "app", "name": "StabilityMatrix", "desktop": ["zone.lykos.stabilitymatrix", "StabilityMatrix", "stabilitymatrix", "stability-matrix"] },
-    { "type": "command", "name": "Start With Tavern", "command": ["start-tavern"], "icon": "icons/tavern.png" },
-    { "type": "app", "name": "FilmCraft", "desktop": ["ai.storyteller.filmcraft", "filmcraft", "FilmCraft"], "fallbackIcon": "applications-multimedia" }
+    { "type": "command", "name": "Start With Tavern", "viral": false, "command": ["start-tavern"], "icon": "icons/tavern.png" },
+    { "type": "app", "name": "FilmCraft", "viral": false, "desktop": ["ai.storyteller.filmcraft", "filmcraft", "FilmCraft"], "fallbackIcon": "applications-multimedia" }
   ]
 }

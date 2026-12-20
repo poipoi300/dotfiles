@@ -156,7 +156,8 @@ the label `surfaceContainerHigh`, text `surfaceText`, indicators and hover state
 ## Optional Viral icons
 
 The dock prefers a matching PNG in `~/.local/share/dock/viral/` by item name,
-including spaces and case. Missing icons use the configured artwork or the
+including spaces and case. Set `"viral": false` on an item to skip its cached
+PNG, even after a new import. Missing or skipped icons use the configured artwork or the
 desktop entry. This changes only presentation. Launcher detection still uses
 the original entry and required icon.
 

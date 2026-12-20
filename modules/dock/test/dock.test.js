@@ -994,3 +994,14 @@ test("FilmCraft and Stability Matrix resolve the installed desktop IDs and retai
         expect(lookup({})).toBeNull();
     }
 });
+
+test("Zen, Tavern and FilmCraft skip cached Viral icons while Stability Matrix keeps its artwork", () => {
+    const src = readFileSync(new URL("../home/.config/quickshell/dock/Items.qml", import.meta.url), "utf8");
+    const cache = Object.fromEntries(config.items.map(n => ["icon:/viral/" + n.name + ".png", true]));
+    const localIcon = new Function("artworkDir", "dirs", extractFn(src, "localIcon") +
+        "\nreturn localIcon;")("/viral", cache);
+    for (const name of ["Zen", "Start With Tavern", "FilmCraft"]) {
+        expect(localIcon(config.items.find(n => n.name === name))).toBe("");
+    }
+    expect(localIcon(config.items.find(n => n.name === "StabilityMatrix"))).toBe("file:///viral/StabilityMatrix.png");
+});

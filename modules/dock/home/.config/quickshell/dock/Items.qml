@@ -170,7 +170,9 @@ Singleton {
 
     // Optional local artwork is independent of application lookup and availability.
     readonly property string artworkDir: dataDir + "viral"
-    function localIcon(name) {
+    function localIcon(node) {
+        if (node.viral === false) return "";
+        const name = node.name;
         if (!name || !dirs["icon:" + artworkDir + "/" + name + ".png"]) return "";
         return "file://" + artworkDir + "/" + encodeURIComponent(name) + ".png";
     }
@@ -180,7 +182,7 @@ Singleton {
         rev; // dependency
         const entry = lookupEntry(node);
         const explicit = iconUrl(node.icon);
-        let icon = localIcon(node.name) || explicit;
+        let icon = localIcon(node) || explicit;
         if (!icon && entry) icon = iconUrl(entry.icon);
         if (!icon) icon = iconUrl(node.fallbackIcon);
         if (!icon && node.type !== "group" && node.type !== "dir") icon = iconUrl("application-x-executable");
@@ -255,7 +257,7 @@ Singleton {
         const out = [];
         for (const c of (node.items || [])) {
             if (out.length >= 4) break;
-            if (c.type === "group" || c.type === "dir") out.push({ icon: localIcon(c.name) || iconUrl(c.icon) || Quickshell.iconPath("folder", true), thumb: false, dim: false });
+            if (c.type === "group" || c.type === "dir") out.push({ icon: localIcon(c) || iconUrl(c.icon) || Quickshell.iconPath("folder", true), thumb: false, dim: false });
             else {
                 const i = info(c);
                 out.push({ icon: i.icon, thumb: false, dim: !i.present });

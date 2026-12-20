@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128">
+  <title>Zen</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0.4" y2="1">
+      <stop stop-color="#d3acee"/>
+      <stop offset="1" stop-color="#9588d9"/>
+    </linearGradient>
+    <linearGradient id="shade" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#34234e" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#34234e" stop-opacity=".04"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="5" width="118" height="118" rx="22" fill="url(#tile)"/>
+  <path d="M5 27Q5 5 27 5H101Q123 5 123 27V30Q123 8 101 8H27Q5 8 5 30Z" fill="#fff" opacity=".16"/>
+  <path d="M99.36 28.64 123 52.28V101A22 22 0 0 1 101 123H52.28L28.64 99.36A50 50 0 0 0 99.36 28.64Z" fill="url(#shade)"/>
+  <g fill="none" stroke="#34234e">
+    <circle cx="64" cy="64" r="45" stroke-width="10"/>
+    <circle cx="64" cy="64" r="30" stroke-width="8"/>
+    <circle cx="64" cy="64" r="17" stroke-width="6"/>
+  </g>
+</svg>
