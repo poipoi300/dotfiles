@@ -42,7 +42,16 @@ Grok Build provider runs through the bundled Cursor SDK and reads user MCP serve
 `~/.cursor/mcp.json`, outside this module's sync.
 [T3 Grok Build guide](https://t3.codes/docs/providers-grok)
 
-Each wrapper runs `launch.py`, which syncs silently, regenerates the role agents and hook
+`bin/agent-skydive` wraps Freefall (`$FREEFALL_BIN`, `providers.skydive` in `machine.json`, or
+`freefall` on `PATH`) with `FREEFALL_MEMORY_DIR` pointed at `~/.agents/memory/skydive` (local
+runtime state ignored by `/memory/` in `.gitignore`, mode `0700`/`0600`, keyed by a SHA-256
+prefix of the ChatGPT account ID). `bin/skydive-memory` (`path`, `status`, `export`, `reset --yes`)
+provides the versioned interface for inspecting, exporting, or clearing Skydive's local store
+without scraping internal files; permanent memory file payloads (`preferences.md`/`memory.md`) are
+sealed by OpenAI's Skydive service (`opaque_files_sealed_by: "openai-skydive"`), while tasks and
+`user_text` history items remain plaintext with IDs, revisions, and timestamps.
+
+Each of the four CLI wrappers above runs `launch.py`, which syncs silently, regenerates the role agents and hook
 registrations, then `exec`s the real provider so arguments, protocol streams, signals and
 the exit code are the provider's. The real executable is `providers.<name>` (`claude`,
 `codex`, `agy`, `grok`) in an optional local `machine.json`, else the first one on PATH that is

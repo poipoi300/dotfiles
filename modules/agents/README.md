@@ -7,7 +7,7 @@ deployed as `~/.agents` and ported from the Windows setup.
 |---|---|
 | Shared instructions (`AGENTS.md`, `RTK.md`), linked as `~/.claude/CLAUDE.md`, `~/.claude/RTK.md`, `~/.codex/AGENTS.md`, `~/.gemini/config/AGENTS.md`, `~/.grok/rules/AGENTS.md` | `home/.agents/`, `links` in `module.toml` |
 | Generic skills, one folder each | `home/.agents/skills/` |
-| MCP registry sync, skill links (`sync.py`), provider wrappers (`launch.py`, `bin/agent-*`, `bin/agy`) | `home/.agents/` |
+| MCP registry sync, skill links (`sync.py`), provider wrappers (`launch.py`, `bin/agent-*`, `bin/agy`), Skydive memory lifecycle (`skydive_memory.py`, `bin/agent-skydive`, `bin/skydive-memory`) | `home/.agents/` |
 | Ten role briefs and the Claude, Codex, Antigravity and Grok adapter generators | `home/.agents/roles/` |
 | Native hooks (route and model guards, RTK rewrite for Codex and Grok, Impeccable design feedback, registration) | `home/.agents/hooks/` |
 | Tests | `home/.agents/tests/`, `home/.agents/hooks/tests/` |
