@@ -1053,17 +1053,50 @@ def _statev2_completed_run_count(thread_id: str, home: Path) -> int:
 _NATIVE_REVIEW_LABEL_RE = re.compile(r"seat_([a-z2-7]+)")
 _GENERATED_REVIEW_SLUG_RE = re.compile(
     r"(?P<target>[a-z0-9]+(?:[._-][a-z0-9]+)*|[a-z0-9][a-z0-9._-]*--issue-[0-9]+(?:-[a-z0-9.-]+)?)"
-    r"--(?P<kind>council|review|adversary)-r(?P<round>[1-9][0-9]{0,2})-[a-z0-9]+(?:-[a-z0-9]+)*"
-    r"(?:--try[1-9][0-9]?)?(?:--p[0-9a-f]{12})?"
+    r"--(?P<kind>council|review|adversary)-r(?P<round>[1-9][0-9]{0,2})-(?P<seat>[a-z0-9]+(?:-[a-z0-9]+)*)"
+    r"(?:--try(?P<retry>[1-9][0-9]?))?(?P<parent>--p[0-9a-f]{12})?"
 )
 
 
+# Codex displays task_name as the subagent title. Keep the focus and topic
+# readable in its lowercase/underscore alphabet, including on /root/ paths.
+_READABLE_SEAT_RE = re.compile(
+    r"(?P<seat>[a-z0-9]+(?:_[a-z0-9]+)*)_(?P<kind>review|council|adversary)"
+    r"(?:_(?P<version>[a-z]{1,3}))?(?:_try(?P<retry>[1-9][0-9]?))?__(?P<target>[a-z0-9_]+)"
+)
+# Retain different keys for e.g. core.review#82, core-review#82 and core_review#82.
+_TARGET_ESCAPES = {"--issue-": "__issue_", ".": "__dot_", "_": "__under_", "-": "__dash_"}
+_TARGET_UNESCAPES = {v: k for k, v in _TARGET_ESCAPES.items()}
+
+
 def native_review_label(slug: str) -> str:
-    """Make a schema-safe native seat name without a readable round in the label."""
-    return "seat_" + base64.b32encode(slug.encode("ascii")).decode("ascii").rstrip("=").lower()
+    """Use a plain first name and lettered variants for later passes."""
+    parts = _GENERATED_REVIEW_SLUG_RE.fullmatch(slug)
+    if not parts or parts["parent"]:
+        raise ValueError(f"Invalid review identity: {slug}")
+    target = re.sub(r"--issue-|[._]|-(?=-)", lambda m: _TARGET_ESCAPES[m[0]], parts["target"])
+    version = ""
+    number = int(parts["round"])
+    if number > 1:
+        while number:
+            number, digit = divmod(number - 1, 26)
+            version = chr(ord("a") + digit) + version
+        version = "_" + version
+    retry = "_try" + parts["retry"] if parts["retry"] else ""
+    return f'{parts["seat"].replace("-", "_")}_{parts["kind"]}{version}{retry}__{target.replace("-", "_")}'
 
 
 def _native_review_slug(label: str) -> str | None:
+    if parts := _READABLE_SEAT_RE.fullmatch(label):
+        number = 0
+        for letter in parts["version"] or "a":
+            number = number * 26 + ord(letter) - ord("a") + 1
+        target = re.sub(r"__(?:issue|dot|under|dash)_|_", lambda m: _TARGET_UNESCAPES.get(m[0], "-"), parts["target"])
+        retry = "--try" + parts["retry"] if parts["retry"] else ""
+        slug = f'{target}--{parts["kind"]}-r{number}-{parts["seat"].replace("_", "-")}{retry}'
+        return slug if _GENERATED_REVIEW_SLUG_RE.fullmatch(slug) and native_review_label(slug) == label else None
+
+    # Old transcripts still count toward the same review limits.
     match = _NATIVE_REVIEW_LABEL_RE.fullmatch(label)
     if not match:
         return None
