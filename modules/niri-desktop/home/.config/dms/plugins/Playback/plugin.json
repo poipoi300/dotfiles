@@ -1,0 +1,11 @@
+{
+  "id": "playback",
+  "name": "Playback",
+  "description": "Transport controls with a wavy track progress ring",
+  "version": "1.0.0",
+  "author": "Desktop module contributors",
+  "type": "widget",
+  "capabilities": ["dankbar-widget"],
+  "component": "./Playback.qml",
+  "icon": "play_circle"
+}

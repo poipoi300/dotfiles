@@ -40,7 +40,7 @@ function extractFn(src, name) {
 }
 
 const FN_NAMES = [
-    "waveWeight", "waveAt", "foldMag", "relayout", "restCentre",
+    "waveOffset", "waveAt", "foldMag", "relayout", "restCentre",
     "iconRect", "columnRect", "funnelRect", "panelRect", "rowRect", "onIcon", "onRow", "inZone",
     "tick", "updateIntent", "pointerAt", "revealTriggered", "regionGrew", "pointerLeft",
     "show", "hide", "dockGone", "panelGone",
@@ -56,13 +56,13 @@ const bindDockFns = new Function("win", "Intent", "Date", `
     }
 `);
 
-function createDock() {
+function createDock(base = config.icon.size) {
     let nowMs = 10000;
     const VDate = { now: () => nowMs };
 
     const items = config.items;
-    const base = config.icon.size;
-    const peak = config.icon.peak;
+    const peakExpr = dockSrc.match(/readonly property real peak: (.+)/)[1];
+    const peak = new Function("Items", "base", "return " + peakExpr)({ iconCfg: config.icon }, base);
     const gap = config.icon.spacing;
     const pitch = base + gap;
     const n = items.length;
@@ -76,17 +76,8 @@ function createDock() {
     const fadeLen = 0.75 * peak;
     const foldDist = barH + bottomMargin + 14;
 
-    const waveWeight0 = d => d >= waveSlots ? 0 : Math.pow(0.5 * (1 + Math.cos(Math.PI * d / waveSlots)), 1.25);
-    let maxSide = 0;
-    for (let c = 0; c <= 1; c += 0.05) {
-        let g = 0;
-        for (let k = 0; k <= waveSlots + 1; k++) {
-            const d = c + k;
-            g += k === 0 ? c * waveWeight0(Math.abs(c - 0.5)) : waveWeight0(d - 0.5);
-        }
-        maxSide = Math.max(maxSide, g);
-    }
-    maxSide *= (peak - base);
+    const k = Math.PI / waveSlots;
+    const maxSide = (peak - base) * Math.PI / (k + 2 * Math.sin(k / 2));
     const zoneExt = Math.max(maxSide * 1.5 + padX, fadeStart + fadeLen - base / 2) + 16;
     const winW = Math.max(1400, Math.ceil(restW + 2 * zoneExt + 64));
     const restLeft = (winW - restW) / 2;
@@ -910,4 +901,58 @@ test("a quick move during folder retraction can open the next folder", () => {
         expect(d.win.folderOpen).toBe(true);
         expect(d.win.folderIndex).toBe(target);
     }
+});
+
+test("a steady sweep leaves the far ends and distant icons stationary at fractional scale", () => {
+    const { win } = createDock();
+    const start = win.restCentre(4);
+    const end = win.restCentre(8);
+    const baseline = win.waveAt(start, 1);
+    let drift = 0;
+    for (let x = start; x < end; x += 0.8) {
+        const { l, s } = win.waveAt(x, 1);
+        for (const i of [0, win.n - 1]) {
+            drift = Math.max(drift, Math.abs(l[i] - baseline.l[i]), Math.abs(s[i] - baseline.s[i]));
+        }
+    }
+    expect(drift).toBeLessThan(1e-6);
+});
+
+test("a base larger than the configured peak disables magnification", () => {
+    const { win } = createDock(96);
+    const layout = win.waveAt(win.restCentre(4), 1);
+    expect(layout.s[4]).toBe(win.base);
+    expect(layout.l[0]).toBe(win.restLeft);
+});
+
+test("the label stays over the hovered icon even when the magnification wave lags", () => {
+    const expr = dockSrc.match(/readonly property real cx: (.+)/)[1];
+    const labelX = new Function("win", "at", "return " + expr);
+    const d = createDock();
+    const { win } = d;
+    const start = win.restCentre(0);
+    revealAt(d, start, win.iconBottom - 15);
+    let checked = 0;
+    d.runSecs((win.restCentre(win.n - 1) - start) / 1200,
+        t => [start + 1200 * t, win.iconBottom - 15], () => {
+            const h = win.hoverIndex;
+            if (h < 0 || win.magT <= 0.5 || win.folderOpen) return;
+            const cx = labelX(win, h);
+            expect(cx).toBeCloseTo(win.ptrX, 6);
+            checked++;
+        });
+    expect(checked).toBeGreaterThan(10);
+});
+
+test("named artwork also applies to folders within a group preview", () => {
+    const src = readFileSync(new URL("../home/.config/quickshell/dock/Items.qml", import.meta.url), "utf8");
+    const artwork = {
+        count: 1, status: 1,
+        get: (_, role) => ({ fileName: "Games.png", fileUrl: "file:///Games.png" })[role]
+    };
+    const preview = new Function("artwork", "hasArtwork", "FolderListModel", "Quickshell", "iconUrl",
+        extractFn(src, "localIcon") + "\n" + extractFn(src, "groupPreview") + "\nreturn groupPreview;"
+    )(artwork, true, { Ready: 1 }, { iconPath: name => name }, name => name);
+    const list = preview({ items: [{ type: "dir", name: "Games" }, { type: "group", name: "Other" }] });
+    expect(list.map(item => item.icon)).toEqual(["file:///Games.png", "folder"]);
 });

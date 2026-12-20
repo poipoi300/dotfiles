@@ -1,5 +1,6 @@
 pragma Singleton
 import QtQuick
+import Qt.labs.folderlistmodel
 import Quickshell
 import Quickshell.Io
 
@@ -106,8 +107,7 @@ Singleton {
     }
     function checkDirs() {
         if (dirCheck.running) { dirCheck.again = true; return; }
-        const paths = collectDirs(items, []);
-        if (!paths.length) { dirs = {}; return; }
+        const paths = collectDirs(items, [artworkDir]);
         dirCheck.command = ["sh", "-c", 'for p in "$@"; do [ -d "$p" ] && echo "$p"; done', "sh"].concat(paths);
         dirCheck.found = {};
         dirCheck.running = true;
@@ -166,12 +166,30 @@ Singleton {
         return null;
     }
 
+    // Optional local artwork is independent of application lookup and availability.
+    readonly property string artworkDir: dataDir + "viral"
+    readonly property bool hasArtwork: !!dirs[artworkDir]
+    FolderListModel {
+        id: artwork
+        showHidden: true
+        folder: "file://" + (root.hasArtwork ? root.artworkDir : root.dataDir)
+        nameFilters: ["*.png"]
+        showDirs: false
+    }
+
+    function localIcon(name) {
+        if (!name || !hasArtwork || artwork.status !== FolderListModel.Ready) return "";
+        for (let i = 0; i < artwork.count; i++)
+            if (artwork.get(i, "fileName") === name + ".png") return artwork.get(i, "fileUrl").toString();
+        return "";
+    }
+
     // Everything the UI needs to draw and match one node.
     function info(node) {
         rev; // dependency
         const entry = lookupEntry(node);
         const explicit = iconUrl(node.icon);
-        let icon = explicit;
+        let icon = localIcon(node.name) || explicit;
         if (!icon && entry) icon = iconUrl(entry.icon);
         if (!icon) icon = iconUrl(node.fallbackIcon);
         if (!icon && node.type !== "group" && node.type !== "dir") icon = iconUrl("application-x-executable");
@@ -246,7 +264,7 @@ Singleton {
         const out = [];
         for (const c of (node.items || [])) {
             if (out.length >= 4) break;
-            if (c.type === "group" || c.type === "dir") out.push({ icon: iconUrl(c.icon) || Quickshell.iconPath("folder", true), thumb: false, dim: false });
+            if (c.type === "group" || c.type === "dir") out.push({ icon: localIcon(c.name) || iconUrl(c.icon) || Quickshell.iconPath("folder", true), thumb: false, dim: false });
             else {
                 const i = info(c);
                 out.push({ icon: i.icon, thumb: false, dim: !i.present });

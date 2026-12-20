@@ -23,7 +23,7 @@ Item {
     readonly property bool urgent: !isFolder && Windows.urgent(info.keys)
     readonly property bool focused: running && Windows.isActive(info.keys)
     readonly property bool present: info.present
-    readonly property bool hasIcon: node.icon !== undefined && node.icon !== ""
+    readonly property bool hasIcon: info.icon !== ""
     property var dirPreview: []
     readonly property var preview: node.type === "group" ? Items.groupPreview(node) : dirPreview
 

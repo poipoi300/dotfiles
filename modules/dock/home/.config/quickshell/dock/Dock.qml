@@ -22,7 +22,7 @@ PanelWindow {
     readonly property var items: Items.items
     readonly property int n: items.length
     readonly property real base: Items.iconCfg.size
-    readonly property real peak: Items.iconCfg.peak
+    readonly property real peak: Math.max(base, Items.iconCfg.peak)
     readonly property real gap: Items.iconCfg.spacing
     readonly property real pitch: base + gap
     readonly property real restW: Math.max(0, n * pitch - gap)
@@ -33,20 +33,7 @@ PanelWindow {
     // (just beyond the magnified icon's outer edge) and is gone fadeLen later.
     readonly property real fadeStart: peak / 2 + 1.5 * gap
     readonly property real fadeLen: 0.75 * peak
-    // Largest growth on one side of the pointer (sampled once per config): how far the row can
-    // extend past its resting ends.
-    readonly property real maxSide: {
-        let best = 0;
-        for (let c = 0; c <= 1; c += 0.05) {
-            let g = 0;
-            for (let k = 0; k <= waveSlots + 1; k++) {
-                const d = c + k;           // slot centres left of the pointer, nearest first
-                g += k === 0 ? c * waveWeight(Math.abs(c - 0.5)) : waveWeight(d - 0.5);
-            }
-            best = Math.max(best, g);
-        }
-        return (peak - base) * best;
-    }
+    readonly property real maxSide: (peak - base) * waveOffset(waveSlots)
     // input zone reaches this far past the resting ends (wide enough for a shrink-shifted bar too)
     readonly property real zoneExt: Math.max(maxSide * 1.5 + padX, fadeStart + fadeLen - base / 2) + 16
 
@@ -183,49 +170,31 @@ PanelWindow {
     }
 
     // ---- layout of the magnification wave ----
-    // Content coordinate: slot i covers [i, i+1) (icon plus half a gap each side), so the
-    // resting icon centre is i + 0.5. The wave position's resting coordinate u is clamped to the
-    // centres of the end icons; that point c is the wave's peak. Only real slots grow.
-    //
-    // Slot i is laid out at its resting position plus the growth of the slots before it, minus
-    // the growth before c. So the point c sits exactly under px (the icon being magnified stays
-    // under the pointer), and the row grows outward from it in both directions by the amount
-    // each side actually grew: no virtual slots, no empty magnified space. Past an end the
-    // layout is held with the end icon (the largest) at its resting centre, and the wave fades
-    // out smoothly once px passes the end icon's outer edge (fadeStart .. fadeStart + fadeLen).
-    // The resting row never moves; the background just covers whatever the icons span.
-    //
-    // px normally follows the pointer. While a folder opens (by centerW) it is pulled to the
-    // folder icon's resting centre, which centres the wave on that icon, and the row is shifted
-    // so the icon stays at pinX, where it was when the opening began: the pointer stays on it,
-    // the panel centres over it, and only the neighbours rebalance.
-    function waveWeight(d) {
-        const R = waveSlots;
-        return d >= R ? 0 : Math.pow(0.5 * (1 + Math.cos(Math.PI * d / R)), 1.25);
+    // Integral of a raised cosine. A slot grows by the difference between its two
+    // edge offsets. Beyond the wave all edges have exactly the same displacement,
+    // even when the pointer is partway through a slot. Normalize the central slot
+    // to one unit of growth, so its maximum size is the configured peak.
+    function waveOffset(d) {
+        const z = Math.max(-waveSlots, Math.min(waveSlots, d));
+        const k = Math.PI / waveSlots;
+        return (k * z + Math.sin(k * z)) / (k + 2 * Math.sin(k / 2));
     }
-    // Row laid out for wave position x at magnification mag (before the end-of-row fade).
     function waveAt(x, mag) {
-        const cnt = n;
         const u = (x - restLeft + gap / 2) / pitch;
-        const c = Math.max(0.5, Math.min(cnt - 0.5, u));
-        const out = Math.max(0, u - (cnt - 0.5), 0.5 - u) * pitch;
+        const c = Math.max(0.5, Math.min(n - 0.5, u));
+        const out = Math.abs(u - c) * pitch;
         const t = Math.max(0, Math.min(1, (out - fadeStart) / fadeLen));
         const m = mag * (1 - t * t * (3 - 2 * t));
         const amp = (peak - base) * m;
-        const R = waveSlots;
-        const k = Math.min(cnt - 1, Math.floor(c));
-        const s = new Array(cnt);
-        const l = new Array(cnt);
-        let g = 0, gc = 0;
-        for (let i = 0; i < cnt; i++) {
-            const d = Math.abs(c - (i + 0.5));
-            const w = amp > 0 && d < R ? amp * waveWeight(d) : 0;
-            s[i] = base + w;
-            l[i] = restLeft + i * pitch + g;
-            if (i === k) gc = g + (c - k) * w;
-            g += w;
+        const s = new Array(n);
+        const l = new Array(n);
+        let left = amp * waveOffset(-c);
+        for (let i = 0; i < n; i++) {
+            const right = amp * waveOffset(i + 1 - c);
+            l[i] = restLeft + i * pitch + left;
+            s[i] = base + right - left;
+            left = right;
         }
-        for (let i = 0; i < cnt; i++) l[i] -= gc;
         return { s: s, l: l, m: m };
     }
     function foldMag() {
@@ -944,11 +913,12 @@ PanelWindow {
                 color: Theme.label
                 border.width: 1
                 border.color: Theme.border
-                // follows the icon every frame (no Behavior: that would restart an animation per frame)
+                // Follow the pointer that picked the label instead of jumping a full
+                // magnified slot and changing height at every icon boundary.
                 readonly property int at: shownIdx >= 0 && shownIdx < win.n ? shownIdx : -1
-                readonly property real cx: at >= 0 ? win.lefts[at] + win.sizes[at] / 2 : win.winW / 2
-                x: Math.round(Math.max(4, Math.min(win.winW - width - 4, cx - width / 2)))
-                y: Math.round(at >= 0 ? win.iconBottom - win.sizes[at] - height - 10 : win.iconBottom)
+                readonly property real cx: at >= 0 && at < win.lefts.length ? Math.max(win.lefts[at] - win.gap / 2, Math.min(win.lefts[at] + win.sizes[at] + win.gap / 2, win.ptrX)) : win.winW / 2
+                x: Math.max(4, Math.min(win.winW - width - 4, cx - width / 2))
+                y: win.iconBottom - win.base - (win.peak - win.base) * win.magT - height - 10
                 Text {
                     id: labelText
                     anchors.centerIn: parent
