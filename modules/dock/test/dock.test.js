@@ -2,7 +2,9 @@
 // Lifts the real function bodies verbatim from Dock.qml and drives them with the real Intent.js
 // and config.json at 144 Hz, covering the state machine, wave layout, hiding, and R1-R14.
 import { test, expect } from "bun:test";
-import { readFileSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { join } from "path";
+import { tmpdir } from "os";
 
 const dockSrc = readFileSync(new URL("../home/.config/quickshell/dock/Dock.qml", import.meta.url), "utf8");
 const intentSrc = readFileSync(new URL("../home/.config/quickshell/dock/Intent.js", import.meta.url), "utf8").replace(/^\.pragma library\s*$/m, "");
@@ -944,15 +946,33 @@ test("the label stays over the hovered icon even when the magnification wave lag
     expect(checked).toBeGreaterThan(10);
 });
 
-test("named artwork also applies to folders within a group preview", () => {
+test("a replaced artwork folder is picked up on the next reveal, including nested previews", () => {
     const src = readFileSync(new URL("../home/.config/quickshell/dock/Items.qml", import.meta.url), "utf8");
-    const artwork = {
-        count: 1, status: 1,
-        get: (_, role) => ({ fileName: "Games.png", fileUrl: "file:///Games.png" })[role]
-    };
-    const preview = new Function("artwork", "hasArtwork", "FolderListModel", "Quickshell", "iconUrl",
-        extractFn(src, "localIcon") + "\n" + extractFn(src, "groupPreview") + "\nreturn groupPreview;"
-    )(artwork, true, { Ready: 1 }, { iconPath: name => name }, name => name);
-    const list = preview({ items: [{ type: "dir", name: "Games" }, { type: "group", name: "Other" }] });
-    expect(list.map(item => item.icon)).toEqual(["file:///Games.png", "folder"]);
+    const root = mkdtempSync(join(tmpdir(), "dock-icons-"));
+    const artworkDir = join(root, "viral");
+    const items = [{ type: "dir", name: "Games", path: root }, { type: "group", name: "Battle.net" }];
+    const fns = ["collectDirs", "checkDirs", "dirExists", "localIcon", "groupPreview"].map(n => extractFn(src, n));
+    const reveal = new Function("artworkDir", "items", "Quickshell", "iconUrl", "expand", "run", `
+        const dirCheck = {};
+        ${fns.join("\n")}
+        checkDirs();
+        const dirs = run(dirCheck.command);
+        return [dirExists(items[0]), ...groupPreview({ items }).map(item => item.icon)];
+    `);
+    const icons = () => reveal(artworkDir, items, { iconPath: name => name }, name => name, path => path, command => {
+        const paths = Bun.spawnSync(command).stdout.toString().trimEnd().split("\n");
+        return Object.fromEntries(paths.map(p => [p, true]));
+    });
+    try {
+        mkdirSync(artworkDir);
+        writeFileSync(join(artworkDir, "Games.png"), "");
+        expect(icons()).toEqual([true, `file://${artworkDir}/Games.png`, "folder"]);
+        renameSync(artworkDir, join(root, "old"));
+        mkdirSync(artworkDir);
+        writeFileSync(join(artworkDir, "Battle.net.png"), "");
+        items[0].path = join(artworkDir, "Battle.net.png");
+        expect(icons()).toEqual([false, "folder", `file://${artworkDir}/Battle.net.png`]);
+    } finally {
+        rmSync(root, { recursive: true });
+    }
 });

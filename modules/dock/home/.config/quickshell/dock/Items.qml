@@ -1,6 +1,5 @@
 pragma Singleton
 import QtQuick
-import Qt.labs.folderlistmodel
 import Quickshell
 import Quickshell.Io
 
@@ -107,12 +106,15 @@ Singleton {
     }
     function checkDirs() {
         if (dirCheck.running) { dirCheck.again = true; return; }
-        const paths = collectDirs(items, [artworkDir]);
-        dirCheck.command = ["sh", "-c", 'for p in "$@"; do [ -d "$p" ] && echo "$p"; done', "sh"].concat(paths);
+        // Refresh the PNG list in the same pass. A directory watcher can stay
+        // attached to the old directory when the artwork is swapped in place.
+        const scan = 'for p in "$1"/*.png "$1"/.*.png; do [ -f "$p" ] && printf "icon:%s\\n" "$p"; done; ' +
+                     'shift; for p in "$@"; do [ -d "$p" ] && printf "dir:%s\\n" "$p"; done';
+        dirCheck.command = ["sh", "-c", scan, "sh", artworkDir].concat(collectDirs(items, []));
         dirCheck.found = {};
         dirCheck.running = true;
     }
-    function dirExists(node) { return !!dirs[expand(node.path)]; }
+    function dirExists(node) { return !!dirs["dir:" + expand(node.path)]; }
     Process {
         id: dirCheck
         property var found: ({})
@@ -168,20 +170,9 @@ Singleton {
 
     // Optional local artwork is independent of application lookup and availability.
     readonly property string artworkDir: dataDir + "viral"
-    readonly property bool hasArtwork: !!dirs[artworkDir]
-    FolderListModel {
-        id: artwork
-        showHidden: true
-        folder: "file://" + (root.hasArtwork ? root.artworkDir : root.dataDir)
-        nameFilters: ["*.png"]
-        showDirs: false
-    }
-
     function localIcon(name) {
-        if (!name || !hasArtwork || artwork.status !== FolderListModel.Ready) return "";
-        for (let i = 0; i < artwork.count; i++)
-            if (artwork.get(i, "fileName") === name + ".png") return artwork.get(i, "fileUrl").toString();
-        return "";
+        if (!name || !dirs["icon:" + artworkDir + "/" + name + ".png"]) return "";
+        return "file://" + artworkDir + "/" + encodeURIComponent(name) + ".png";
     }
 
     // Everything the UI needs to draw and match one node.
