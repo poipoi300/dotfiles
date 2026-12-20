@@ -190,6 +190,8 @@ laid out with the module's `graphviz` and styled with the dataviz skill; the ver
 `.claude/skills` link, write AGENTS.md's GUI isolation into the generated Launch, Doctor and
 Cleanup, and send product bugs to AGENTS.md "Fixing what you find broken". Compare against
 upstream before updating.
+`poi-mode` is an explicit front-door operating mode (`skills/poi-mode/SKILL.md`) that automates the operator's presence by composing the sibling skills above, enforcing vertical-slice delivery and launch-command handoff, and filtering review churn without duplicating domain procedures.
+
 The proxy-specific `image-generation` skill is reserved for that requested backend; ordinary
 image tasks use a runtime's built-in image skill when available.
 
