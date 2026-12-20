@@ -12,7 +12,7 @@ quickshell -p ~/dotfiles/modules/dock/home/.config/quickshell/dock   # a checkou
 ```
 
 `dock.service` is bound to `niri.service` the same way `dms.service` is, sets
-`QS_ICON_THEME=breeze-dark` (change it if the icon theme changes) and uses `KillMode=process` so
+`QS_ICON_THEME=Papirus-Mauve` (change it if the icon theme changes) and uses `KillMode=process` so
 apps started from the dock survive a dock restart. Commands such as `start-tavern` must be on the
 `PATH` of the user manager (for example `~/.local/bin`).
 
@@ -23,6 +23,9 @@ For testing a checkout, `DOCK_DATA_DIR=<dir>` replaces `~/.local/share/dock`. Sc
 (`bench` sweeps a synthetic pointer across the dock for profiling; pair it with `QSG_RENDER_TIMING=1`.
 `point` puts a synthetic pointer anywhere in the window, `layout` dumps the icon geometry, `state`
 the intent and hide state, `theme` the resolved palette, `shot` saves the dock's own rendering).
+
+The dock also draws the empty-workspace clock and dims the wallpaper during overview.
+Papirus-Mauve inherits Papirus-Dark, with folder artwork tinted by niri-desktop at login.
 
 The intent maths (`Intent.js`) and dock state machine (`Dock.qml`) have unit tests: `bun test`
 from the module directory.
