@@ -23,6 +23,7 @@ binds {
     Mod+Comma hotkey-overlay-title="Settings" {
         spawn "dms" "ipc" "call" "settings" "focusOrToggle";
     }
+    Mod+Ctrl+Y hotkey-overlay-title="Weather" { spawn "dms" "ipc" "call" "dash" "toggle" "weather"; }
     Mod+Y hotkey-overlay-title="Browse Wallpapers" {
         spawn "dms" "ipc" "call" "dankdash" "wallpaper";
     }
@@ -204,6 +205,8 @@ binds {
 
     // === Sizing & Layout ===
     Mod+R { switch-preset-column-width; }
+    Mod+Ctrl+1 { set-column-width "25%"; }
+    Mod+Ctrl+2 { set-column-width "50%"; }
     Mod+Shift+R { switch-preset-window-height; }
     Mod+Ctrl+R { reset-window-height; }
     Mod+Ctrl+F { expand-column-to-available-width; }
