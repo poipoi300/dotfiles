@@ -68,12 +68,12 @@ Icons live in `home/.local/share/dock/icons/` (converted to PNG from the Windows
   shrink back on the same curve as the bar slides down (no pause, no settle step first). It is not
   revealed at all while the focused window is fullscreen or maximized (`hideOnFullscreen`,
   `hideOnMaximized`).
-- Icons are 30 px and swell to 128 px under the pointer with a cosine wave over 3 neighbours. Only
+- Icons are 36 px and swell to 80 px under the pointer with a cosine wave over 3 neighbours. Only
   real icons grow: the icon under the pointer stays under it and the row grows outward from it on
   each side by what that side grew, so the background is asymmetric near an end. At or past an end
   the end icon is the largest and stays put (centred where it rests); once the pointer passes its
   outer edge the wave fades out over ~100 px. The resting row is always centred on the screen and
-  never slides. See the comment on `relayout()`.
+  never slides. See `waveOffset()` and `waveAt()`.
 - Label above the hovered icon. Accent-coloured dot under running apps (wlr-foreign-toplevel), a
   short bar under the focused app and under an open folder. Click focuses the app's window (an
   urgent window first, then repeated clicks cycle through several windows), otherwise launches it
@@ -92,19 +92,19 @@ Icons live in `home/.local/share/dock/icons/` (converted to PNG from the Windows
   start or flash the panel. Stopping on an icon starts opening in ~0.22 s and finishes in ~0.36 s
   (matching `folderHoverDelayMs`); rising into the panel at up to ~30° or curving up from a gentle
   ease-out arc onto the icon freezes the wave and opens it in ~0.15–0.22 s.
-- Opening centres the wave and the panel on the folder icon while the icon itself stays where it
-  is (the row shifts around it), so the pointer is never pulled off it. Switching to another folder
-  is brisk (~0.10–0.15 s) and keeps the new icon where it is the same way.
+- The panel stays centred over its folder icon. Switching folders takes ~0.10–0.15 s.
+  Only the nearby icons adjust their magnification. If centring the wave would pull the
+  selected icon out from under the pointer, the wave stops short and the dock stays in place.
 - An open folder closes by intent too: outside the panel and the folder's column (which ends at the
   panel's top, so leaving upward closes too) a close level builds up, faster the farther and the
   faster the pointer moves away (and faster when resting directly on another app icon on the bar),
   and drains while the trajectory heads back within 1.5 s. A still pointer just outside closes it
   in about `folderLeaveDelayMs`; a decisive move away in about 0.03–0.10 s. Heading into another
   folder icon switches to it instead. Heading down onto the dock bar holds off the drop until
-  arrival, shrinks the panel into its icon, keeps the dock up and centred (easing any residual
-  switch offset back to 0 as the panel shrinks), and lets the magnification wave follow the
-  pointer immediately; leaving any other way (or a click outside, Esc, launching from it) drops
-  dock and panel off the screen together as one rigid unit in 0.15 s with immediate frame-1 launch.
+  arrival, shrinks the panel into its icon, keeps the dock up and centred, and lets the
+  magnification wave follow the pointer immediately. Leaving any other way (or a click outside,
+  Esc, launching from it) drops the dock and panel together in 0.15 s. The drop starts on the
+  first frame.
   During that drop nothing brings them back; resting on the bottom edge brings the dock back alone.
 - Sub-folders open in the same panel; use the back arrow, the breadcrumb or Backspace. The panel
   widens to fit the breadcrumb up to the window width; if a path is even longer, the back button

@@ -34,7 +34,7 @@ PanelWindow {
     readonly property real fadeStart: peak / 2 + 1.5 * gap
     readonly property real fadeLen: 0.75 * peak
     readonly property real maxSide: (peak - base) * waveOffset(waveSlots)
-    // input zone reaches this far past the resting ends (wide enough for a shrink-shifted bar too)
+    // input zone reaches this far past the resting ends
     readonly property real zoneExt: Math.max(maxSide * 1.5 + padX, fadeStart + fadeLen - base / 2) + 16
 
     // ---- state ----
@@ -107,12 +107,8 @@ PanelWindow {
     property int dismissed: -1           // closed while the pointer is on it: no reopen until it leaves
     property var navHold: null           // panel rect before a level change: still home until left
     property real panelG: 0              // drawn panel growth (0..1)
-    property real centerW: 0             // how far the row is anchored on the folder icon (0..1)
-    property real anchorX: winW / 2      // smoothed resting centre of that icon
-    property int pinIndex: -1            // icon kept in place while anchored
-    property real pinX: 0                // where it is kept
-    property real closeShift: 0          // residual pin shift eased back to 0 as panel shrinks
-    property real lastPs: 0              // horizontal shift applied in the last relayout()
+    property real centerW: 0             // opening progress while the wave targets a folder (0..1)
+    property real anchorX: winW / 2      // wave target while the folder is open
 
     // Hiding is one animation, never a pause first. "fold": the icons shrink back while the bar
     // slides down, on the same curve. "unit": dock and open panel drop off the screen together
@@ -205,31 +201,18 @@ PanelWindow {
         return hoverT;
     }
     function relayout() {
-        const cnt = n;
-        if (!cnt) { sizes = []; lefts = []; magT = 0; lastPs = 0; return; }
-        const mag = foldMag();
-        const w = waveAt(px, mag);
-        // While a folder is opening or open, keep its icon pinned at pinX so neighbours rebalance
-        // around it; when shrinking/retracting back to the free dock, ease any residual shift to 0.
-        let ps = 0;
-        if (pinIndex >= 0 && pinIndex < cnt && (folderOpen || opening)) {
-            ps = pinX - (w.l[pinIndex] + w.s[pinIndex] / 2);
-        } else if (closeShift !== 0 && panelG > 0) {
-            ps = closeShift * panelG;
-        }
-        lastPs = ps;
-        for (let i = 0; i < cnt; i++) w.l[i] += ps;
+        if (!n) { sizes = []; lefts = []; magT = 0; return; }
+        const w = waveAt(px, foldMag());
         sizes = w.s;
         lefts = w.l;
         magT = w.m;
     }
-    onNChanged: { centers = []; iconV = []; closeShift = 0; relayout(); }
+    onNChanged: { centers = []; iconV = []; relayout(); }
     // config reloaded: the open folder's slot may now be something else
     onItemsChanged: {
         if (folderOpen || openP > 0 || opening || panelG > 0) closeFolder("auto");
         folderIndex = -1;
         dismissed = -1;
-        closeShift = 0;
     }
     onRestLeftChanged: { if (hoverT === 0) { px = winW / 2; pxTarget = px; } relayout(); }
     Component.onCompleted: relayout()
@@ -318,8 +301,6 @@ PanelWindow {
             // ease-in start) and reverses cleanly from any progress.
             const fi = folderIndex;
             const wantOpen = folderOpen || opening;
-            if (wantOpen && fi >= 0 && (centerW < 0.01 || pinIndex !== fi)) pin(fi);
-            if (fi >= 0) anchorX = Intent.approach(anchorX, restCentre(fi), dt, 0.045, 0.045);
             const boost = riseEngaged ? Math.min(1.0, Math.max(0, -vY) / cfg.upSpeed) : 0;
             const tauGrow = 0.048 / (1 + 0.55 * boost);     // ~140 ms (5..95%) resting, ~95 ms rising
             const tauShrink = 0.038;                        // ~115 ms retract/shrink
@@ -329,12 +310,9 @@ PanelWindow {
             centerW = (fi >= 0 && wantOpen) ? panelG : 0;
             if (opening && !folderOpen && panelG >= 0.72) latch(false);
 
-            if ((wantOpen && panelG < 1) || (!wantOpen && panelG > 0)
-                || (fi >= 0 && Math.abs(anchorX - restCentre(fi)) > 0.2)) {
+            if ((wantOpen && panelG < 1) || (!wantOpen && panelG > 0)) {
                 busy = true;
             } else if (!wantOpen && panelG === 0) {
-                pinIndex = -1;
-                closeShift = 0;
                 panelAnchorIndex = -1;
                 if (folderIndex < 0) folderPanel.clear();
             }
@@ -351,7 +329,7 @@ PanelWindow {
                 || (!ptrInWin && !folderOpen && Date.now() < regionAt + regionGraceMs);
 
             pxTarget = (wantOpen && fi >= 0) ? anchorX : ptrX;
-            const kp = 1 - Math.exp(-dt * 38);      // pointer follow, ~26 ms time constant
+            const kp = 1 - Math.exp(-dt * (wantOpen ? 22 : 38));
             const dx = pxTarget - px;
             if (!holdWave && !leavePending) {
                 if (Math.abs(dx) > 0.15) { px += dx * kp; busy = true; }
@@ -474,14 +452,11 @@ PanelWindow {
             // final size without popping mid-animation.
             if (openP >= 0.15 && !opening && !panelDropping) loadPanel();
             if (openP >= cfg.openStart && !opening) {
+                anchorX = folderWaveX(folderIndex);
                 opening = true;
                 loadPanel();
             }
-            if (opening && openP < cfg.openCancel) {
-                closeShift = panelG > 0.01 ? lastPs / panelG : 0;
-                opening = false;
-                pinIndex = -1;
-            }
+            if (opening && openP < cfg.openCancel) opening = false;
             if (openP < 0.002 && curC === 0 && !opening && !risingHold) {
                 openP = 0;
                 if (panelG < 0.01) folderIndex = -1;
@@ -642,7 +617,7 @@ PanelWindow {
         const mode = panelG > 0.02 ? "unit" : "fold";
         regionGrace.stop();
         lostGrace.stop();
-        if (mode === "fold") { panelG = 0; panelAnchorIndex = -1; closeShift = 0; }
+        if (mode === "fold") { panelG = 0; panelAnchorIndex = -1; }
         active = false;
         magnifying = false;
         folderOpen = false;
@@ -685,10 +660,7 @@ PanelWindow {
         hoverT = 0;
         hoverVelocity = 0;
         centerW = 0;
-        pinIndex = -1;
         panelAnchorIndex = -1;
-        closeShift = 0;
-        lastPs = 0;
         opening = false;
         panelG = 0;
         px = winW / 2;
@@ -758,17 +730,29 @@ PanelWindow {
             folderPanel.anchorCx = lefts[folderIndex] + sizes[folderIndex] / 2;
         smoother.start();
     }
-    // Keep icon i where it is now while the row anchors on it.
-    function pin(i) {
-        if (lefts.length !== n) return;
-        const shown = lefts[i] + sizes[i] / 2;
-        if (centerW < 0.01) anchorX = restCentre(i);
-        closeShift = 0;
-        pinIndex = i;
-        pinX = shown;
+    // Move only the wave, never the whole row. A neighbour can be far from its
+    // resting position. Centre the wave as far as the pointed icon allows,
+    // leaving some room for hand movement before its edge reaches the pointer.
+    function folderWaveX(i) {
+        const target = restCentre(i);
+        if (!ptrInWin || lefts.length !== n || !Intent.within({ x: ptrX, y: ptrY }, iconRect(i)))
+            return target;
+        const inset = Math.min(12, sizes[i] / 4);
+        if (Math.abs(ptrX - target) <= peak / 2 - inset) return target;
+
+        // Both edges move monotonically as the wave approaches the slot.
+        // Search once at selection time, never while animating or in the panel.
+        let safe = px, limit = target;
+        while (Math.abs(limit - safe) > 0.1) {
+            const x = (safe + limit) / 2;
+            const w = waveAt(x, 1);
+            if (ptrX >= w.l[i] + inset && ptrX <= w.l[i] + w.s[i] - inset) safe = x;
+            else limit = x;
+        }
+        return safe;
     }
     function switchTo(i) {
-        pin(i);                        // the new folder's icon stays under the pointer
+        anchorX = folderWaveX(i);
         folderIndex = i;
         switchP = 0;
         switchIndex = -1;
@@ -793,7 +777,7 @@ PanelWindow {
             return;
         }
         folderIndex = i;
-        if (centerW < 0.01 || pinIndex !== i) pin(i);
+        anchorX = folderWaveX(i);
         latch(byClick);
     }
     // "shrink": the panel folds back into its icon and the dock stays (pointer on the dock).
@@ -802,9 +786,6 @@ PanelWindow {
         if (!folderOpen && openP <= 0 && !opening && panelG <= 0) return;
         if (how === "auto") how = ptrInWin && onRow(ptrX, ptrY) ? "shrink" : "unit";
         if (how === "unit") { hide(); return; }
-        // Ease any residual pin shift back to 0 as the panel shrinks, and let the wave follow
-        // the pointer immediately without sliding the dock laterally.
-        closeShift = panelG > 0.01 ? lastPs / panelG : 0;
         dismissed = folderIndex;
         const slot = Math.floor(Intent.uFromX(ptrX, lefts, sizes, gap, pitch));
         const app = slot >= 0 && slot < n && !isFolder(slot) ? iconRect(slot) : null;
@@ -814,7 +795,6 @@ PanelWindow {
         clickOpened = false;
         folderIndex = -1;
         centerW = 0;
-        pinIndex = -1;
         openP = 0;
         closeI = 0;
         switchP = 0;

@@ -46,7 +46,7 @@ const FN_NAMES = [
     "iconRect", "columnRect", "funnelRect", "panelRect", "rowRect", "onIcon", "onRow", "inZone",
     "tick", "updateIntent", "pointerAt", "revealTriggered", "regionGrew", "pointerLeft",
     "show", "hide", "dockGone", "panelGone",
-    "isFolder", "loadPanel", "latch", "pin", "switchTo", "openFolder", "closeFolder"
+    "isFolder", "loadPanel", "latch", "folderWaveX", "switchTo", "openFolder", "closeFolder"
 ];
 const liftedSource = FN_NAMES.map(n => extractFn(dockSrc, n)).join("\n\n");
 
@@ -163,10 +163,6 @@ function createDock(base = config.icon.size) {
         panelG: 0,
         centerW: 0,
         anchorX: winW / 2,
-        pinIndex: -1,
-        pinX: 0,
-        closeShift: 0,
-        lastPs: 0,
         dockY: foldDist,
         foldStartY: 0,
         dockHidden: true,
@@ -350,7 +346,6 @@ function createDock(base = config.icon.size) {
         if (win.folderOpen || win.openP > 0 || win.opening || win.panelG > 0) win.closeFolder("auto");
         win.folderIndex = -1;
         win.dismissed = -1;
-        win.closeShift = 0;
     }
 
     return { win, movePtr, stepFrame, runSecs, simulateIpc, benchIpc, reloadItems, dt, now: () => nowMs / 1000 };
@@ -493,26 +488,28 @@ test("diagonal exit from open folder closes it, keeps dock centred (no lateral s
         expect(d.win.folderOpen).toBe(true);
         const targetX = d.win.lefts[target] + d.win.sizes[target] / 2;
         let maxShift = 0;
+        function trackDrift(_, w) {
+            const wave = w.waveAt(w.px, w.foldMag());
+            maxShift = Math.max(maxShift, Math.abs(w.lefts[0] - wave.l[0]));
+        }
         const dur = Math.hypot(targetX - f6, 645 - 400) / 800;
         d.runSecs(dur, t => {
             const u = Math.min(1, t / dur);
             return [f6 + (targetX - f6) * u, 400 + (645 - 400) * u];
-        }, (_, w) => { maxShift = Math.max(maxShift, Math.abs(w.lastPs)); });
-        d.runSecs(0.35, () => [targetX, 645], (_, w) => {
-            maxShift = Math.max(maxShift, Math.abs(w.lastPs));
-        });
+        }, trackDrift);
+        d.runSecs(0.35, () => [targetX, 645], trackDrift);
         expect(d.win.active).toBe(true);
         expect(d.win.folderOpen).toBe(false);
         expect(maxShift).toBeLessThan(1);
         expect(Math.abs(d.win.px - targetX)).toBeLessThan(1);
         const expectedBarX = d.win.waveAt(targetX, 1).l[0] - d.win.padX;
         expect(Math.abs(d.win.bar.x - expectedBarX)).toBeLessThan(1);
-        // Sweeping laterally from targetX across the dock keeps ps === 0 and tracks cursor monotonically
+        // Sweeping laterally from targetX across the dock keeps the row centred and tracks cursor monotonically
         const dir = targetX < 700 ? 1 : -1;
         const sweepEnd = targetX + dir * 320;
         let prevHover = d.win.hoverIndex;
         d.runSecs(0.5, t => [targetX + (sweepEnd - targetX) * (t / 0.5), 645], (_, w) => {
-            expect(Math.abs(w.lastPs)).toBeLessThan(1);
+            expect(Math.abs(w.lefts[0] - w.waveAt(w.px, 1).l[0])).toBeLessThan(1);
             if (w.hoverIndex >= 0 && prevHover >= 0) {
                 if (dir > 0) expect(w.hoverIndex).toBeGreaterThanOrEqual(prevHover);
                 else expect(w.hoverIndex).toBeLessThanOrEqual(prevHover);
@@ -720,26 +717,46 @@ test("hovering old panel area during/after unit drop does not re-reveal; bottom 
     expect(d.win.folderOpen).toBe(false);
 });
 
-test("switching folders then shrinking eases residual pin shift smoothly back to 0", () => {
+test("hovering between open folders keeps both dock edges still and the target under the pointer", () => {
     const d = createDock();
     openFolder6(d);
-    const f7x = d.win.lefts[7] + d.win.sizes[7] / 2;
-    d.win.switchTo(7);
-    d.runSecs(0.25, () => [f7x, 620]);
-    expect(d.win.folderIndex).toBe(7);
-    expect(Math.abs(d.win.lastPs)).toBeGreaterThan(20);
-    // Shrink-close onto dock: ps eases smoothly to 0 as panelG shrinks (no 1-frame snap)
-    let prevPs = d.win.lastPs;
-    d.win.closeFolder("shrink");
-    let maxStep = 0;
-    d.runSecs(0.30, () => [f7x, 620], (_, w) => {
-        maxStep = Math.max(maxStep, Math.abs(w.lastPs - prevPs));
-        prevPs = w.lastPs;
-    });
-    expect(d.win.panelG).toBe(0);
-    expect(d.win.lastPs).toBe(0);
-    expect(d.win.closeShift).toBe(0);
-    expect(maxStep).toBeLessThan(15);
+    const w = d.win;
+    const left = w.bar.x, right = left + w.bar.width;
+    for (const i of [7, 8, 7, 6, 8, 6]) {
+        const x = w.lefts[i] + w.sizes[i] / 2;
+        const start = w.ptrX;
+        let drift = 0;
+        d.runSecs(0.65, t => [start + (x - start) * Math.min(1, t / 0.1), 645], () => {
+            drift = Math.max(drift, Math.abs(w.bar.x - left), Math.abs(w.bar.x + w.bar.width - right));
+        });
+        expect(drift).toBeLessThan(0.01);
+        expect(w.folderOpen).toBe(true);
+        expect(w.folderIndex).toBe(i);
+        expect(w.hoverIndex).toBe(i);
+        expect(Math.abs(w.folderPanel.anchorCx - (w.lefts[i] + w.sizes[i] / 2))).toBeLessThan(0.5);
+    }
+});
+
+test("clicking across folders and shrinking keeps the dock centred", () => {
+    const d = createDock();
+    openFolder6(d);
+    const w = d.win;
+    const left = w.bar.x, right = left + w.bar.width;
+    function checkEdges() {
+        expect(w.bar.x).toBeCloseTo(left, 3);
+        expect(w.bar.x + w.bar.width).toBeCloseTo(right, 3);
+    }
+    for (const i of [4, 8, 6, 7]) {
+        const x = w.lefts[i] + w.sizes[i] / 2;
+        d.movePtr(x, 645);
+        w.openFolder(i, true);
+        d.runSecs(0.45, () => [x, 645], checkEdges);
+        expect(w.folderIndex).toBe(i);
+        expect(w.hoverIndex).toBe(i);
+    }
+    w.closeFolder("shrink");
+    d.runSecs(0.30, null, checkEdges);
+    expect(w.panelG).toBe(0);
 });
 
 test("aborting an unlatched open retracts cleanly back to 0 without sticking", () => {
