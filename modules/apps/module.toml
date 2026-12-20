@@ -7,10 +7,10 @@ local  = ["pear-desktop-poipoi", "strata-poipoi", "haruneko", "svp", "python-moz
 pacman = ["discord", "obsidian", "krita", "python-pyqt6", "krita-plugin-gmic", "partitionmanager",  # krita loads Python plugins with PyQt6 but does not depend on it
           "ark", "mpv", "bitwarden", "qbittorrent", "okular", "libreoffice-fresh", "blender",
           "obs-studio", "audacity", "ffmpeg", "vapoursynth", "satty", "grim",
-          "slurp", "displaycal", "argyllcms",
+          "slurp", "wtype", "displaycal", "argyllcms",
           "tesseract", "tesseract-data-eng", "tesseract-data-fra", "socat"]
 aur    = ["obs-vkcapture", "qdirstat", "postybirb-bin", "filmcraft",
-          "solidcraft", "openbot-bin", "losslesscut-bin"]
+          "solidcraft", "openbot-bin", "losslesscut-bin", "freefall-bin"]
 
 # T3 Code updates itself in place; the pin is what a fresh machine starts from.
 [appimages.t3code]
