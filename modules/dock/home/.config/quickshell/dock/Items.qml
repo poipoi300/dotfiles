@@ -17,7 +17,7 @@ Singleton {
         // font, radius, background, border, text, labelBackground, panelBackground, accent set
         // here in config.json overrides it.
         style: {},
-        icon: { size: 30, peak: 128, spacing: 8, waveSlots: 3 },
+        icon: { size: 36, peak: 80, spacing: 8, waveSlots: 3 },
         behavior: {
             output: "", hideOnFullscreen: true, hideOnMaximized: true,
             revealDelayMs: 150, folderHoverDelayMs: 350, folderLeaveDelayMs: 450, thumbnails: true

@@ -1,6 +1,6 @@
 {
   "style": {},
-  "icon": { "size": 30, "peak": 128, "spacing": 8, "waveSlots": 3 },
+  "icon": { "size": 36, "peak": 80, "spacing": 8, "waveSlots": 3 },
   "behavior": {
     "output": "",
     "hideOnFullscreen": true,

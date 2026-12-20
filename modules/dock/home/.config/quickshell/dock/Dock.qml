@@ -13,7 +13,7 @@ PanelWindow {
     // with the config, never per frame.
     readonly property real winW: Math.max(1400, Math.ceil(restW + 2 * zoneExt + 64))
     readonly property real winH: 680
-    readonly property real barH: 48
+    readonly property real barH: base + 18
     readonly property real bottomMargin: 8
     readonly property real barBottom: winH - bottomMargin
     readonly property real iconBottom: barBottom - 11
@@ -61,6 +61,7 @@ PanelWindow {
     property int hoverIndex: -1
     property real magT: 0                // effective magnification (hoverT x fold x end-of-row fade)
     property real hoverT: 0
+    property real hoverVelocity: 0
 
     // Pointer, window coordinates. While a folder is open the backdrop window feeds it too, so
     // the trajectory is known outside the dock.
@@ -115,6 +116,7 @@ PanelWindow {
     property real switchP: 0
     property real closeI: 0
     property real recede: 0              // outward speed away from the open folder, px/s
+    property var shrinkPointer: null
     property int dismissed: -1           // closed while the pointer is on it: no reopen until it leaves
     property var navHold: null           // panel rect before a level change: still home until left
     property real panelG: 0              // drawn panel growth (0..1)
@@ -165,6 +167,14 @@ PanelWindow {
     WlrLayershell.keyboardFocus: folderOpen
         ? (clickOpened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.OnDemand)
         : WlrKeyboardFocus.None
+
+    BackgroundEffect.blurRegion: Region {
+        x: Math.round(bar.x)
+        y: Math.round(bar.y + win.dockY)
+        width: win.dockHidden ? 0 : Math.round(bar.width)
+        height: Math.round(bar.height)
+        radius: bar.radius
+    }
 
     // Only the dock zone (a thin strip while hidden) and the panel (opening or open) take input.
     mask: Region {
@@ -319,6 +329,12 @@ PanelWindow {
         ptrHist.push({ t: simClock, x: ptrX });
         while (ptrHist.length > 2 && ptrHist[0].t < simClock - 0.28) ptrHist.shift();
         sustVx = Intent.sustainedVelocity(ptrHist, simClock, ptrX, 0.05, 0.25);
+        // A small reversal within the dwell window is hand tremor, unlike a slow glide.
+        if (sustVx !== 0 && Math.abs(sustVx) < 18) {
+            let low = ptrX, high = ptrX;
+            for (const h of ptrHist) { low = Math.min(low, h.x); high = Math.max(high, h.x); }
+            if (high - low <= 4 && high - low > Math.abs(ptrX - ptrHist[0].x) + 0.5) sustVx = 0;
+        }
         lastX = ptrX;
         lastY = ptrY;
         if (!moved && Math.abs(vX) + Math.abs(vY) < 4 && Math.abs(sustVx) < 1) {
@@ -367,7 +383,6 @@ PanelWindow {
 
             pxTarget = (wantOpen && fi >= 0) ? anchorX : ptrX;
             const kp = 1 - Math.exp(-dt * 38);      // pointer follow, ~26 ms time constant
-            const kh = 1 - Math.exp(-dt * 16);      // magnify in/out, ~60 ms
             const dx = pxTarget - px;
             if (!holdWave && !leavePending) {
                 if (Math.abs(dx) > 0.15) { px += dx * kp; busy = true; }
@@ -375,7 +390,18 @@ PanelWindow {
             }
             const dh = hoverTarget - hoverT;
             if (!leavePending) {
-                if (Math.abs(dh) > 0.002) { hoverT += dh * kh; busy = true; } else hoverT = hoverTarget;
+                // Exact critically damped spring. Keep hit targets and visuals on the same wave.
+                const rate = 32;
+                const decay = Math.exp(-rate * dt);
+                const slope = hoverVelocity - rate * dh;
+                hoverT = hoverTarget + (slope * dt - dh) * decay;
+                hoverVelocity = (hoverVelocity - rate * slope * dt) * decay;
+                if (Math.abs(hoverTarget - hoverT) > 0.001 || Math.abs(hoverVelocity) > 0.03) {
+                    busy = true;
+                } else {
+                    hoverT = hoverTarget;
+                    hoverVelocity = 0;
+                }
             }
         } else if (dockAnim.running) {
             busy = true;                            // fold: magnification shrinks with dockY
@@ -415,6 +441,12 @@ PanelWindow {
 
         const tracking = ptrInWin || ptrOnBackdrop;
         const p = { x: ptrX, y: ptrY };
+        // A shrinking wave can move a different folder under a still pointer.
+        if (shrinkPointer && !folderOpen && !opening) {
+            if (shrinkPointer.icon && Intent.within(p, shrinkPointer.icon)) return false;
+            if (Math.hypot(p.x - shrinkPointer.x, p.y - shrinkPointer.y) < 5) return false;
+            shrinkPointer = null;
+        }
         const pr = panelRect();
         const speedNow = Math.hypot(vX, vY);
         let best = -1, bestC = 0, curC = 0, other = -1, otherC = 0, onFolder = -1, onFolderC = 0;
@@ -678,9 +710,11 @@ PanelWindow {
     }
     function dockGone() {
         dockHidden = true;
+        shrinkPointer = null;
         dockY = foldDist;              // a later reveal rises the usual distance
         foldStartY = 0;
         hoverT = 0;
+        hoverVelocity = 0;
         centerW = 0;
         pinIndex = -1;
         panelAnchorIndex = -1;
@@ -803,6 +837,9 @@ PanelWindow {
         // the pointer immediately without sliding the dock laterally.
         closeShift = panelG > 0.01 ? lastPs / panelG : 0;
         dismissed = folderIndex;
+        const slot = Math.floor(Intent.uFromX(ptrX, lefts, sizes, gap, pitch));
+        const app = slot >= 0 && slot < n && !isFolder(slot) ? iconRect(slot) : null;
+        shrinkPointer = { x: ptrX, y: ptrY, icon: app };
         folderOpen = false;
         opening = false;
         clickOpened = false;

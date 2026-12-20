@@ -68,7 +68,7 @@ function createDock() {
     const n = items.length;
     const restW = Math.max(0, n * pitch - gap);
     const waveSlots = Math.max(1, config.icon.waveSlots);
-    const barH = 48, bottomMargin = 8, padX = 12, winH = 680;
+    const barH = base + 18, bottomMargin = 8, padX = 12, winH = 680;
     const barBottom = winH - bottomMargin;
     const iconBottom = barBottom - 11;
     const barZone = bottomMargin + barH + 8;
@@ -137,6 +137,7 @@ function createDock() {
         hoverIndex: -1,
         magT: 0,
         hoverT: 0,
+        hoverVelocity: 0,
         ptrHover: { hovered: false },
         ptrOnBackdrop: false,
         ptrX: winW / 2,
@@ -163,6 +164,7 @@ function createDock() {
         switchP: 0,
         closeI: 0,
         recede: 0,
+        shrinkPointer: null,
         dismissed: -1,
         navHold: null,
         panelG: 0,
@@ -488,7 +490,7 @@ test("R1: leaving open panel away from the row (sideways, upward, or stopping ab
 
 test("diagonal exit from open folder closes it, keeps dock centred (no lateral slide), and zooms under cursor", () => {
     // 1. Move up into folder 6 from folder icon, then move down diagonally left and right onto non-folder areas
-    for (const targetX of [450, 540, 950, 1010]) {
+    for (const target of [1, 3, 10, 12]) {
         const d = createDock();
         const f6 = d.win.restCentre(6);
         d.runSecs((config.behavior.revealDelayMs || 0) / 1000 + 0.03, () => [f6, 678]);
@@ -496,7 +498,7 @@ test("diagonal exit from open folder closes it, keeps dock centred (no lateral s
         d.runSecs(0.35, t => [f6, 640 - 240 * Math.min(1, t / 0.35)]);
         d.runSecs(0.25, () => [f6, 400]);
         expect(d.win.folderOpen).toBe(true);
-        const barXOpen = d.win.bar.x;
+        const targetX = d.win.lefts[target] + d.win.sizes[target] / 2;
         let maxShift = 0;
         const dur = Math.hypot(targetX - f6, 645 - 400) / 800;
         d.runSecs(dur, t => {
@@ -628,7 +630,7 @@ test("R7: simulate and bench IPC hooks reveal a hidden dock and magnify icons", 
     expect(d.win.vX).toBe(0);
     expect(d.win.vY).toBe(0);
     d.runSecs(0.25);
-    expect(d.win.sizes[6]).toBeGreaterThan(100);
+    expect(d.win.sizes[6]).toBeGreaterThan(d.win.peak * 0.98);
 
     const d2 = createDock();
     let maxSize = 0;
@@ -643,7 +645,7 @@ test("R7: simulate and bench IPC hooks reveal a hidden dock and magnify icons", 
         w.pointerAt(w.restLeft + Math.min(1, t / 0.3) * w.restW, w.iconBottom - 15, true);
         maxSize = Math.max(maxSize, ...w.sizes);
     });
-    expect(maxSize).toBeGreaterThan(100);
+    expect(maxSize).toBeGreaterThan(d3.win.peak * 0.90);
 });
 
 test("R8: IPC open 4 and open 8 do not close in 3 frames, and switchTo does not spike recede", () => {
@@ -894,4 +896,18 @@ test("responsiveness: switching folders and moving to an adjacent app icon feel 
     expect(d2.win.folderOpen).toBe(false);
     expect(tClose).not.toBeNull();
     expect(tClose).toBeLessThan(0.26);
+});
+
+test("a quick move during folder retraction can open the next folder", () => {
+    for (const target of [7, 8]) {
+        const d = createDock();
+        openFolder6(d);
+        const start = d.win.restCentre(6);
+        const end = d.win.restCentre(target);
+        d.win.closeFolder("shrink");
+        d.runSecs(0.12, t => [start + (end - start) * t / 0.12, 620]);
+        d.runSecs(1, () => [end, 620]);
+        expect(d.win.folderOpen).toBe(true);
+        expect(d.win.folderIndex).toBe(target);
+    }
 });
