@@ -24,6 +24,8 @@ Item {
         anchors.fill: parent
         visible: root.source !== "" && status !== Image.Error
         source: root.source
+        // A hot reload can reuse old artwork at the same local URL.
+        cache: root.thumb || !root.source.startsWith("file:")
         // 2x the reference size: stays sharp at the 128 px peak on scaled outputs, and mipmaps
         // keep the small (scaled-down) sizes clean
         sourceSize: Qt.size(256, 256)
