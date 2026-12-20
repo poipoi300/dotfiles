@@ -83,16 +83,20 @@ Singleton {
     }
     function put(w) { wins[w.id] = { app: (w.app_id || "").toLowerCase(), urgent: !!w.is_urgent }; }
 
+    property bool inOverview: false
+
     // Only these events matter. niri also streams WindowLayoutsChanged (every resize), focus,
-    // workspace and overview events; skip them before parsing.
-    readonly property var wanted: ['{"WindowsChanged"', '{"WindowOpenedOrChanged"', '{"WindowClosed"', '{"WindowUrgencyChanged"']
+    // and workspace events; skip them before parsing.
+    readonly property var wanted: ['{"OverviewOpenedOrClosed"', '{"WindowsChanged"', '{"WindowOpenedOrChanged"', '{"WindowClosed"', '{"WindowUrgencyChanged"']
     function onEvent(line) {
         let hit = false;
         for (const p of wanted) if (line.startsWith(p)) { hit = true; break; }
         if (!hit) return;
         let ev;
         try { ev = JSON.parse(line); } catch (e) { return; }
-        if (ev.WindowsChanged) {
+        if (ev.OverviewOpenedOrClosed) {
+            inOverview = ev.OverviewOpenedOrClosed.is_open;
+        } else if (ev.WindowsChanged) {
             wins = {};
             for (const w of ev.WindowsChanged.windows) put(w);
             recompute();
