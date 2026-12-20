@@ -146,6 +146,34 @@ class ReviewRoundTests(unittest.TestCase):
             return "allow"
         return str(res.get("hookSpecificOutput", {}).get("permissionDecision", "allow"))
 
+    def test_codex_names_show_focus_and_target_and_keep_legacy_history(self):
+        result = self._run_cli("open", "--target", "zen-icon", "--kind", "review",
+                               "--seats", "code", "visual", "render:adversary", "--harness", "codex")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        names = [s["spawn_agent"]["task_name"] for s in json.loads(result.stdout)["seats"]]
+        self.assertEqual(names, ["code_review__zen_icon", "visual_review__zen_icon", "render_adversary__zen_icon"])
+        old = "seat_pjsw4lljnz3gk4tufuwwg33vnzrws3bnoiys2y3pmrsq"
+        self.assertEqual(model_guard._extract_slug("/root/" + old), "zen-invert--council-r1-code")
+        new = model_guard.native_review_label("zen-invert--council-r1-code")
+        self.assertEqual(model_guard.review_loop_keys(old, ""), model_guard.review_loop_keys(new, ""))
+        self.assertEqual(model_guard.extract_review_round(new, ""), 1)
+        with self.assertRaises(ValueError):
+            model_guard.native_review_label("zen-invert--council-r1-code--p0123456789ab")
+
+    def test_readable_names_preserve_seat_identity(self):
+        labels = set()
+        for target in ("dock-icons", "core.review--issue-82", "core_review--issue-82",
+                       "core-review--issue-82", "repo--name--issue-82-wave-a", "a._b--issue-1"):
+            for number in (1, 2, 5, 6, 26, 27, 999):
+                for retry in ("", "--try2"):
+                    slug = f"{target}--review-r{number}-user-interface{retry}"
+                    label = model_guard.native_review_label(slug)
+                    self.assertRegex(label, r"^[a-z0-9_]+$")
+                    self.assertNotRegex(label, r"(?:^|_)r[0-9]+(?:_|$)")
+                    self.assertNotIn(label, labels)
+                    labels.add(label)
+                    self.assertEqual(model_guard._extract_slug("/root/" + label), slug)
+
     def test_same_seat_is_distinct_across_t3_parents(self):
         ids = []
         for parent in (self.parent, "coord-isolated-2", self.parent):
