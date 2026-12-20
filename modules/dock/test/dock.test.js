@@ -943,3 +943,16 @@ test("the label stays over the hovered icon even when the magnification wave lag
         });
     expect(checked).toBeGreaterThan(10);
 });
+
+test("named artwork also applies to folders within a group preview", () => {
+    const src = readFileSync(new URL("../home/.config/quickshell/dock/Items.qml", import.meta.url), "utf8");
+    const artwork = {
+        count: 1, status: 1,
+        get: (_, role) => ({ fileName: "Games.png", fileUrl: "file:///Games.png" })[role]
+    };
+    const preview = new Function("artwork", "hasArtwork", "FolderListModel", "Quickshell", "iconUrl",
+        extractFn(src, "localIcon") + "\n" + extractFn(src, "groupPreview") + "\nreturn groupPreview;"
+    )(artwork, true, { Ready: 1 }, { iconPath: name => name }, name => name);
+    const list = preview({ items: [{ type: "dir", name: "Games" }, { type: "group", name: "Other" }] });
+    expect(list.map(item => item.icon)).toEqual(["file:///Games.png", "folder"]);
+});

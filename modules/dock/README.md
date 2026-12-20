@@ -152,3 +152,16 @@ the label `surfaceContainerHigh`, text `surfaceText`, indicators and hover state
   time the dock is revealed, so a late mount shows up without polling.
 - Not done: drag reordering (locked by design), tray, show-dock hotkey, per-monitor docks (it uses
   `behavior.output` or the first screen), right-click menus.
+
+## Optional Viral icons
+
+The dock prefers a matching PNG in `~/.local/share/dock/viral/` by item name,
+including spaces and case. Missing icons use the configured artwork or the
+desktop entry. This changes only presentation. Launcher detection still uses
+the original entry and required icon.
+
+To populate that directory locally, run `python3 import-viral.py /path/to/vintage.icon.pack.ddt.apk`
+with the base APK of [Viral 17.1.0 by DrumDestroyer Themes](https://play.google.com/store/apps/details?id=vintage.icon.pack.ddt).
+The importer checks the exact archive digest, then copies only the selected
+images. The artwork stays outside the repository. Move the directory aside to
+revert to the usual icons. The dock checks for this folder each time it opens.
