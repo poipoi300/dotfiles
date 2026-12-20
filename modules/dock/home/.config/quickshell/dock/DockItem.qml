@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 import Qt.labs.folderlistmodel
 
 // One dock slot. Geometry (left/size) comes from the magnification layout in Dock.qml;
@@ -34,6 +35,19 @@ Item {
     width: iconSize
     height: iconSize
 
+    RectangularShadow {
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        width: cell.iconSize * 0.66
+        height: 6
+        radius: 3
+        blur: 18
+        color: Theme.accent
+        opacity: cell.focused ? 0.58 : 0
+        visible: opacity > 0
+        Behavior on opacity { NumberAnimation { duration: 180 } }
+    }
+
     Item {
         id: body
         width: parent.width
@@ -55,6 +69,8 @@ Item {
     Rectangle {
         readonly property bool wide: cell.focused || cell.folderShown
         width: wide ? 12 : 4
+        scale: cell.running || cell.folderShown ? 1 : 0
+        Behavior on scale { SpringAnimation { spring: 4; damping: 0.35; epsilon: 0.01 } }
         height: 4
         radius: 2
         x: (cell.iconSize - width) / 2

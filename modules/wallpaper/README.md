@@ -1,3 +1,13 @@
+The default is the silent, looping Mocha Lake landscape played by DMS.
+Select it once with `dms ipc call wallpaper set "$HOME/.local/share/wallpapers/Mocha Lake.mp4"`.
+To rebuild the bundled video, run `XDG_DATA_HOME="$PWD/home/.local/share" ./render-lake.py`
+from this module with python-cairo and ffmpeg installed.
+
+## Optional Workshop renderer
+
+Clear the DMS background before starting `linux-wallpaperengine.service`.
+The unit is available on demand to avoid retrying missing Workshop downloads at login.
+
 Requires Wallpaper Engine (Steam app 431960) installed through Steam on Linux so
 that steamapps/common/wallpaper_engine/assets exists, and the wanted wallpapers
 are downloaded under steamapps/workshop/content/431960.

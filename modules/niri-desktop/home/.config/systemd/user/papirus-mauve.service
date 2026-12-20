@@ -1,0 +1,11 @@
+[Unit]
+Description=Tint Papirus Dark folders to match Catppuccin Mocha
+Before=dms.service dock.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/papirus-mauve
+ExecStart=/usr/bin/gsettings set org.gnome.desktop.interface icon-theme Papirus-Mauve
+
+[Install]
+WantedBy=graphical-session.target

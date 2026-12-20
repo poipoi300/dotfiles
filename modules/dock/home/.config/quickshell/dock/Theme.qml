@@ -154,7 +154,7 @@ Singleton {
     readonly property color textDim: a(surfaceFg, 0.62)
     readonly property color accent: primary
     readonly property color bar: ov.background || a(surface, dockAlpha)
-    readonly property color border: ov.border || a(surfaceFg, light ? 0.10 : 0.07)
+    readonly property color border: ov.border || "#29ffffff"
     readonly property color panel: ov.panelBackground || a(surface, Math.max(popupAlpha, 0.9))
     readonly property color label: ov.labelBackground || a(surfaceHigh, 0.97)
     readonly property color hover: a(primary, 0.16)

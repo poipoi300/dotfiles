@@ -12,3 +12,9 @@ keybind = ctrl+v=paste_from_clipboard
 
 # Selecting text copies nothing; middle click doesn't paste (niri has primary selection off).
 copy-on-select = false
+
+# Close immediately even when the shell has a foreground job.
+confirm-close-surface = false
+font-family = FiraCode Nerd Font Mono
+window-padding-x = 12
+window-padding-y = 10

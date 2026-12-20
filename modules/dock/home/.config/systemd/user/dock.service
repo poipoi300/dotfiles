@@ -11,7 +11,7 @@ RestartSec=3
 # Apps launched from the dock must survive a dock restart.
 KillMode=process
 # The icon theme the bar uses; change it here if you switch themes.
-Environment=QS_ICON_THEME=breeze-dark
+Environment=QS_ICON_THEME=Papirus-Mauve
 
 [Install]
 WantedBy=niri.service

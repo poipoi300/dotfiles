@@ -1,0 +1,25 @@
+#!/usr/bin/python3
+"""Build a per-user Papirus-Dark overlay from the installed folder artwork."""
+
+import os
+from pathlib import Path
+
+data = Path(os.getenv("XDG_DATA_HOME", ""))
+if not data.is_absolute():
+    data = Path.home() / ".local/share"
+theme = data / "icons/Papirus-Mauve"
+sizes = (16, 22, 24, 32, 48, 64, 128)
+directories = [f"{size}x{size}/places" for size in sizes]
+index = ["[Icon Theme]", "Name=Papirus-Mauve", "Inherits=Papirus-Dark,hicolor",
+         "Directories=" + ",".join(directories)]
+for size, directory in zip(sizes, directories, strict=True):
+    dest = theme / directory
+    dest.mkdir(parents=True, exist_ok=True)
+    index.extend(["", f"[{directory}]", f"Size={size}", "Context=Places", "Type=Fixed"])
+    for icon in sorted((Path("/usr/share/icons/Papirus") / directory).glob("*-violet*.svg")):
+        target = dest / icon.name.replace("-violet", "", 1)
+        svg = icon.read_text().replace("#7e57c2", "#cba6f7").replace("#5d399b", "#8964b5")
+        target.write_text(svg)
+    if not (dest / "folder.svg").exists():
+        raise SystemExit(f"Missing Papirus folder artwork for {size}px")
+(theme / "index.theme").write_text("\n".join(index) + "\n")

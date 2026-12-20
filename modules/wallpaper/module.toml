@@ -1,9 +1,7 @@
-description = "Animated Wallpaper Engine wallpapers on niri via linux-wallpaperengine"
+description = "Animated DMS landscape and optional Wallpaper Engine renderer"
 category    = "desktop"
 requires    = ["gaming", "niri-desktop"]   # Steam holds Wallpaper Engine's assets and workshop items
 
 [packages]
+pacman = ["qt6-multimedia-ffmpeg"]
 local = ["linux-wallpaperengine-git", "wpe-gallery"]   # patched own build, see pkg/
-
-[units]
-user = ["linux-wallpaperengine.service"]
