@@ -285,3 +285,6 @@ include "dms/windowrules.kdl"
 
 // Audio EQ rocker and mic preset keys (audio module).
 include "audio-binds.kdl"
+
+// Local positioning for the floating voice controls.
+include optional=true "freefall.kdl"
