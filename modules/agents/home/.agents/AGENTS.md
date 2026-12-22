@@ -166,10 +166,12 @@ layout), note it in one line and proceed with what reality supports.
 ## Verification and review
 
 Respect each repository's check scope and commit policy. Before committing
-completed feature work, get an independent review: `reviewer` (with security
-for auth, untrusted input, or secrets), `ml-reviewer` alongside it for ML
-checks, and `adversary` for proof-of-break (never replacing `reviewer`; GPT is
-strong for harsh tech/math). Re-reviews follow `~/.agents/skills/agent-roles/SKILL.md`.
+completed feature work, get an independent `reviewer` (with security for auth,
+untrusted input, or secrets) and `ml-reviewer` alongside it for ML checks.
+Skip reviews for private unmerged experiments and sub-threshold tweaks; add
+`adversary` only for auth, untrusted input, data loss, or core correctness and
+conservation laws (never replacing `reviewer`; GPT is strong for harsh tech/math).
+Re-reviews follow `~/.agents/skills/agent-roles/SKILL.md`.
 
 ## GUI testing
 

@@ -12,9 +12,10 @@ regression claim, a hillclimb harness, a training or inference speed, or a
 library or config choice. Answer each question with evidence from a run, not a
 guess about the code.
 
-For a quick ballpark the user asked for, one run is enough. Still check
-questions 4 and 7, and say that it is one run. Skip the rest unless that run
-looks wrong. A choice between options is never a ballpark.
+Skip benchmarking for visual, copy, or non-performance fixes unless the diff
+touches a hot path or the user asked for timings. For a quick ballpark the user
+asked for, one run is enough: check questions 4 and 7 and call it one run. A
+choice between options is never a ballpark.
 
 ## Before you run anything
 
@@ -22,15 +23,15 @@ looks wrong. A choice between options is never a ballpark.
   ("export is 30% faster at p50 on the 60k-row dataset"). The questions test
   that sentence.
 - Read the measurement script. Note what it times, counts, and ignores.
-- Check `uptime`, `nproc`, `nvidia-smi` (for GPU work), and active sibling
-  threads (`t3_thread_list`). Serialize concurrent GPU benchmarks and GPU tests
-  with a shared host `flock`. If the machine is busy, find out what is running;
-  never stop the user's processes, and do not compete with their GPU work
-  (report the conflict and wait or ask). Unavoidable CPU load is shared by
-  interleaving sides; say so in the report.
+- **Exclusive host access or no timing claim.** Check `uptime`, `nproc`,
+  `nvidia-smi` (for GPU work), and active sibling threads (`t3_thread_list`).
+  Serialize GPU and CPU timing runs across sibling threads with a shared host
+  `flock`. If the user or a sibling thread is saturating the timed CPU cores or
+  GPU, wait for exclusive access or skip timing and make no timing claim—never
+  burn paired runs under sibling contention or treat contaminated runs as valid.
 - Poll competing CPU/GPU processes *during* each timed window, not only before.
-  Flag or discard runs entered by unrelated heavy loads, and treat mid-run
-  foreign GPU faults (`Xid`) as contamination to investigate, not noise to hide.
+  Discard runs entered by unrelated heavy loads, and treat mid-run foreign GPU
+  faults (`Xid`) as contamination to investigate, not noise to hide.
 
 ## The questions
 
@@ -69,23 +70,23 @@ looks wrong. A choice between options is never a ballpark.
    timeouts and retries are slow. If the script does not count errors, add the
    count.
 5. **Does it reproduce?** Before running, fix the run count (at least 5 per
-   side; 3 against 3 can never reach significance) and the smallest effect
-   worth having. Discard warmup runs or iterations on both sides unless cold
-   start is the claim, then run the sides in ABBA or random order so caches,
-   lazy initialization, thermal throttling, and drift favor neither. Call it
-   faster or slower only when a two-sided rank-sum test at α = 0.05 rejects and
-   the median gap is at least that smallest effect. Use
-   `scipy.stats.mannwhitneyu(a, b, method=scipy.stats.PermutationMethod())`:
-   timings tie, and with ties scipy otherwise falls back to an approximation.
-   With 5 runs per side, ranges that do not overlap mean p < 0.01. A test that
-   rejects with a smaller gap is a difference below the smallest worthwhile
-   effect; a test that does not reject is no measurable difference at this run
-   count. Report the median and range, but the range describes the runs and is
-   not the test. Do not add runs after seeing the result.
+   side; 3 against 3 can never reach significance) and the minimum worthwhile
+   effect: at least **5% of the frame, latency, or end-to-end user-waited
+   budget** and at least **2× the measured run-to-run spread** (range or IQR),
+   unless the user named a tighter target. Discard warmup runs on both sides unless cold start
+   is the claim, then run sides in ABBA or random order. Call it faster or
+   slower only when a two-sided rank-sum test at α = 0.05 rejects
+   (`scipy.stats.mannwhitneyu(a, b, method=scipy.stats.PermutationMethod())` so
+   ties stay exact) and the median gap meets that floor. With 5 runs per side,
+   non-overlapping ranges mean p < 0.01. If a pilot or first run lands below
+   that floor, **stop**: drop the optimization, do not run a second benchmark,
+   and do not send it for review. Report the median and range; do not add runs
+   after seeing the result.
 6. **Does it matter?** Next to any micro result, measure the end-to-end path a
    user waits on, with realistic data sizes and concurrency, and report the
-   micro result as a share of the whole. A helper that takes 1% of a request
-   can make the request at most 1% faster, however fast the helper gets.
+   micro result as a share of the whole. A helper taking under 5% of the
+   user-waited path cannot clear the effect floor on its own; drop it rather
+   than adding code complexity.
 7. **Did it even happen?** Confirm the work ran inside the timed region: the
    request reached the server, the rows were written, the bytes were read, and
    the code used the result. Lazy code (generators nobody iterates, promises

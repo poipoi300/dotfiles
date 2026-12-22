@@ -111,15 +111,23 @@ and keep the generated name and description fields.
 
 ### Budget, triage, and stopping
 
-- Budget 3 rounds. Extend to 5 only for security, permissions, auth, data loss,
-  or state and concurrency while a blocker or should stays open with evidence,
-  or when the user asks. `~/.agents/hooks/model_guard.py` mechanically caps
-  review loops at 5 rounds per loop/lane (across delegated tasks and native
-  reviewer continuations). Unnumbered or ambiguous launches count separately.
-  Builder follow-ups are capped at 6 runs/turns unless the user approves
-  `[extend-builder: <reason>]` in the builder message. Stop early when a round
-  returns only nits. Declined nits and comment, doc, or format-only fixes
-  need no new round.
+- **Match round budget to risk:**
+  - **0 rounds (no review):** private/exploratory experiments, scratch trials,
+    unmerged patches, and optimizations that have not cleared
+    `benchmark-checklist`'s minimum effect floor. Review only once a change is
+    chosen to ship.
+  - **1 round:** routine low-risk changes, localized bug fixes, refactors,
+    UI/copy polish, and verified optimizations.
+  - **Up to 3 rounds:** multi-file features, shared contracts, and core
+    physics/domain/conservation laws.
+  - **Up to 5 rounds (hard cap):** only for security, permissions, auth, data
+    loss, concurrency, or core conservation/domain laws while a verified
+    `blocker` or `should` stays open with evidence, or when the user asks.
+  `~/.agents/hooks/model_guard.py` enforces 5 review rounds per loop/lane and 6
+  builder runs (`[extend-builder: <reason>]` with user approval). Never bypass
+  the cap by renaming targets or opening fresh loops for minor tweaks in the
+  same subsystem. Stop early on nits-only; declined nits and comment, doc, or
+  format-only fixes need no new round.
 - Check every finding and its severity yourself against
   `~/.agents/roles/reviewer.md`. Do not relabel a security, data-loss, or
   intended-behavior defect as a nit because it is rare. Another path or a

@@ -10,6 +10,16 @@ one home for every fact. Pitch the stack and the architecture before
 scaffolding and get a yes: these are the material architectural choices the
 global instructions say to discuss.
 
+- **Challenge a blocking foundation early:** Before building on a prototype or
+  legacy layer, check whether its ownership (rendering, timing, state, or
+  platform) blocks any stated user requirement. If it does, stop and pitch
+  replacing the foundation before spending commits patching it.
+- **One engine, one project:** When a request describes multiple variants or
+  parallel projects that share the same runtime engine and differ only by maps,
+  presets, or feature flags, pitch one unified project with runtime switches
+  (all improvements active by default) rather than N wrapper repos, launchers,
+  and release loops.
+
 ## One source of truth
 
 Every config, CI step, instruction, plan and doc has exactly one home. Every

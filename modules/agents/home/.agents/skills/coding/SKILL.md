@@ -33,6 +33,16 @@ paired to its verification, then proceed without waiting for approval unless a
 choice is costly to redo (`AGENTS.md`). Strong success criteria let you loop
 independently; weak ones ("make it work") invite unnecessary clarification.
 
+- **Optimize only what moves the needle:** Before optimizing, confirm the hot
+  spot is a meaningful share of the user-waited budget (`benchmark-checklist`).
+  Do not add code complexity for sub-threshold micro-optimizations or
+  sub-perceptual tweaks while larger user-visible defects remain.
+- **Re-read the original brief before polishing:** After the first working
+  milestone—and before any follow-up pass—re-read the user's verbatim request
+  and ask what they would actually notice in the running result. Stop or pivot
+  if work has drifted into private experiments, proxy-metric perfectionism, or
+  secondary tooling.
+
 ## Style
 - Functional and component-based; highly reactive where the platform supports it (Vue reactivity, Convex live queries, React state derived not duplicated).
 - **No explicit state machines:** avoid hand-rolled state enums, synced status fields, and transition tables—they have better alternatives and invite drift and edge-case guards. Express sequencing with plain control flow and derive current state from the real underlying source of truth (git, database facts, live process handles).

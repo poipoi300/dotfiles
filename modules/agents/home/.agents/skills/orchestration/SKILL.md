@@ -44,11 +44,19 @@ Helper scripts live in `S = ~/.agents/skills/orchestration/scripts`.
 - **Speculative stacking rule:** Stack dependent PR B on PR A **only after A's
   shared types/contracts have passed review** (or land a tiny contract PR first).
   Never stack on an unreviewed multi-thousand-LOC draft whose API is still moving.
-- **Merge continuously.** Land each approved, gate-passing PR (or small coherent
-  chunk) promptly instead of letting a backlog pile up. After each merge, remove
-  its worktree (`git worktree remove`) and reclaim its **per-worktree** build
-  artifacts (`<worktree>/target/`, per-worktree `/dev/shm` build dirs; never a
-  shared `CARGO_TARGET_DIR` mid-wave) before launching the next wave.
+- **Challenge duplicate splits early.** If parallel projects or lanes share one
+  runtime engine and differ only by maps, presets, or feature flags, pitch one
+  unified project with runtime toggles (all subsystems active by default)
+  instead of paying N× repo, launcher, and release ceremony.
+- **Ship or drop—one shared build, zero private clones.** Merge or promote
+  verified work continuously instead of piling up unmerged work. If a branch,
+  patch, or experiment has not shipped within **60 minutes** of active work (or
+  one wave), land it now or delete it. Keep one worktree per active task—never
+  clone source trees or copy `target/` into `.cache/` or scratch folders to
+  maintain private snapshots. Whoever creates a worktree, temp build, or
+  scratch copy owns deleting it (`git worktree remove`, remove its per-worktree
+  `target/` and `/dev/shm` dirs; never a shared `CARGO_TARGET_DIR` mid-wave)
+  before starting the next wave or closing out.
 
 ## 2. Pre-flight concurrency, effort, and host headroom
 
@@ -98,20 +106,11 @@ Before launching the first wave:
 
 ## 3. Builder briefs and slow-gate handoff (>5 min cache TTL)
 
-Give each builder its own isolated worktree (`isolation: "worktree"` locally; on
-a linked worker, remote `delegate_task` rejects `isolation: "worktree"` and is
-for read-only reviews or single-checkout tasks—only use `t3_thread_launch` with
-`environmentId`, remote `projectId`, and
-`workspaceStrategy: { type: "worktree", baseRef: "origin/<default>", startFromOrigin: true }`
-when top-level worker threads are explicitly requested or authorized, otherwise
-keep isolated `delegate_task` worktrees local), an explicit provider/model/effort,
-exact scope and out-of-scope boundaries, expected tests, and a clear reminder to
-work directly without spawning subagents or running its own review loop. If the
-repo is not yet registered on the target worker (`t3_project_list` with
-`environmentId`), clone and register it once with `t3_project_clone` +
-`t3_project_create` using that `environmentId`. Uncommitted local edits do not
-cross environments—push a branch first or move the thread with
-`t3_thread_handoff`.
+Give each builder its own isolated worktree (`isolation: "worktree"` locally;
+remote linked-worker rules are in `AGENTS.md`), an explicit
+provider/model/effort, exact scope and out-of-scope boundaries, expected tests,
+and a reminder to work directly without spawning subagents or running its own
+review loop.
 
 Quote the user's requirements for that slice verbatim in the brief, marked as the
 user's words and separate from your own plan: a paraphrase drops the constraints
@@ -180,14 +179,14 @@ double-review by letting builders run same-family review subagents first. (Per-i
    if still warm/small on the same issue, or a fresh worktree fix delegate with
    the handoff brief if cold/large), re-run slow gates through `gate_runner.py`,
    then launch the next fresh review round.
-5. Stop at `APPROVE` (or nits-only) within the 3-round budget (5 only for
-   security/auth/data-loss/concurrency with live evidence), then file/update and
-   merge according to [vcs](../vcs/SKILL.md) and user merge authorization.
-   **Quarantine stuck PRs:** if any PR hits the 5-round cap without `APPROVE`,
-   or shows a rabbit-hole signal (`agent-roles` "Review loops") that a redesign
-   within its scope cannot clear, park that PR and escalate both sides to the
-   user while continuing the rest of the independent waves — never keep
-   churning one stuck PR in the background.
+5. Stop at `APPROVE` (or nits-only) within the risk-matched round budget in
+   `agent-roles` (0 for private experiments, 1 for routine changes, up to 3 for
+   core features/laws, 5 only for security/auth/data-loss/concurrency/core laws
+   with live evidence), then file/update and merge per [vcs](../vcs/SKILL.md).
+   **Quarantine stuck PRs:** if any PR hits its cap without `APPROVE`, or shows
+   a rabbit-hole signal (`agent-roles` "Review loops") that an in-scope
+   redesign cannot clear, park that PR and escalate both sides to the user
+   while continuing independent waves.
 
 ## 5. Monitoring long batches (zero-token watchdog + 30-min audit)
 
@@ -226,15 +225,21 @@ or bound to the orchestrator thread when you want direct wakeups. Keep its
 prompt self-contained:
 
 1. Run `python3 -I -B ~/.agents/skills/orchestration/scripts/resource_watch.py snapshot --path <repo> --stale-minutes 20 [--parent-thread <orchestrator-thread-id>]`.
-2. Check open PR backlog (`gh pr list --state open`) and overlapping changed
-   files across active worktrees (`git worktree list`).
-3. Report **only concrete anomalies**: builders stalled >20 min with no recent
-   update/commit, runaway review loops (`>= 4` rounds), high-turn builders
-   (`>= 5` completed runs), oversized worktree diffs (`> 5k` changed lines),
-   approved PRs sitting unmerged, overlapping hot-file edits, orphaned
-   worktrees, or tightening RAM/disk headroom (all surfaced in
-   `resource_watch.py snapshot` under `anomalies` / `breaches`). Reply in one
-   line if everything is healthy.
+2. Check open PR backlog (`gh pr list --state open`), overlapping changed files
+   across active worktrees (`git worktree list`), and scratch/cache disk growth.
+3. Every ~60 min (or at each milestone), **re-read the user's original verbatim
+   brief** and check what actually improved in the shipped build that the user
+   would notice.
+4. Report **only concrete anomalies**: builders stalled >20 min, work unmerged
+   >60 min, private `.cache`/scratch repo clones or >20 GiB scratch growth,
+   review dispatches exceeding 40% of recent subagents, runaway review loops
+   (`>= 4` rounds), high-turn builders (`>= 5` runs), oversized diffs (`> 5k`
+   lines), overlapping hot-file edits, orphaned worktrees, or tightening
+   RAM/disk headroom. Reply in one line if everything is healthy.
+
+Cross-thread handoffs and status updates lead with **user-visible outcomes and
+what shipped**—never broadcast internal patch hashes or private `.cache` paths
+as progress.
 
 ## 6. Batch teardown
 

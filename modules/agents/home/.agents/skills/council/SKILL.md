@@ -7,8 +7,19 @@ description: Use only when the user mentions council, asks to interrogate or adv
 
 Gather independent agents' judgments about the same artifact and turn them into
 a verdict. Council evaluates; the caller decides and implements changes. It runs
-when the user asks for it, when triggered by a `pr-loop` batch (Panel mode by default unless requested otherwise or skipped), or to judge a [Hillclimb](../hillclimb/SKILL.md)
-candidate that hard tests cannot verify. There are two modes:
+only when the user asks for it, during a `pr-loop` batch (Panel mode by default),
+or to judge a [Hillclimb](../hillclimb/SKILL.md) candidate that hard tests
+cannot verify.
+
+**When not to run Council:** Never run Council on private/unmerged experiments,
+routine edits, or optimizations that have not cleared
+[benchmark-checklist](../benchmark-checklist/SKILL.md)'s minimum effect floor.
+Cap Council rounds to the risk tiers in [agent-roles](../agent-roles/SKILL.md)
+(0 for exploratory scratch work; 1 for routine plans or batches; up to 3 for
+core designs or features; up to 5 only for security, auth, data loss, or core
+conservation/domain laws with live evidence).
+
+There are two modes:
 
 - **[Code council](#code-council)**, the default whenever the candidate is code (Panel mode by default during a `pr-loop` batch unless requested otherwise or skipped).
   Ten specialist seats file claims. A claim can block only when it carries a
@@ -45,17 +56,13 @@ the first round.
 This workflow calls for independent agents. Follow the active harness's
 delegation rules, user-selected providers/models, and any restriction on agents.
 
-- In T3, discover providers, models, and options through
-  `orchestrator_capabilities` before the first `delegate_task`. Use native
-  delegation where T3's rules require it; use `delegate_task` for cross-provider
-  selection, explicit settings, worktree isolation, or requested background work.
-  Follow a delegated task's returned `next`; do not poll running tasks. Each
-  re-review is a fresh task. Never use top-level threads as reviewers. Allocate
-  each round's per-seat launch metadata (`clientRequestId` / native equivalent)
-  with [agent-roles](../agent-roles/SKILL.md#coordinator-side-round-identity)
-  so all seats
-  evaluating the same revision share one round in their lane without touching
-  reviewer prompts.
+- In T3, call `orchestrator_capabilities` before the first `delegate_task`,
+  use native delegation where T3's rules require it, follow each task's `next`
+  without polling, start a fresh task per re-review, and never use top-level
+  threads as reviewers. Allocate per-seat launch metadata with
+  [agent-roles](../agent-roles/SKILL.md#coordinator-side-round-identity) so
+  seats on the same revision share one round without leaking round bookkeeping
+  into prompts.
 - Outside T3, use the harness's supported agent mechanism and available models.
   A shared role brief is not proof of a registered agent or connected provider.
 - Use different model families or providers when available, permitted, and

@@ -82,15 +82,15 @@ or extend any limit to evade an allocation, restriction, or user stop.
 
 ## Iterate
 
-1. **Choose a change.** Use the latest evaluation to pick the most promising
-   concrete improvement. The code owner or builder may accept, defer, or reject
-   review findings based on its own assessment of their truth, relevance, and
-   tradeoffs; it need not implement every suggestion, even if reviewers agree.
-   Briefly record the reason for material rejections or deferrals without
-   changing the agreed success criteria or recorded verification results.
-   Keep the current best candidate recoverable without
-   disturbing unrelated user work. Start each attempt from that candidate unless
-   a deliberate exploration has a better reason.
+1. **Choose a change.** Use the latest evaluation to pick the highest-impact
+   **user-visible** improvement on the shipped artifact. Drop any optimization
+   whose expected gain is below [benchmark-checklist](../benchmark-checklist/SKILL.md)'s
+   minimum effect floor (≥5% of budget and ≥2× measured spread). The code owner
+   may accept, defer, or reject review advice based on truth, relevance, and
+   tradeoffs; record material rejections briefly without altering agreed
+   criteria or recorded results. Keep the current best candidate recoverable
+   without disturbing unrelated user work, and start each attempt from that
+   candidate unless a deliberate exploration has a better reason.
 2. **Build.** Make the scoped change. Hillclimb itself does not require a builder
    subagent; use the active harness's rules if delegating. Give any child the
    remaining limits and scope. The loop owner controls the run and its budget.
@@ -125,24 +125,27 @@ repeat the same failed edit unchanged, lower the target, switch metrics, or coac
 Council toward higher scores. A necessary rubric change must be explicit and
 requires re-evaluating the incumbent before comparing new candidates.
 
-Apply two diminishing-returns circuit breakers—scaled by round cost and speed,
+Apply three diminishing-returns circuit breakers—scaled by round cost and speed,
 not raw elapsed time (a legitimate huge build may run for hours while making
 steady forward progress):
 
 - **Plateau without improvement (base: 3 consecutive rounds):** Track the best
-  supported score/metric and each round's wall time and tightest weekly pool
-  burn (`budget.py --route` `burn=%/M` and live usage deltas). Tighten the
-  plateau window to **2 consecutive non-improving rounds** when rounds are heavy
-  or slow (e.g., `> 1.5%` of any provider's weekly pool or `> 25 min` per
-  round), and relax to **4–5 rounds** when rounds are cheap and fast (`< 0.3%`
-  pool and `< 5 min` per round).
+  supported metric and each round's wall time and tightest weekly pool burn
+  (`budget.py --route`). Tighten to **2 consecutive non-improving rounds** when
+  rounds are heavy (`> 1.5%` weekly pool or `> 25 min`), and relax to **4–5**
+  when cheap (`< 0.3%` pool and `< 5 min`). Sub-floor deltas (below
+  `benchmark-checklist`'s minimum effect size) count as non-improving.
+- **Brief & user-visibility check (every 3 rounds or 60 min):** Re-read the
+  user's original verbatim brief and inspect the live/shipped output. If recent
+  gains would not be noticeable to the user—or if a secondary/proxy metric is
+  blocking an obvious user-visible fix (frame spikes, visual artifacts, broken
+  UX)—stop chasing the proxy, pivot to the largest user-visible gap, or ship
+  the current best and finish.
 - **Same blocker class > 2 rounds:** If the same file or defect class produces
-  blocking findings on more than 2 rounds, stop symptom-patching immediately.
-  Do not hand back to the user as a reflex—**pivot autonomously**: redesign the
-  root boundary or bound an unbounded spec promise, or if the remaining phase
-  is scaffold/polishing noise, keep the best supported candidate and advance to
-  the next implementation milestone (or finish cleanly with the exact gap
-  recorded).
+  blocking findings on more than 2 rounds, stop symptom-patching and **pivot
+  autonomously**: redesign the root boundary, bound an unbounded spec promise,
+  or keep the best supported candidate and advance to the next milestone (or
+  finish cleanly with the exact gap recorded).
 
 Keep builder context lean across long runs: persist the run ledger with the
 project and use clean scoped contexts or subagents per milestone/fix pass rather

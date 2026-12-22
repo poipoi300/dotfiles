@@ -166,11 +166,12 @@ static checker that proves the pattern. Never touch real services or accounts.
 In scope when the change touches hot paths, loops over growing data, I/O,
 queries, allocation, or concurrency. Each claim names the input size that
 matters and why it is realistic. Witness: a benchmark whose threshold is fixed
-in the witness before it runs. The threshold is absolute (from the intent or a
-stated budget) or relative to the base through `COUNCIL_BASE_TREE`, such as
-"the candidate at 100k rows takes more than twice the base". Vet it with the
-[benchmark-checklist](../benchmark-checklist/SKILL.md) skill. A speedup without
-a realistic size is a nit.
+before it runs, vetted with [benchmark-checklist](../benchmark-checklist/SKILL.md)
+under exclusive CPU/GPU access. The threshold is absolute (from the intent or a
+stated budget) or relative to the base through `COUNCIL_BASE_TREE` and must
+clear `benchmark-checklist`'s minimum effect floor (≥5% of budget and ≥2×
+measured spread). A delta below that floor or without a realistic size is a
+`nit`; a run under host contention is `Could not run`.
 
 ### data-structures (blocks)
 
