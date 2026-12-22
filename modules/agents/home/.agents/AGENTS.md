@@ -86,6 +86,12 @@ as issues (`project-management`, or reply without a tracker) unless simple (`cod
   timeout may lose a few minutes of work, never 30 or more. Pick the interval
   from the time per unit of work and the cost of a save. When running an
   existing tool that would lose more, say so before starting it.
+- Run simulations, benchmarks, soak tests and other jobs whose memory can grow
+  under a hard cap, one heavy job at a time (Linux: `systemd-run --user --scope
+  -q -p MemoryMax=4G -p MemorySwapMax=0 timeout 600 <command>`, sized to the
+  job). Put the cap in every delegate brief that runs one. An uncapped job can
+  freeze the user's desktop and wipe `/tmp`, so keep evidence worth having
+  outside `/tmp`.
 
 ## Model routing and usage
 
