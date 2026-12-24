@@ -31,6 +31,14 @@ Load only the reference file(s) the current project needs (one or more):
 | TypeScript (`Bun`, Vue, React, Biome, shadcn, Convex) | [references/typescript.md](references/typescript.md) |
 | GUI or TUI exhaustive offline gallery | [references/ui-gallery.md](references/ui-gallery.md) |
 
+## Workspace optimality check
+
+When setting up or auditing a project, run
+`python3 -I -B ~/.agents/skills/project-setup/scripts/audit_projects.py --summary`
+(drop `--summary` for per-project codes, or run `--help` for the check list).
+Quote the script's `Warning: N/M projects are not set up optimally (...)` line
+whenever it reports non-optimal projects.
+
 ## One source of truth
 
 Every config, CI step, instruction, plan and doc has exactly one home. Every
