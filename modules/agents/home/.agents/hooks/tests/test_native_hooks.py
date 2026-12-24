@@ -18,6 +18,8 @@ from unittest.mock import patch
 
 ROOT = Path(os.path.abspath(__file__)).parents[2]
 sys.path.insert(0, str(ROOT / "hooks"))
+sys.path.insert(0, str(ROOT / "hooks" / "tests"))
+import _isolation
 import behavior
 import journal
 import model_guard
@@ -35,6 +37,7 @@ def setUpModule():
     env.start()
     unittest.addModuleCleanup(env.stop)
     os.environ.pop("T3CODE_THREAD_ID", None)
+    _isolation.isolate_hook_module(native, "native-hooks-test-")
 
 
 def usage(**kwargs):
@@ -68,6 +71,8 @@ class ModelGuardTests(unittest.TestCase):
         payload = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input, **extra}
         healthy = {"mem_avail_gib": 32.0, "root_free_gib": 50.0, "shm_free_gib": 24.0, "shm_total_gib": 46.0}
         with patch.object(Path, "home", return_value=self.home), \
+             patch.object(native, "ROOT", self.home), \
+             patch.object(native, "budget", None), \
              patch.object(model_guard, "routing", None), \
              patch.object(model_guard, "_host_resources", return_value=healthy):
             return native.dispatch("claude", payload).get("hookSpecificOutput", {})
@@ -202,6 +207,23 @@ class ModelGuardTests(unittest.TestCase):
             })
             self.assertEqual(out2["hookSpecificOutput"]["additionalContext"], "[Budget fresh]")
             self.assertEqual(startup.call_count, 2)
+
+    def test_decide_stays_isolated_from_live_budget(self):
+        for label, startup in (
+            ("raising", unittest.mock.Mock(side_effect=AssertionError("live budget called"))),
+            ("snapshot", unittest.mock.Mock(return_value="[Budget · live snapshot]")),
+        ):
+            with self.subTest(label=label), usage(startup=startup):
+                self.assertEqual(
+                    self.decide(
+                        "mcp__t3-code__delegate_task",
+                        {"task": "x", "target": {"model": "gpt-6.2-sol"}},
+                        session_id=f"isolated-{label}",
+                    ),
+                    {},
+                )
+            startup.assert_not_called()
+        self.assertFalse((self.home / "hooks" / "state" / "session-budget").exists())
 
     def test_review_target_score_leak_is_denied_while_rubric_scales_pass(self):
         for leaky in (

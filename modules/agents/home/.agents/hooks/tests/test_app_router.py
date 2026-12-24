@@ -628,6 +628,7 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         rtk_reply = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                             "updatedInput": {"command": "rtk rbw unlocked"}}}
         with mock.patch.object(native, "ROOT", self.root), \
+             mock.patch.object(native, "budget", None), \
              mock.patch.object(native.behavior, "rewrite_shell", return_value=rtk_reply), \
              mock.patch.object(native, "_mid_session_budget", return_value="[Budget]"):
             # One-shot deny on Codex carries no updatedInput.

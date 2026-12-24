@@ -20,6 +20,8 @@ from unittest.mock import patch
 
 ROOT = Path(os.path.abspath(__file__)).parents[2]
 sys.path.insert(0, str(ROOT / "hooks"))
+sys.path.insert(0, str(ROOT / "hooks" / "tests"))
+import _isolation
 import behavior
 import model_guard
 import native
@@ -39,6 +41,7 @@ def setUpModule():
     env.start()
     unittest.addModuleCleanup(env.stop)
     os.environ.pop("T3CODE_THREAD_ID", None)
+    _isolation.isolate_hook_module(native, "provider-hooks-test-")
 
 
 def _seed_rates(home: Path) -> None:

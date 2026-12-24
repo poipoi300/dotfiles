@@ -12,6 +12,7 @@ from unittest.mock import patch
 ROOT = Path(os.path.abspath(__file__)).parents[2]
 sys.path.insert(0, str(ROOT / "hooks"))
 sys.path.insert(0, str(Path(os.path.abspath(__file__)).parent))
+import _isolation
 import behavior
 import fix_route
 import native
@@ -23,6 +24,10 @@ CARRY = ("Ask the user whether the fork should carry it until upstream merges; i
          "git config agents.route upstream+carry, then merge the branch into main and push it.")
 UPSTREAM_PUSH = ("vcs: never push to upstream. Push your branch to origin (git push -u origin HEAD) "
                  "and open a PR: gh pr create --repo")
+
+
+def setUpModule():
+    _isolation.isolate_hook_module(native, "vcs-guard-test-")
 
 
 class GuardTests(test_fix_route.RepoFixture, unittest.TestCase):
