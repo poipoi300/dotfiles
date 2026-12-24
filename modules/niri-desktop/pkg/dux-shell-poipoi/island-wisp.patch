@@ -1,0 +1,659 @@
+diff --git a/quickshell/Modules/DBar/DBarBody.qml b/quickshell/Modules/DBar/DBarBody.qml
+index 1000b38..9522d9f 100644
+--- a/quickshell/Modules/DBar/DBarBody.qml
++++ b/quickshell/Modules/DBar/DBarBody.qml
+@@ -58,7 +58,7 @@ Item {
+     readonly property real islandChromePad: isIsland ? Theme.snap((barConfig?.innerPadding ?? SettingsData.barInnerPaddingDefault) + Theme.spacingXS, _dpr) : 0
+     readonly property real islandChromeInset: islandSatelliteBackground ? islandChromePad : 0
+     readonly property real islandSatelliteSweep: islandSatelliteBackground && SettingsData.islandSetting(barConfig, "islandSatelliteGothCorners") ? islandGothRadius : 0
+-    readonly property real islandFlareClearance: ((islandHost?.notch ?? false) ? islandHost.surface.joinRadius * 2.5 : 0) + islandSatelliteSweep
++    readonly property real islandFlareClearance: ((islandHost?.notch ?? false) ? islandHost.surface.joinRadius * 2.5 : 0) + islandSatelliteSweep * 1.5
+     // Satellites centre on the idle pill face, not the strip; backed ones reach its far edge instead.
+     readonly property bool islandSatellitesTrackPill: isIsland && !!islandHost && !islandFree
+     readonly property real islandPillFace: islandSatellitesTrackPill ? islandHost.islandController.compactFaceThickness : 0
+@@ -352,14 +352,21 @@ Item {
+         id: blurIslandRegionComp
+ 
+         // Region geometry is int; round inward so the region stays inside the antialiased fill.
++        // Swooped wisp notches inset slightly on desktop-facing sides so un-antialiased wl_region blur never pokes past curves.
+         Region {
++            readonly property bool wispInset: barWindow.islandHost?.surface?.useWispNotch ?? false
++            readonly property int pad: wispInset ? 2 : 0
+             readonly property real left: topBarMouseArea.x + islandLoader.x + topBarSlide.x + (barWindow.islandHost?.currentVisualX ?? 0)
+             readonly property real top: topBarMouseArea.y + islandLoader.y + topBarSlide.y + (barWindow.islandHost?.currentVisualY ?? 0)
+-
+-            x: Math.ceil(left)
+-            y: Math.ceil(top)
+-            width: Math.max(0, Math.floor(left + (barWindow.islandHost?.currentVisualWidth ?? 0)) - x)
+-            height: Math.max(0, Math.floor(top + (barWindow.islandHost?.currentVisualHeight ?? 0)) - y)
++            readonly property bool attachTop: !barWindow.isVertical && barWindow.axis.edge === "top"
++            readonly property bool attachBottom: !barWindow.isVertical && barWindow.axis.edge === "bottom"
++            readonly property bool attachLeft: barWindow.isVertical && barWindow.axis.edge === "left"
++            readonly property bool attachRight: barWindow.isVertical && barWindow.axis.edge === "right"
++
++            x: Math.ceil(left) + (attachLeft ? 0 : pad)
++            y: Math.ceil(top) + (attachTop ? 0 : pad)
++            width: Math.max(0, Math.floor(left + (barWindow.islandHost?.currentVisualWidth ?? 0)) - x - (attachRight ? 0 : pad))
++            height: Math.max(0, Math.floor(top + (barWindow.islandHost?.currentVisualHeight ?? 0)) - y - (attachBottom ? 0 : pad))
+             topLeftRadius: Math.ceil(barWindow.islandHost?.surface.surfaceMotion.currentTopLeftRadius ?? 0)
+             topRightRadius: Math.ceil(barWindow.islandHost?.surface.surfaceMotion.currentTopRightRadius ?? 0)
+             bottomLeftRadius: Math.ceil(barWindow.islandHost?.surface.surfaceMotion.currentBottomLeftRadius ?? 0)
+@@ -424,10 +431,12 @@ Item {
+             readonly property int along: Math.max(0, Math.floor(horizontal ? sx + surface.width : sy + surface.height) - alongStart)
+             readonly property int crossStart: Math.ceil(horizontal ? sy : sx)
+             readonly property int cross: Math.max(0, Math.floor(horizontal ? sy + surface.height : sx + surface.width) - crossStart)
+-            readonly property int startAlongR: Math.round(surface.startAlongR)
+-            readonly property int startCrossR: Math.round(surface.startCrossR)
+-            readonly property int endAlongR: Math.round(surface.endAlongR)
+-            readonly property int endCrossR: Math.round(surface.endCrossR)
++            readonly property bool wispMode: surface.useWispSurface ?? false
++            readonly property int wispPad: wispMode ? 2 : 0
++            readonly property int startAlongR: wispMode ? 0 : Math.round(surface.startAlongR)
++            readonly property int startCrossR: wispMode ? 0 : Math.round(surface.startCrossR)
++            readonly property int endAlongR: wispMode ? 0 : Math.round(surface.endAlongR)
++            readonly property int endCrossR: wispMode ? 0 : Math.round(surface.endCrossR)
+             readonly property rect startSweep: localRect(surface.startAttached ? 0 : -startAlongR, surface.startAttached ? cross : 0, startAlongR, startCrossR)
+             readonly property rect startDisc: localRect(surface.startAttached ? 0 : -startAlongR * 2, surface.startAttached ? cross : 0, startAlongR * 2, startCrossR * 2)
+             readonly property rect endSweep: localRect(surface.endAttached ? along - endAlongR : along, surface.endAttached ? cross : 0, endAlongR, endCrossR)
+@@ -439,10 +448,17 @@ Item {
+                 return far ? Qt.rect(crossStart + cross - cy - ch, alongStart + cx, ch, cw) : Qt.rect(crossStart + cy, alongStart + along - cx - cw, ch, cw);
+             }
+ 
+-            x: horizontal ? alongStart : crossStart
+-            y: horizontal ? crossStart : alongStart
+-            width: horizontal ? along : cross
+-            height: horizontal ? cross : along
++            readonly property int padStart: (surface.edgeAligned && !surface.trailing) ? 0 : wispPad
++            readonly property int padEnd: (surface.edgeAligned && surface.trailing) ? 0 : wispPad
++            readonly property int blurAlongStart: alongStart + padStart
++            readonly property int blurAlong: Math.max(0, along - padStart - padEnd)
++            readonly property int blurCrossStart: far ? crossStart + wispPad : crossStart
++            readonly property int blurCross: Math.max(0, cross - wispPad)
++
++            x: horizontal ? blurAlongStart : blurCrossStart
++            y: horizontal ? blurCrossStart : blurAlongStart
++            width: horizontal ? blurAlong : blurCross
++            height: horizontal ? blurCross : blurAlong
+             topLeftRadius: far ? startR : 0
+             topRightRadius: horizontal ? (far ? endR : 0) : (far ? 0 : startR)
+             bottomLeftRadius: horizontal ? (far ? 0 : startR) : (far ? endR : 0)
+@@ -512,6 +528,7 @@ Item {
+         readonly property bool barHasTransparency: !barWindow.isIsland && barWindow._backgroundAlpha > 0 && barWindow._backgroundAlpha < 1
+         readonly property bool islandTranslucent: !!barWindow.islandHost && barWindow.islandHost.surfaceOpacity > 0 && barWindow.islandHost.surfaceOpacity < 1
+         readonly property bool islandNotch: barWindow.islandHost?.notch ?? false
++        readonly property bool islandWispNotch: barWindow.islandHost?.surface?.useWispNotch ?? false
+         readonly property bool satelliteTranslucent: barWindow.islandSatelliteBackground && barWindow.islandSatellitesEnabled && barWindow.islandSatelliteOpacity > 0 && barWindow.islandSatelliteOpacity < 1
+ 
+         function rebuild() {
+@@ -548,7 +565,7 @@ Item {
+                 const islandSub = blurIslandRegionComp.createObject(region);
+                 if (islandSub)
+                     subRegions.push(islandSub);
+-                const joinCorners = barWindow.islandHost.notch ? barWindow.islandHost.surface.joinCorners : [];
++                const joinCorners = barWindow.islandHost.notch && !barWindow.islandHost.surface.useWispNotch ? barWindow.islandHost.surface.joinCorners : [];
+                 for (let i = 0; i < joinCorners.length; i++) {
+                     const sub = blurIslandJoinRegionComp.createObject(region, {
+                         corner: joinCorners[i],
+@@ -616,6 +633,7 @@ Item {
+         onBarHasTransparencyChanged: _blurRebuildTimer.restart()
+         onIslandTranslucentChanged: _blurRebuildTimer.restart()
+         onIslandNotchChanged: _blurRebuildTimer.restart()
++        onIslandWispNotchChanged: _blurRebuildTimer.restart()
+         onSatelliteTranslucentChanged: _blurRebuildTimer.restart()
+ 
+         readonly property bool blurServiceEnabled: BlurService.enabled
+diff --git a/quickshell/Modules/DBar/SectionSurface.qml b/quickshell/Modules/DBar/SectionSurface.qml
+index 5ff44ed..e733c55 100644
+--- a/quickshell/Modules/DBar/SectionSurface.qml
++++ b/quickshell/Modules/DBar/SectionSurface.qml
+@@ -30,6 +30,10 @@ Item {
+     readonly property real chromeAlongSize: alongSize <= 0 ? 0 : Math.max(0, Theme.snap(alongEnd, dpr) - chromeAlongPos)
+     readonly property real cornerR: Math.max(0, Math.min(cornerRadius, crossSize / 2))
+     readonly property real sweepR: gothEnabled ? Math.max(0, sweep) : 0
++    readonly property bool useWispSurface: gothEnabled && sweepR > 0
++    readonly property real wispReach: useWispSurface ? sweepR * 2.08 : 0
++    readonly property real sideWispReach: useWispSurface ? sweepR * 1.80 : 0
++    readonly property real sideStartReach: useWispSurface ? Math.min(sweepR * 0.92, Math.max(0, chromeAlongSize - cornerR)) : 0
+     // Same clamps as BarSurface wings: free ends lose depth to the strip, attached ends lose reach to the body.
+     readonly property real freeCrossR: Math.min(sweepR, Math.max(0, crossSize - cornerR))
+     readonly property real attachedAlongR: Math.min(sweepR, Math.max(0, chromeAlongSize - cornerR))
+@@ -79,6 +83,7 @@ Item {
+         Rectangle {
+             id: body
+             anchors.fill: parent
++            visible: !root.useWispSurface
+             color: root.fillColor
+             topLeftRadius: 0
+             topRightRadius: 0
+@@ -86,8 +91,39 @@ Item {
+             bottomRightRadius: root.endAttached ? 0 : root.cornerR
+         }
+ 
++        Loader {
++            active: root.useWispSurface && canvas.width > 0 && canvas.height > 0
++            sourceComponent: IslandWispSurface {
++                readonly property real leftWisp: root.startAttached ? 0 : root.wispReach
++                readonly property real rightWisp: root.endAttached ? 0 : root.wispReach
++                readonly property real leftSide: root.startAttached ? root.sideWispReach : 0
++                readonly property real rightSide: root.endAttached ? root.sideWispReach : 0
++                readonly property real effectiveCornerR: Math.min(Math.max(root.cornerR, 18), root.crossSize * 0.48)
++
++                x: -leftWisp
++                y: 0
++                width: canvas.width + leftWisp + rightWisp
++                height: canvas.height + Math.max(2, leftSide, rightSide)
++                dpr: root.dpr
++                bodyLeft: leftWisp
++                bodyRight: leftWisp + canvas.width
++                bodyH: canvas.height
++                cornerLeft: root.startAttached ? 0 : effectiveCornerR
++                cornerRight: root.endAttached ? 0 : effectiveCornerR
++                wispLeft: leftWisp
++                wispRight: rightWisp
++                sideWispLeft: leftSide
++                sideWispRight: rightSide
++                sideStartLeft: root.startAttached ? root.sideStartReach : 0
++                sideStartRight: root.endAttached ? root.sideStartReach : 0
++                surfaceColor: root.fillColor
++                rimColor: Theme.withAlpha(Theme.surfaceText, Theme.isLightMode ? 0.14 : 0.30)
++                rimWidth: 1.15
++            }
++        }
++
+         GothCorner {
+-            visible: !root.startAttached && root.startAlongR > 0 && root.startCrossR > 0
++            visible: !root.useWispSurface && !root.startAttached && root.startAlongR > 0 && root.startCrossR > 0
+             radiusX: root.startAlongR
+             radiusY: root.startCrossR
+             color: root.fillColor
+@@ -97,7 +133,7 @@ Item {
+         }
+ 
+         GothCorner {
+-            visible: !root.endAttached && root.endAlongR > 0 && root.endCrossR > 0
++            visible: !root.useWispSurface && !root.endAttached && root.endAlongR > 0 && root.endCrossR > 0
+             radiusX: root.endAlongR
+             radiusY: root.endCrossR
+             color: root.fillColor
+@@ -107,7 +143,7 @@ Item {
+         }
+ 
+         GothCorner {
+-            visible: root.startAttached && root.startAlongR > 0 && root.startCrossR > 0
++            visible: !root.useWispSurface && root.startAttached && root.startAlongR > 0 && root.startCrossR > 0
+             radiusX: root.startAlongR
+             radiusY: root.startCrossR
+             color: root.fillColor
+@@ -117,7 +153,7 @@ Item {
+         }
+ 
+         GothCorner {
+-            visible: root.endAttached && root.endAlongR > 0 && root.endCrossR > 0
++            visible: !root.useWispSurface && root.endAttached && root.endAlongR > 0 && root.endCrossR > 0
+             radiusX: root.endAlongR
+             radiusY: root.endCrossR
+             color: root.fillColor
+diff --git a/quickshell/Modules/DIsland/DIslandSurface.qml b/quickshell/Modules/DIsland/DIslandSurface.qml
+index debd500..4a5fbdb 100644
+--- a/quickshell/Modules/DIsland/DIslandSurface.qml
++++ b/quickshell/Modules/DIsland/DIslandSurface.qml
+@@ -385,9 +385,10 @@ Item {
+         width: root.currentVisualWidth
+         height: root.currentVisualHeight
+         // Embedded, the band already paints the in-band strip; overhangFill draws the rest, so a translucent band never double-alphas.
+-        color: root.embedded ? "transparent" : root.effectiveSurfaceColor
+-        border.width: root.notificationAccentColor !== "transparent" ? 1.5 : root.embedded ? 0 : (root.highContrast ? 2 : (root.popupStyled && !root.notch ? BlurService.borderWidth : 0))
+-        border.color: root.notificationAccentColor !== "transparent" ? root.notificationAccentColor : (root.highContrast ? Theme.outlineStrong : (root.popupStyled && !root.notch ? BlurService.borderColor : "transparent"))
++        // Notch islands with wisp chrome paint body + swooped wisps in one unified antialiased shader inside joinChrome.
++        color: root.embedded || root.useWispNotch ? "transparent" : root.effectiveSurfaceColor
++        border.width: root.useWispNotch ? 0 : (root.notificationAccentColor !== "transparent" ? 1.5 : root.embedded ? 0 : (root.highContrast ? 2 : (root.popupStyled && !root.notch ? BlurService.borderWidth : 0)))
++        border.color: root.useWispNotch ? "transparent" : (root.notificationAccentColor !== "transparent" ? root.notificationAccentColor : (root.highContrast ? Theme.outlineStrong : (root.popupStyled && !root.notch ? BlurService.borderColor : "transparent")))
+ 
+         Behavior on color {
+             ColorAnimation {
+@@ -541,6 +542,7 @@ Item {
+     readonly property real joinCrossRadius: root.notch ? Math.max(0, Math.min(root.joinRadius, root.controller.compactFaceThickness - Math.min(root.controller.compactFaceThickness / 2, root.controller.pillRadius))) : root.joinRadius
+     // Where the join corners sit: the band's inner edge when embedded, the screen edge for a notch.
+     readonly property real joinCross: root.notch === root.farEdge ? root.crossExtent : 0
++    readonly property bool useWispNotch: root.notch && !root.embedded && root.joinRadius > 0
+     readonly property var joinCorners: joinChrome.item ? [joinChrome.item.leadingCorner, joinChrome.item.trailingCorner] : []
+ 
+     // A Loader, not visible:, so islands and dots skip these per-frame motion bindings.
+@@ -553,6 +555,61 @@ Item {
+             readonly property alias leadingCorner: leadingCorner
+             readonly property alias trailingCorner: trailingCorner
+ 
++            Loader {
++                active: root.useWispNotch && root.currentVisualWidth > 0 && root.currentVisualHeight > 0
++                sourceComponent: Item {
++                    id: wispCanvas
++
++                    readonly property real bodyW: root.currentVisualAlong
++                    readonly property real bodyH: root.currentVisualCross
++                    readonly property real wispReach: Math.max(0, root.joinRadius * 2.08)
++                    readonly property real leftCornerR: root.isVertical ? (root.farEdge ? island.topLeftRadius : island.bottomRightRadius) : (root.farEdge ? island.topLeftRadius : island.bottomLeftRadius)
++                    readonly property real rightCornerR: root.isVertical ? (root.farEdge ? island.bottomLeftRadius : island.topRightRadius) : (root.farEdge ? island.topRightRadius : island.bottomRightRadius)
++
++                    x: island.x + (island.width - width) / 2
++                    y: island.y + (island.height - height) / 2
++                    width: bodyW
++                    height: bodyH
++                    rotation: root.isVertical ? (root.farEdge ? 90 : -90) : 0
++                    transform: Scale {
++                        yScale: !root.isVertical && root.farEdge ? -1 : 1
++                        origin.y: wispCanvas.height / 2
++                    }
++
++                    IslandWispSurface {
++                        x: -wispCanvas.wispReach
++                        y: 0
++                        width: wispCanvas.width + wispCanvas.wispReach * 2
++                        height: wispCanvas.height + 2
++                        dpr: root.dpr
++                        bodyLeft: wispCanvas.wispReach
++                        bodyRight: wispCanvas.wispReach + wispCanvas.width
++                        bodyH: wispCanvas.height
++                        cornerLeft: wispCanvas.leftCornerR
++                        cornerRight: wispCanvas.rightCornerR
++                        wispLeft: wispCanvas.wispReach
++                        wispRight: wispCanvas.wispReach
++                        surfaceColor: root.effectiveSurfaceColor
++                        rimColor: root.notificationAccentColor !== "transparent" ? root.notificationAccentColor : (root.highContrast ? Theme.outlineStrong : Theme.withAlpha(Theme.surfaceText, Theme.isLightMode ? 0.14 : 0.30))
++                        rimWidth: root.notificationAccentColor !== "transparent" ? 1.5 : (root.highContrast ? 2.0 : 1.15)
++
++                        Behavior on surfaceColor {
++                            ColorAnimation {
++                                duration: root.reducedMotion ? 0 : Theme.shortDuration
++                                easing.type: Easing.OutCubic
++                            }
++                        }
++
++                        Behavior on rimColor {
++                            ColorAnimation {
++                                duration: root.reducedMotion ? 0 : Theme.shortDuration
++                                easing.type: Easing.OutCubic
++                            }
++                        }
++                    }
++                }
++            }
++
+             Loader {
+                 active: root.embedded
+                 sourceComponent: Item {
+@@ -588,7 +645,7 @@ Item {
+             GothCorner {
+                 id: leadingCorner
+ 
+-                visible: root.joinRadius > 0 && root.joinCrossRadius > 0
++                visible: !root.useWispNotch && root.joinRadius > 0 && root.joinCrossRadius > 0
+                 radiusX: root.isVertical ? root.joinCrossRadius : root.joinRadius
+                 radiusY: root.isVertical ? root.joinRadius : root.joinCrossRadius
+                 color: root.effectiveSurfaceColor
+@@ -600,7 +657,7 @@ Item {
+             GothCorner {
+                 id: trailingCorner
+ 
+-                visible: root.joinRadius > 0 && root.joinCrossRadius > 0
++                visible: !root.useWispNotch && root.joinRadius > 0 && root.joinCrossRadius > 0
+                 radiusX: root.isVertical ? root.joinCrossRadius : root.joinRadius
+                 radiusY: root.isVertical ? root.joinRadius : root.joinCrossRadius
+                 color: root.effectiveSurfaceColor
+diff --git a/quickshell/Modules/SurfaceWidgets/IslandWispSurface.qml b/quickshell/Modules/SurfaceWidgets/IslandWispSurface.qml
+new file mode 100644
+index 0000000..ae81600
+--- /dev/null
++++ b/quickshell/Modules/SurfaceWidgets/IslandWispSurface.qml
+@@ -0,0 +1,35 @@
++import QtQuick
++
++ShaderEffect {
++    id: root
++
++    property real dpr: 1
++    property real bodyLeft: 0
++    property real bodyRight: width
++    property real bodyH: height
++    property real cornerLeft: 0
++    property real cornerRight: 0
++    property real wispLeft: 0
++    property real wispRight: 0
++    property real sideWispLeft: 0
++    property real sideWispRight: 0
++    property real sideStartLeft: 0
++    property real sideStartRight: 0
++    property real wispPower: 1.95
++    property real swoopAngleRad: 0.66
++    property real shoulderBias: 13.0
++    property real sideCurveA: 1.50
++    property real sideCurveB: 2.05
++    property color surfaceColor: "transparent"
++    property color rimColor: "transparent"
++    property real rimWidth: 1.15
++
++    readonly property real widthPx: width
++    readonly property real heightPx: height
++    readonly property real pad0: 0
++    readonly property real pad1: 0
++    readonly property real pad2: 0
++
++    blending: true
++    fragmentShader: Qt.resolvedUrl("../../Shaders/qsb/island_wisp.frag.qsb")
++}
+diff --git a/quickshell/Shaders/frag/island_wisp.frag b/quickshell/Shaders/frag/island_wisp.frag
+new file mode 100644
+index 0000000..d7aa3f7
+--- /dev/null
++++ b/quickshell/Shaders/frag/island_wisp.frag
+@@ -0,0 +1,311 @@
++#version 450
++
++// Unified swooped-in, pointy-wisp island surface in canonical top-attached coordinates:
++//   y = 0 is the top monitor edge; y = bodyH is the bottom edge of the island body.
++//   x in [bodyLeft, bodyRight] is the nominal body span.
++//   Free flanks sweep from crisp, decisive pointy concave wisps along y = 0 with exact C1
++//   tangency into buoyant circular bottom corners tilted inward by swoopAngleRad (compact),
++//   and retain wide tapered wisp wings into vertical sidewalls when expanded.
++//   Attached monitor-edge flanks sweep tangentially from y = bodyH down the vertical monitor
++//   bezel into sleek pointy vertical wisps.
++// Rendered with fwidth-exact physical pixel footprint, 24-slice cosine-weighted vertical
++// integration x smooth analytical horizontal coverage (clamped flush at monitor edges so
++// screen boundaries have 100% solid coverage with zero light-bleed rim), plus a subtle
++// desktop-facing rim sheen that fades cleanly before the tips and never draws on monitor edges.
++
++layout(location = 0) in vec2 qt_TexCoord0;
++layout(location = 0) out vec4 fragColor;
++
++layout(std140, binding = 0) uniform buf {
++    mat4 qt_Matrix;
++    float qt_Opacity;
++    float widthPx;        // item logical width
++    float heightPx;       // item logical height
++    float dpr;            // device pixel ratio fallback
++    float bodyLeft;       // nominal body left X in item logical px
++    float bodyRight;      // nominal body right X in item logical px
++    float bodyH;          // island body height in logical px
++    float cornerLeft;     // bottom-left corner radius
++    float cornerRight;    // bottom-right corner radius
++    float wispLeft;       // horizontal wisp reach on left flank (0 if attached/disabled)
++    float wispRight;      // horizontal wisp reach on right flank (0 if attached/disabled)
++    float sideWispLeft;   // vertical monitor-edge wisp reach on left edge (0 if free)
++    float sideWispRight;  // vertical monitor-edge wisp reach on right edge (0 if free)
++    float sideStartLeft;  // horizontal start offset from left edge for left vertical wisp
++    float sideStartRight; // horizontal start offset from right edge for right vertical wisp
++    float wispPower;      // top wisp cusp exponent p (e.g. 1.95 for crisp decisive needle point)
++    float swoopAngleRad;  // compact inward flank angle at inflection in radians (e.g. 0.66)
++    float shoulderBias;   // outward offset of bottom-corner outer edge so swoop protects widgets
++    float sideCurveA;     // vertical wisp upper scoop steepness (e.g. 1.25)
++    float sideCurveB;     // vertical wisp tip sharpness (e.g. 1.95)
++    vec4 surfaceColor;    // straight (non-premultiplied) rgba
++    vec4 rimColor;        // subtle desktop-facing edge highlight straight rgba (a = 0 disables)
++    float rimWidth;       // rim thickness in logical px (e.g. 1.15)
++    float pad0;
++    float pad1;
++    float pad2;
++} ubuf;
++
++// Signed horizontal offset of a free flank at vertical coordinate y in [0, bodyH].
++// Positive = outward into the top wisp; negative = tucked inward toward the island center.
++float freeFlankOffset(float y, float bodyH, float cornerR, float wispReach, float compactBlend) {
++    float r = clamp(cornerR, 0.0, bodyH * 0.52);
++    if (wispReach <= 0.001) {
++        if (y <= bodyH - r || r <= 0.001) return 0.0;
++        float v = clamp((y - (bodyH - r)) / r, 0.0, 1.0);
++        return -r * (1.0 - sqrt(max(0.0, 1.0 - v * v)));
++    }
++
++    // Generous bottom corner radius so the swoop settles smoothly into the flat underside
++    float rEff = max(8.0, min(max(r, 20.0 * compactBlend), bodyH * 0.50));
++    float thetaJ = clamp(ubuf.swoopAngleRad, 0.0, 0.80) * compactBlend;
++    float sinT = sin(thetaJ);
++    float cosT = cos(thetaJ);
++    float tanT = sinT / max(0.15, cosT);
++
++    float xEdge = ubuf.shoulderBias * compactBlend;
++    float xCenter = xEdge - rEff;
++
++    float yCircleJoin = bodyH - rEff + rEff * sinT;
++    // Expanded sheet retains wide, sleek, tapering top wisp wings
++    float yExpandedFlare = min(bodyH - rEff, max(44.0, min(wispReach * 0.52, 60.0)));
++    float yJoin = mix(yExpandedFlare, yCircleJoin, compactBlend);
++    yJoin = clamp(yJoin, 4.0, max(4.0, bodyH - 4.0));
++
++    float xJoin = xCenter + rEff * cosT;
++    float spanA = max(1.0, wispReach - xJoin);
++
++    if (y <= yJoin) {
++        float p = max(1.45, ubuf.wispPower);
++        float q = 1.0 / p;
++        float u = clamp(y / yJoin, 0.0, 1.0);
++        // Decisive acute tip lift (0.085) keeps the wisp blade sharp and unmistakable to its tip
++        float wRaw = 1.0 - pow(u, q);
++        float w = mix(wRaw, 1.0 - u, 0.085);
++        float alphaCompact = clamp((tanT * yJoin) / max(0.001, spanA * (q * 0.915 + 0.085)), 0.0, 1.30);
++        float fCompact = mix(w * w, w, alphaCompact);
++        // Expanded wing: C2-smooth join into vertical wall (wExp*wExp) with a sharper acute tip
++        float qExp = 1.0 / max(1.45, p * 0.88);
++        float wExp = mix(1.0 - pow(u, qExp), 1.0 - u, 0.075);
++        float fExpanded = wExp * wExp;
++        float f = mix(fExpanded, fCompact, compactBlend);
++        return xJoin + spanA * f;
++    }
++
++    if (y <= yCircleJoin) {
++        return xJoin;
++    }
++
++    float dy = clamp(y - (bodyH - rEff), 0.0, rEff);
++    return xCenter + sqrt(max(0.0, rEff * rEff - dy * dy));
++}
++
++// Compute horizontal interval [xL, xR] of the island at vertical coordinate y >= 0.
++vec2 horizontalSpanAt(float y) {
++    float yc = max(0.0, y);
++    float bodyH = max(1.0, ubuf.bodyH);
++    float compactBlend = 1.0 - smoothstep(48.0, 96.0, bodyH);
++
++    if (yc <= bodyH) {
++        float xL = (ubuf.sideWispLeft > 0.001)
++            ? 0.0
++            : (ubuf.bodyLeft - freeFlankOffset(yc, bodyH, ubuf.cornerLeft, ubuf.wispLeft, compactBlend));
++        float xR = (ubuf.sideWispRight > 0.001)
++            ? ubuf.widthPx
++            : (ubuf.bodyRight + freeFlankOffset(yc, bodyH, ubuf.cornerRight, ubuf.wispRight, compactBlend));
++        return vec2(xL, xR);
++    }
++
++    float yRel = yc - bodyH;
++    float a = max(1.05, ubuf.sideCurveA);
++    float b = max(1.25, ubuf.sideCurveB);
++
++    bool hasL = (ubuf.sideWispLeft > 0.001) && (yRel < ubuf.sideWispLeft);
++    bool hasR = (ubuf.sideWispRight > 0.001) && (yRel < ubuf.sideWispRight);
++
++    if (hasL && !hasR) {
++        float v = clamp(yRel / ubuf.sideWispLeft, 0.0, 1.0);
++        float t = max(0.0, 1.0 - pow(v, 1.0 / a));
++        float w = ubuf.sideStartLeft * mix(pow(t, b), t, 0.08);
++        return vec2(0.0, w);
++    }
++    if (hasR && !hasL) {
++        float v = clamp(yRel / ubuf.sideWispRight, 0.0, 1.0);
++        float t = max(0.0, 1.0 - pow(v, 1.0 / a));
++        float w = ubuf.sideStartRight * mix(pow(t, b), t, 0.08);
++        return vec2(ubuf.widthPx - w, ubuf.widthPx);
++    }
++    return vec2(1.0, -1.0);
++}
++
++// Inverse vertical-wisp height y_curve(distFromEdge) via 3-step Newton inversion for exact
++// continuous distance across y = bodyH (zero horizontal seam).
++float sideWispCurveY(float distFromEdge, float sideStart, float sideWisp) {
++    if (distFromEdge >= sideStart || sideStart <= 0.001 || sideWisp <= 0.001)
++        return ubuf.bodyH;
++    float a = max(1.05, ubuf.sideCurveA);
++    float b = max(1.25, ubuf.sideCurveB);
++    float target = clamp(distFromEdge / sideStart, 0.0, 1.0);
++    // Solve g(t) = 0.92 * t^b + 0.08 * t = target for t in [0, 1]
++    float t = pow(target, 1.0 / b);
++    for (int i = 0; i < 3; ++i) {
++        float tb1 = pow(max(t, 1e-5), b - 1.0);
++        float f = 0.92 * tb1 * t + 0.08 * t - target;
++        float df = 0.92 * b * tb1 + 0.08;
++        t = clamp(t - f / max(df, 1e-4), 0.0, 1.0);
++    }
++    float v = pow(max(0.0, 1.0 - t), a);
++    return ubuf.bodyH + sideWisp * v;
++}
++
++float evalCoverage(vec2 p, float pxX, float pxY) {
++    // 1.7px smooth cosine-weighted kernel gives silky 2-3 px AA ramp on steep flanks and shallow curves
++    float radX = 0.85 * pxX;
++    float radY = 0.85 * pxY;
++
++    const int N = 24;
++    float cov = 0.0;
++    float wSum = 0.0;
++    for (int i = 0; i < N; ++i) {
++        float u = (float(i) + 0.5) / float(N);
++        float t = u * 2.0 - 1.0;
++        float wt = 0.5 + 0.5 * cos(3.14159265 * t);
++        // Clamp sy >= 0 so y = 0 sits 100% flush with the top monitor edge (zero top-row bleed)
++        float sy = max(0.0, p.y + t * radY);
++        vec2 span = horizontalSpanAt(sy);
++        if (span.y > span.x) {
++            // Monitor-attached edges (x = 0 or x = widthPx) stay 100% flush solid (zero 1px rim bleed!)
++            bool flushL = (ubuf.sideWispLeft > 0.001) && (span.x <= 0.001);
++            bool flushR = (ubuf.sideWispRight > 0.001) && (span.y >= ubuf.widthPx - 0.001);
++
++            float leftEdge = flushL ? 1.0 : smoothstep(span.x - radX, span.x + radX, p.x);
++            float rightEdge = flushR ? 1.0 : (1.0 - smoothstep(span.y - radX, span.y + radX, p.x));
++            float smoothFill = leftEdge * rightEdge;
++
++            float spanW = span.y - span.x;
++            float leftBox = flushL ? (p.x - 0.5 * pxX) : max(span.x, p.x - 0.5 * pxX);
++            float rightBox = flushR ? (p.x + 0.5 * pxX) : min(span.y, p.x + 0.5 * pxX);
++            float exactBox = clamp((rightBox - leftBox) / pxX, 0.0, 1.0);
++
++            float thinBlend = smoothstep(pxX * 0.7, pxX * 2.4, spanW);
++            cov += wt * mix(exactBox, smoothFill, thinBlend);
++        }
++        wSum += wt;
++    }
++    return cov / max(wSum, 1e-5);
++}
++
++// Smooth inward perpendicular distance to the exposed desktop-facing contour only.
++// Strictly stays inside the continuous curve regime on each side of y = bodyH (zero seam!).
++float desktopEdgeDistance(vec2 p) {
++    float bodyH = max(1.0, ubuf.bodyH);
++    vec2 sp = horizontalSpanAt(p.y);
++    if (sp.y <= sp.x) return 0.0;
++
++    float dMin = 1e6;
++
++    // 1) Exposed curved flanks (inside body y <= bodyH, OR vertical wisp y > bodyH)
++    if (p.y <= bodyH) {
++        float yA = max(0.0, p.y - 0.5);
++        float yB = min(bodyH, p.y + 0.5);
++        float dy = max(0.01, yB - yA);
++        vec2 spA = horizontalSpanAt(yA);
++        vec2 spB = horizontalSpanAt(yB);
++
++        if (ubuf.sideWispLeft <= 0.001) {
++            float slope = (spB.x - spA.x) / dy;
++            float dL = (p.x - sp.x) / sqrt(1.0 + slope * slope);
++            dMin = min(dMin, max(0.0, dL));
++        }
++        if (ubuf.sideWispRight <= 0.001) {
++            float slope = (spB.y - spA.y) / dy;
++            float dR = (sp.y - p.x) / sqrt(1.0 + slope * slope);
++            dMin = min(dMin, max(0.0, dR));
++        }
++    } else {
++        // Below bodyH: only the desktop-facing side of the vertical monitor-edge wisp
++        float yA = max(bodyH + 0.01, p.y - 0.5);
++        float yB = p.y + 0.5;
++        float dy = max(0.01, yB - yA);
++        vec2 spA = horizontalSpanAt(yA);
++        vec2 spB = horizontalSpanAt(yB);
++
++        if (ubuf.sideWispLeft > 0.001 && spA.y > spA.x && spB.y > spB.x) {
++            float slope = (spB.y - spA.y) / dy;
++            float dR = (sp.y - p.x) / sqrt(1.0 + slope * slope);
++            dMin = min(dMin, max(0.0, dR));
++        }
++        if (ubuf.sideWispRight > 0.001 && spA.y > spA.x && spB.y > spB.x) {
++            float slope = (spB.x - spA.x) / dy;
++            float dL = (p.x - sp.x) / sqrt(1.0 + slope * slope);
++            dMin = min(dMin, max(0.0, dL));
++        }
++    }
++
++    // 2) Continuous bottom + vertical-wisp underside contour y = yBot(x)
++    float yBot = bodyH;
++    float dSlopeX = 0.0;
++    if (ubuf.sideWispLeft > 0.001 && p.x < ubuf.sideStartLeft) {
++        yBot = sideWispCurveY(p.x, ubuf.sideStartLeft, ubuf.sideWispLeft);
++        float yL = sideWispCurveY(max(0.0, p.x - 0.5), ubuf.sideStartLeft, ubuf.sideWispLeft);
++        float yR = sideWispCurveY(p.x + 0.5, ubuf.sideStartLeft, ubuf.sideWispLeft);
++        dSlopeX = yR - yL;
++    } else if (ubuf.sideWispRight > 0.001 && p.x > ubuf.widthPx - ubuf.sideStartRight) {
++        float distR = ubuf.widthPx - p.x;
++        yBot = sideWispCurveY(distR, ubuf.sideStartRight, ubuf.sideWispRight);
++        float yL = sideWispCurveY(max(0.0, distR - 0.5), ubuf.sideStartRight, ubuf.sideWispRight);
++        float yR = sideWispCurveY(distR + 0.5, ubuf.sideStartRight, ubuf.sideWispRight);
++        dSlopeX = yR - yL;
++    }
++    if (p.y <= yBot + 2.0) {
++        float dB = max(0.0, yBot - p.y) / sqrt(1.0 + dSlopeX * dSlopeX);
++        dMin = min(dMin, dB);
++    }
++
++    return dMin;
++}
++
++void main() {
++    vec2 p = qt_TexCoord0 * vec2(ubuf.widthPx, ubuf.heightPx);
++    float pxX = max(fwidth(p.x), 1.0 / max(0.5, ubuf.dpr) * 0.5);
++    float pxY = max(fwidth(p.y), 1.0 / max(0.5, ubuf.dpr) * 0.5);
++
++    // Fast path for flat interior pixels well inside the body and away from any edge or rim.
++    float rimMargin = max(ubuf.rimWidth, 0.0) + 2.5 * max(pxX, pxY);
++    if (p.y > rimMargin && p.y < ubuf.bodyH - rimMargin) {
++        vec2 spanMid = horizontalSpanAt(p.y);
++        float marginX = 3.0 * pxX + rimMargin;
++        if (p.x > spanMid.x + marginX && p.x < spanMid.y - marginX) {
++            fragColor = vec4(ubuf.surfaceColor.rgb, 1.0) * (ubuf.surfaceColor.a * ubuf.qt_Opacity);
++            return;
++        }
++    }
++
++    float cov = evalCoverage(p, pxX, pxY);
++    if (cov <= 0.0005) {
++        fragColor = vec4(0.0);
++        return;
++    }
++
++    vec3 rgb = ubuf.surfaceColor.rgb;
++    float alpha = ubuf.surfaceColor.a;
++
++    if (ubuf.rimColor.a > 0.001 && ubuf.rimWidth > 0.001) {
++        float dEdge = desktopEdgeDistance(p);
++        float rw = ubuf.rimWidth;
++        float rimBand = 1.0 - smoothstep(max(0.0, rw - 0.55 * pxX), rw + 0.70 * pxX, dEdge);
++        // Taper gently away right at the extreme razor-thin monitor tips
++        float topFade = smoothstep(0.3, 4.0, p.y);
++        float sideFade = 1.0;
++        if (ubuf.sideWispLeft > 0.001 && p.y > ubuf.bodyH) {
++            sideFade = smoothstep(0.3, 4.0, p.x);
++        } else if (ubuf.sideWispRight > 0.001 && p.y > ubuf.bodyH) {
++            sideFade = smoothstep(0.3, 4.0, ubuf.widthPx - p.x);
++        }
++        float rimMask = rimBand * topFade * sideFade * ubuf.rimColor.a;
++        rgb = mix(rgb, ubuf.rimColor.rgb, rimMask);
++        alpha = max(alpha, rimMask * 0.90 + alpha * (1.0 - rimMask * 0.90));
++    }
++
++    fragColor = vec4(rgb, 1.0) * (alpha * cov * ubuf.qt_Opacity);
++}

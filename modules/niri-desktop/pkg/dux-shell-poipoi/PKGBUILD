@@ -1,0 +1,88 @@
+# dux-shell (DMS) v2.1.2 with antialiased swooped-in pointy-wisp top islands:
+# - Replaces the composite Rectangle + QtQuick.Shapes GothCorner on notch islands
+#   (DIslandSurface) and goth-enabled bar satellites (SectionSurface) with a single
+#   unified analytical fragment shader (island_wisp.frag -> .qsb) using fwidth-exact
+#   24-slice cosine-weighted AA and a subtle desktop-facing rim sheen.
+# - Insets Wayland ext-background-effect-v1 blur regions cleanly inside the solid body
+#   so integer wl_region rectangles never poke outside the curved wisps.
+# Based on Arch's extra/dux-shell 2.1.2-1 recipe.
+pkgname=dux-shell-poipoi
+_pkgname=dux-shell
+_qml_common=dux-qml-common
+pkgver=2.1.2
+pkgrel=1
+pkgdesc='A Quickshell-based desktop shell with Material 3 design principles (antialiased wispy islands)'
+arch=(x86_64 aarch64)
+url="https://github.com/duxlabs-dev/$_pkgname"
+license=(MIT)
+depends=(accountsservice
+         quickshell)
+optdepends=('cava: Audio visualizer'
+            'cups-pk-helper: Printer Management'
+            'i2c-tools: External monitor brightness control'
+            'iwd: Required for network management via iwd'
+            'matugen: Dynamic wallpaper-based theming'
+            'networkmanager: Required for network management via networkmanager'
+            'power-profiles-daemon: Set power profile'
+            'qt6-multimedia: Sound effect support'
+            'qt6ct: Qt6 application theming'
+            'systemd: Required for network management via systemd-networkd'
+            'wtype: Paste from clipboard history and plugins')
+makedepends=(git
+             go
+             qt6-shadertools)
+provides=("$_pkgname=$pkgver" "dms-shell=$pkgver")
+conflicts=("$_pkgname" dms-shell)
+replaces=(dms-shell
+          "$_pkgname-bin"
+          dms-shell-hyprland
+          dms-shell-niri)
+source=("git+$url.git#tag=v$pkgver"
+        "git+${url/$_pkgname/$_qml_common}"
+        island-wisp.patch)
+sha256sums=('58125e12b4db88a1989077502c552ba238a94ffbc88e58faaa0fa31e985d7acf'
+            'SKIP'
+            '3b2c8ad902969c97b70b24854685a0fc203fcb566c158420734ed695d478c58a')
+
+_binname=dms
+
+prepare() {
+	cd "$_pkgname"
+	git submodule init
+	git config submodule.$_qml_common.url ../"$_qml_common"
+	git -c protocol.file.allow=always submodule update
+	patch -p1 < "$srcdir/island-wisp.patch"
+	/usr/lib/qt6/bin/qsb --qt6 \
+		-o quickshell/Shaders/qsb/island_wisp.frag.qsb \
+		quickshell/Shaders/frag/island_wisp.frag
+	sed -i \
+		-e '/@update-desktop-database/d' \
+		-e '/@gtk-update-icon-cache/d' \
+		-e '/^install:/s/install-shell //' \
+		Makefile
+	pushd core
+	make sync-shell
+	popd
+}
+
+build() {
+	cd "$_pkgname/core"
+	export CGO_CPPFLAGS="$CPPFLAGS"
+	export CGO_CFLAGS="$CFLAGS"
+	export CGO_CXXFLAGS="$CXXFLAGS"
+	go build -v \
+		-tags distro_binary \
+		-tags withshell \
+		-trimpath \
+		-buildmode=pie \
+		-mod=readonly \
+		-modcacherw \
+		-ldflags="-s -w -linkmode=external -extldflags \"${LDFLAGS}\" -X main.Version=v$pkgver" \
+		-o bin/$_binname ./cmd/$_binname
+}
+
+package() {
+	cd "$_pkgname"
+	make DESTDIR="$pkgdir" PREFIX="/usr" SYSTEMD_USER_DIR="$pkgdir/usr/lib/systemd/user" install
+	install -Dm0644 -t "$pkgdir/usr/share/doc/$_pkgname/" README.md
+}
