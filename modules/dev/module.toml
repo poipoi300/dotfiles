@@ -18,3 +18,5 @@ aur    = ["openai-codex-bin", "cargo-xwin"]
 
 [units]
 system = ["docker.service", "containerd.service"]
+user   = ["sccache.service", "rust-cache-gc.timer"]
+now    = true

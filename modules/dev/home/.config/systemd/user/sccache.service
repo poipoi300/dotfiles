@@ -1,0 +1,15 @@
+[Unit]
+Description=sccache shared Rust and C/C++ compilation cache server
+Documentation=https://github.com/mozilla/sccache
+
+[Service]
+Type=simple
+Environment=SCCACHE_START_SERVER=1
+Environment=SCCACHE_NO_DAEMON=1
+Environment=SCCACHE_IDLE_TIMEOUT=0
+ExecStart=/usr/bin/sccache
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

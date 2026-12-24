@@ -1,4 +1,4 @@
-# ~/.cache/sccache lives on the root disk. Several Rust projects share it, so the cap is generous.
-# sccache evicts least-recently-used entries past this size.
+# ~/.cache/sccache lives on the root disk. Shared across all Rust projects and worktrees;
+# sccache evicts least-recently-used entries past this 40 GiB cap.
 [cache.disk]
-size = 64424509440
+size = 42949672960

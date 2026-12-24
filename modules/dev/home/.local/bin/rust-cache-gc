@@ -1,0 +1,866 @@
+#!/usr/bin/env python3
+"""Keep Rust build caches bounded, fast, and self-healing without manual cleanup.
+
+Manages:
+1. Generalized sccache jobserver deadlock recovery (mozilla/sccache#2874):
+   refills leaked jobserver tokens if clients wait >90s while sccache has no
+   active compiler children and an empty jobserver pipe.
+2. Surgical zero-pain pruning inside Cargo 1.100 layout-v2 (`build/<pkg>/<hash>`)
+   and legacy (`build/<pkg>-<hash>`, `incremental/<crate>-<hash>`) profile dirs:
+   keeps the newest N hashes/sessions per crate/artifact stem while removing
+   superseded stale copies that accumulate during active edit/test loops.
+3. Strict global LRU byte cap (high/low water, dynamically tightened under low
+   disk headroom) across both centralized `~/.cargo/build` and legacy `target/`
+   intermediate directories, never touching locked/in-use builds or top-level
+   final executables in legacy `target/<profile>/` (note: legacy binaries built
+   with dynamic linking into `deps/` must be rebuilt if their idle profile is
+   evicted). Cargo's own `[cache] auto-clean-frequency` manages `~/.cargo/registry`
+   and `git` under Cargo's package-cache lock.
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+from collections import defaultdict
+from dataclasses import dataclass, field
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import termios
+import time
+
+GIB = 1024**3
+CACHEDIR_SIG = b"Signature: 8a477f597d28d172789f06886806bc55"
+HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+LEGACY_BUILD_RE = re.compile(r"^(.+)-([0-9a-f]{16})$")
+INCR_DIR_RE = re.compile(r"^(.+)-[0-9a-z]{8,20}$")
+STEM_HASH_RE = re.compile(r"^(.+)-[0-9a-f]{16}(.*)$")
+INTERMEDIATE_SUBDIRS = ("build", "deps", "incremental", ".fingerprint", "examples", "native")
+LOCK_NAMES = (".cargo-build-lock", ".cargo-lock", ".cargo-artifact-lock")
+
+DEFAULT_HIGH_GIB = 35.0
+DEFAULT_LOW_GIB = 25.0
+LOW_DISK_FREE_GIB = 80.0
+LOW_DISK_HIGH_GIB = 15.0
+LOW_DISK_LOW_GIB = 10.0
+CRIT_DISK_FREE_GIB = 30.0
+CRIT_DISK_HIGH_GIB = 6.0
+CRIT_DISK_LOW_GIB = 4.0
+DEFAULT_GRACE_MIN = 15.0
+DEFAULT_KEEP_PER_STEM = 2
+DEFAULT_KEEP_INCR_PER_CRATE = 2
+DEFAULT_MAX_AGE_DAYS = 7.0
+DEFAULT_LEGACY_SRC_MAX_AGE_DAYS = 14.0
+SCCACHE_STUCK_SECS = 90.0
+
+
+@dataclass
+class ProfileEntry:
+    root: Path
+    profile_dir: Path
+    is_central: bool
+    is_worktree_or_cache: bool
+    size_bytes: int
+    last_used: float
+    locked_or_live: bool = False
+
+
+@dataclass
+class Stats:
+    sccache_refilled: int = 0
+    roots_scanned: int = 0
+    profiles_skipped_busy: int = 0
+    stale_units_removed: int = 0
+    stale_incr_removed: int = 0
+    profiles_evicted: int = 0
+    bytes_freed: int = 0
+    bytes_before: int = 0
+    bytes_after: int = 0
+    disk_free_gib: float = 0.0
+    effective_high_gib: float = 0.0
+    effective_low_gib: float = 0.0
+    actions: list[str] = field(default_factory=list)
+
+
+def _dir_size_and_mtime(path: Path) -> tuple[int, float]:
+    """Return `(allocated_bytes, newest_file_mtime)` using fast os.scandir without following symlinks.
+
+    Directory mtimes are ignored when files exist, because unlinking stale siblings
+    updates the parent directory mtime without representing real build activity.
+    """
+    total = 0
+    newest_file = 0.0
+    try:
+        st = os.lstat(path)
+        fallback_dir = st.st_mtime
+        if not stat.S_ISDIR(st.st_mode):
+            return st.st_blocks * 512, st.st_mtime
+    except OSError:
+        return 0, 0.0
+
+    stack = [str(path)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(est.st_mode):
+                        stack.append(entry.path)
+                    else:
+                        total += est.st_blocks * 512
+                        if est.st_mtime > newest_file:
+                            newest_file = est.st_mtime
+        except OSError:
+            continue
+    return total, (newest_file if newest_file > 0.0 else fallback_dir)
+
+
+def _is_cargo_cachedir(path: Path) -> bool:
+    tag = path / "CACHEDIR.TAG"
+    try:
+        with tag.open("rb") as fh:
+            return fh.read(len(CACHEDIR_SIG)) == CACHEDIR_SIG
+    except OSError:
+        return False
+
+
+def _remove_tree(path: Path, dry_run: bool) -> int:
+    sz, _ = _dir_size_and_mtime(path)
+    if dry_run:
+        return sz
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink(missing_ok=True)
+        elif path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        return 0
+    return sz
+
+
+def _prune_empty_parents(start: Path, stop_at: Path, dry_run: bool) -> None:
+    if dry_run:
+        return
+    cur = start
+    stop_resolved = stop_at.resolve()
+    while True:
+        try:
+            if cur.resolve() == stop_resolved:
+                break
+            cur.rmdir()
+            cur = cur.parent
+        except OSError:
+            break
+
+
+@dataclass
+class LiveProcs:
+    exes: list[str]
+    cmdlines: list[bytes]
+    rust_cwds: list[str]
+
+
+def scan_live_procs(proc_root: Path = Path("/proc")) -> LiveProcs:
+    """Collect active process metadata once for the current user."""
+    my_uid = os.getuid()
+    exes: list[str] = []
+    cmdlines: list[bytes] = []
+    rust_cwds: list[str] = []
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return LiveProcs(exes, cmdlines, rust_cwds)
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat(follow_symlinks=False).st_uid != my_uid:
+                continue
+        except OSError:
+            continue
+        p = Path(entry.path)
+        try:
+            cmd = (p / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not cmd:
+            continue
+        cmdlines.append(cmd)
+        try:
+            exe = os.readlink(p / "exe")
+            exes.append(exe)
+        except OSError:
+            pass
+        if any(tok in cmd for tok in (b"cargo", b"rustc", b"nextest", b"clippy", b"llvm-cov", b"recast")):
+            try:
+                rust_cwds.append(os.readlink(p / "cwd"))
+            except OSError:
+                pass
+    return LiveProcs(exes, cmdlines, rust_cwds)
+
+
+def root_in_use(root: Path, is_central: bool, procs: LiveProcs) -> bool:
+    """Return True if any live process references `root` or builds inside its checkout."""
+    root_s = str(root)
+    root_prefix = root_s + "/"
+    root_b = root_prefix.encode("utf-8", errors="surrogateescape")
+    for exe in procs.exes:
+        if exe.startswith(root_prefix):
+            return True
+    for cmd in procs.cmdlines:
+        if root_b in cmd:
+            return True
+    if not is_central:
+        checkout = str(root.parent)
+        checkout_prefix = checkout + "/"
+        for cwd in procs.rust_cwds:
+            if cwd == checkout or cwd.startswith(checkout_prefix):
+                return True
+    return False
+
+
+def acquire_cargo_locks(profile_dir: Path, root: Path) -> list[int] | None:
+    """Acquire non-blocking exclusive flocks on existing Cargo lock files.
+
+    Returns open file descriptors to release later, or None if any lock is held.
+    """
+    candidates = [profile_dir / name for name in LOCK_NAMES]
+    candidates.extend(root / name for name in LOCK_NAMES)
+    seen: set[Path] = set()
+    fds: list[int] = []
+    try:
+        for lock_path in candidates:
+            if lock_path in seen or not lock_path.is_file():
+                continue
+            seen.add(lock_path)
+            fd = os.open(lock_path, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                for held in fds:
+                    os.close(held)
+                return None
+            fds.append(fd)
+        return fds
+    except OSError:
+        for held in fds:
+            try:
+                os.close(held)
+            except OSError:
+                pass
+        return None
+
+
+def release_locks(fds: list[int]) -> None:
+    for fd in fds:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def recover_sccache_jobserver(dry_run: bool, proc_root: Path = Path("/proc")) -> int:
+    """Refill sccache's internal jobserver pipe if all tokens leaked (mozilla/sccache#2874)."""
+    my_uid = os.getuid()
+    try:
+        uptime = float((proc_root / "uptime").read_text().split()[0])
+        clk_tck = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError):
+        return 0
+
+    procs: dict[int, tuple[int, int, list[bytes], Path]] = {}
+    try:
+        for entry in os.scandir(proc_root):
+            if not entry.name.isdigit():
+                continue
+            try:
+                if entry.stat(follow_symlinks=False).st_uid != my_uid:
+                    continue
+                p = Path(entry.path)
+                stat_fields = (p / "stat").read_text().rsplit(")", 1)[1].split()
+                ppid = int(stat_fields[1])
+                start_ticks = int(stat_fields[19])
+                argv = [tok for tok in (p / "cmdline").read_bytes().split(b"\0") if tok]
+                if argv:
+                    procs[int(entry.name)] = (ppid, start_ticks, argv, p)
+            except (OSError, ValueError, IndexError):
+                continue
+    except OSError:
+        return 0
+
+    waits = [
+        uptime - start_ticks / clk_tck
+        for _, start_ticks, argv, _ in procs.values()
+        if os.path.basename(argv[0]) == b"sccache" and len(argv) >= 2 and not argv[1].startswith(b"-")
+    ]
+    if max(waits, default=0.0) < SCCACHE_STUCK_SECS:
+        return 0
+
+    refilled = 0
+    for pid, (_, _, argv, p) in procs.items():
+        if os.path.basename(argv[0]) != b"sccache" or len(argv) != 1:
+            continue
+        # Only recover when the server has zero active compiler child processes.
+        if any(ppid == pid for ppid, *_ in procs.values()):
+            continue
+        ends: dict[str, list[Path]] = {}
+        try:
+            for fd_entry in (p / "fd").iterdir():
+                try:
+                    target = os.readlink(fd_entry)
+                except OSError:
+                    continue
+                if target.startswith("pipe:"):
+                    ends.setdefault(target, []).append(fd_entry)
+        except OSError:
+            continue
+        self_pairs = [pair for pair in ends.values() if len(pair) == 2]
+        # sccache creates a single internal jobserver pipe; refuse to guess if more exist.
+        if len(self_pairs) != 1:
+            continue
+        fd_a, fd_b = sorted(self_pairs[0], key=lambda f: int(f.name))
+        try:
+            left = array.array("i", [0])
+            rfd = os.open(fd_a, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                fcntl.ioctl(rfd, termios.FIONREAD, left)
+            finally:
+                os.close(rfd)
+            if left[0] == 0:
+                tokens = max(1, os.cpu_count() or 1)
+                if not dry_run:
+                    wfd = os.open(fd_b, os.O_WRONLY | os.O_NONBLOCK)
+                    try:
+                        os.write(wfd, b"+" * tokens)
+                    finally:
+                        os.close(wfd)
+                refilled += 1
+        except OSError:
+            continue
+    return refilled
+
+
+def discover_roots(
+    central_build_dir: Path,
+    legacy_parents: list[tuple[Path, int, bool]],
+) -> list[tuple[Path, bool, bool]]:
+    """Return list of `(root_path, is_central, is_worktree_or_cache)` Cargo cache roots."""
+    found: dict[Path, tuple[bool, bool]] = {}
+
+    if central_build_dir.is_dir():
+        for root_str, dirs, files in os.walk(central_build_dir):
+            cur = Path(root_str)
+            rel_depth = len(cur.relative_to(central_build_dir).parts)
+            if "CACHEDIR.TAG" in files and _is_cargo_cachedir(cur):
+                found[cur.resolve()] = (True, False)
+                dirs.clear()
+                continue
+            if rel_depth >= 3:
+                dirs.clear()
+
+    for parent, max_depth, is_wt_or_cache in legacy_parents:
+        if not parent.is_dir():
+            continue
+        parent_resolved = parent.resolve()
+        for root_str, dirs, files in os.walk(parent):
+            cur = Path(root_str)
+            try:
+                rel_parts = cur.relative_to(parent).parts
+            except ValueError:
+                dirs.clear()
+                continue
+            depth = len(rel_parts)
+            # Prune non-candidate heavy/vcs dirs early.
+            dirs[:] = [
+                d for d in dirs
+                if d not in (".git", "node_modules", ".venv", "venv", "__pycache__", "sccache", "huggingface", "uv")
+            ]
+            if depth > 0 and "CACHEDIR.TAG" in files and _is_cargo_cachedir(cur):
+                # In ~/.cache, only manage directories explicitly named target* (never unrelated caches).
+                if parent_resolved.name == ".cache" and not cur.name.startswith("target"):
+                    dirs.clear()
+                    continue
+                resolved = cur.resolve()
+                if resolved not in found:
+                    found[resolved] = (False, is_wt_or_cache)
+                dirs.clear()
+                continue
+            if depth >= max_depth:
+                dirs.clear()
+
+    return [(path, meta[0], meta[1]) for path, meta in sorted(found.items())]
+
+
+def _is_profile_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    for marker in ("build", "deps", "incremental", ".fingerprint", *LOCK_NAMES):
+        if (path / marker).exists():
+            return True
+    return False
+
+
+def discover_profiles(root: Path) -> list[Path]:
+    """Find profile directories directly under `root` or one target-triple level deeper."""
+    profiles: list[Path] = []
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return profiles
+    for entry in entries:
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        p = Path(entry.path)
+        if p.name in ("tmp", "doc", "recast"):
+            continue
+        if _is_profile_dir(p):
+            profiles.append(p)
+        else:
+            # Target-triple subdir (e.g. wasm32-unknown-unknown/debug) or llvm-cov-target/<profile>.
+            try:
+                for sub in os.scandir(p):
+                    if sub.is_dir(follow_symlinks=False):
+                        sp = Path(sub.path)
+                        if _is_profile_dir(sp):
+                            profiles.append(sp)
+            except OSError:
+                continue
+    return sorted(profiles)
+
+
+def _classify_v2_unit(unit_dir: Path) -> tuple[str, ...]:
+    """Classify a Cargo 1.100 `build/<pkg>/<hash>/` unit by its primary output stem(s)."""
+    out_dir = unit_dir / "out"
+    if not out_dir.is_dir():
+        return ("no-out",)
+    stems: set[str] = set()
+    try:
+        for entry in os.scandir(out_dir):
+            name = entry.name
+            if (
+                name.endswith((".d", ".dwo", ".o", ".rcgu.o", ".rcgu.dwo"))
+                or name.startswith("rmeta")
+            ):
+                continue
+            m = STEM_HASH_RE.match(name)
+            if m:
+                stem, ext = m.group(1), m.group(2)
+                stems.add(f"{stem}{ext or ':bin'}")
+            else:
+                # Build-script out dir contents (generated headers/libs) or unhashed artifact.
+                stems.add("script-out")
+    except OSError:
+        return ("err",)
+    return tuple(sorted(stems)) if stems else ("empty",)
+
+
+def _unit_mtime(unit_dir: Path) -> float:
+    ts = unit_dir / "fingerprint" / "invoked.timestamp"
+    try:
+        return ts.stat().st_mtime
+    except OSError:
+        _, newest = _dir_size_and_mtime(unit_dir)
+        return newest
+
+
+def prune_profile_stale_units(
+    profile_dir: Path,
+    now: float,
+    grace_secs: float,
+    keep_per_stem: int,
+    keep_incr_per_crate: int,
+    dry_run: bool,
+    stats: Stats,
+) -> int:
+    """Remove superseded hash dirs in `build/` and superseded sessions in `incremental/`.
+
+    Returns bytes freed (or would be freed in dry_run) within this profile.
+    """
+    cutoff = now - grace_secs
+    freed_here = 0
+
+    # 1. Prune `build/` (supports both Cargo 1.100 v2 `<pkg>/<16hex>` and legacy `<pkg>-<16hex>`).
+    build_dir = profile_dir / "build"
+    if build_dir.is_dir():
+        legacy_groups: dict[tuple[str, bool], list[tuple[float, Path]]] = defaultdict(list)
+        try:
+            entries = list(os.scandir(build_dir))
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            ep = Path(entry.path)
+            m_legacy = LEGACY_BUILD_RE.match(entry.name)
+            try:
+                sub_entries = list(os.scandir(ep))
+            except OSError:
+                continue
+            has_hex_subdirs = any(
+                sub.is_dir(follow_symlinks=False) and HEX16_RE.match(sub.name) for sub in sub_entries
+            )
+            if m_legacy and not has_hex_subdirs:
+                # Legacy `<pkg>-<16hex>` build script dir.
+                has_out = (ep / "out").is_dir()
+                _, mt = _dir_size_and_mtime(ep)
+                legacy_groups[(m_legacy.group(1), has_out)].append((mt, ep))
+                continue
+
+            # Cargo 1.100 v2 `<pkg>/<16hex>/` layout.
+            stem_groups: dict[tuple[str, ...], list[tuple[float, Path]]] = defaultdict(list)
+            for sub in sub_entries:
+                if not sub.is_dir(follow_symlinks=False) or not HEX16_RE.match(sub.name):
+                    continue
+                sp = Path(sub.path)
+                stem_key = _classify_v2_unit(sp)
+                mt = _unit_mtime(sp)
+                stem_groups[stem_key].append((mt, sp))
+
+            for stem_key, items in stem_groups.items():
+                items.sort(key=lambda pair: pair[0], reverse=True)
+                keep_n = 0 if stem_key in (("empty",), ("no-out",)) else keep_per_stem
+                for mt, victim in items[keep_n:]:
+                    if mt >= cutoff:
+                        continue
+                    freed = _remove_tree(victim, dry_run)
+                    stats.stale_units_removed += 1
+                    stats.bytes_freed += freed
+                    freed_here += freed
+
+        for _, items in legacy_groups.items():
+            items.sort(key=lambda pair: pair[0], reverse=True)
+            for mt, victim in items[keep_per_stem:]:
+                if mt >= cutoff:
+                    continue
+                freed = _remove_tree(victim, dry_run)
+                stats.stale_units_removed += 1
+                stats.bytes_freed += freed
+                freed_here += freed
+
+    # 2. Prune `incremental/<crate>-<hash>/` superseded sessions.
+    incr_dir = profile_dir / "incremental"
+    if incr_dir.is_dir():
+        incr_groups: dict[str, list[tuple[float, Path]]] = defaultdict(list)
+        try:
+            entries = list(os.scandir(incr_dir))
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            ep = Path(entry.path)
+            m = INCR_DIR_RE.match(entry.name)
+            crate_stem = m.group(1) if m else entry.name
+            _, mt = _dir_size_and_mtime(ep)
+            incr_groups[crate_stem].append((mt, ep))
+
+        for _, items in incr_groups.items():
+            items.sort(key=lambda pair: pair[0], reverse=True)
+            for mt, victim in items[keep_incr_per_crate:]:
+                if mt >= cutoff:
+                    continue
+                freed = _remove_tree(victim, dry_run)
+                stats.stale_incr_removed += 1
+                stats.bytes_freed += freed
+                freed_here += freed
+
+    return freed_here
+
+
+def _profile_managed_size_and_mtime(profile_dir: Path, is_central: bool) -> tuple[int, float]:
+    """Measure managed intermediate bytes and newest activity timestamp for a profile dir."""
+    if is_central:
+        return _dir_size_and_mtime(profile_dir)
+    total = 0
+    newest = 0.0
+    for sub in INTERMEDIATE_SUBDIRS:
+        sp = profile_dir / sub
+        if sp.exists():
+            sz, mt = _dir_size_and_mtime(sp)
+            total += sz
+            if mt > newest:
+                newest = mt
+    return total, newest
+
+
+def _evict_profile(entry: ProfileEntry, central_build_dir: Path, dry_run: bool) -> int:
+    """Evict a stale profile directory (or intermediate subdirs only for legacy target/)."""
+    if dry_run:
+        return entry.size_bytes
+    freed = 0
+    if entry.is_central:
+        freed += _remove_tree(entry.profile_dir, dry_run=False)
+        _prune_empty_parents(entry.profile_dir.parent, central_build_dir, dry_run=False)
+        # If the workspace build dir now holds only metadata files (.rustc_info.json, CACHEDIR.TAG), drop it too.
+        if entry.root.is_dir():
+            try:
+                remaining = {e.name for e in os.scandir(entry.root)}
+                if remaining <= {".rustc_info.json", "CACHEDIR.TAG", *LOCK_NAMES}:
+                    shutil.rmtree(entry.root, ignore_errors=True)
+                    _prune_empty_parents(entry.root.parent, central_build_dir, dry_run=False)
+            except OSError:
+                pass
+    else:
+        for sub in INTERMEDIATE_SUBDIRS:
+            sp = entry.profile_dir / sub
+            if sp.exists():
+                freed += _remove_tree(sp, dry_run=False)
+    return freed
+
+
+def compute_effective_budget(
+    home: Path,
+    high_gib: float,
+    low_gib: float,
+) -> tuple[float, float, float]:
+    """Tighten cache caps automatically if root/home disk free space is low."""
+    free_gib = shutil.disk_usage(home).free / GIB
+    eff_high = high_gib
+    eff_low = low_gib
+    if free_gib < CRIT_DISK_FREE_GIB:
+        eff_high = min(eff_high, CRIT_DISK_HIGH_GIB)
+        eff_low = min(eff_low, CRIT_DISK_LOW_GIB)
+    elif free_gib < LOW_DISK_FREE_GIB:
+        eff_high = min(eff_high, LOW_DISK_HIGH_GIB)
+        eff_low = min(eff_low, LOW_DISK_LOW_GIB)
+    return free_gib, eff_high, min(eff_low, eff_high)
+
+
+def run_gc(
+    *,
+    home: Path | None = None,
+    cargo_home: Path | None = None,
+    high_gib: float = DEFAULT_HIGH_GIB,
+    low_gib: float = DEFAULT_LOW_GIB,
+    grace_min: float = DEFAULT_GRACE_MIN,
+    keep_per_stem: int = DEFAULT_KEEP_PER_STEM,
+    keep_incr_per_crate: int = DEFAULT_KEEP_INCR_PER_CRATE,
+    max_age_days: float = DEFAULT_MAX_AGE_DAYS,
+    legacy_src_max_age_days: float = DEFAULT_LEGACY_SRC_MAX_AGE_DAYS,
+    dry_run: bool = False,
+    status_only: bool = False,
+    check_sccache: bool = True,
+    now: float | None = None,
+    proc_root: Path = Path("/proc"),
+) -> Stats:
+    home_dir = Path.home() if home is None else home
+    c_home = Path(os.environ.get("CARGO_HOME", home_dir / ".cargo")) if cargo_home is None else cargo_home
+    central_build_dir = c_home / "build"
+    moment = time.time() if now is None else now
+    grace_secs = grace_min * 60.0
+
+    stats = Stats()
+    stats.disk_free_gib, stats.effective_high_gib, stats.effective_low_gib = compute_effective_budget(
+        home_dir, high_gib, low_gib
+    )
+
+    if check_sccache and not status_only:
+        stats.sccache_refilled = recover_sccache_jobserver(dry_run=dry_run, proc_root=proc_root)
+        if stats.sccache_refilled:
+            stats.actions.append(f"refilled sccache jobserver ({stats.sccache_refilled})")
+
+    procs = scan_live_procs(proc_root)
+    # While a test runner is active, widen grace to 60 min so recently built test binaries
+    # waiting between invocations cannot be evicted from centralized build dirs.
+    if any(b"nextest" in cmd or b"cargo\x00test" in cmd for cmd in procs.cmdlines):
+        grace_secs = max(grace_secs, 3600.0)
+
+    legacy_parents = [
+        (home_dir / "src", 3, False),
+        (home_dir / ".t3" / "worktrees", 5, True),
+        (home_dir / ".cache", 5, True),
+    ]
+    roots = discover_roots(central_build_dir, legacy_parents)
+    stats.roots_scanned = len(roots)
+
+    profiles: list[ProfileEntry] = []
+    for root, is_central, is_wt_or_cache in roots:
+        live = root_in_use(root, is_central, procs)
+        for profile_dir in discover_profiles(root):
+            sz_before, mt_before = _profile_managed_size_and_mtime(profile_dir, is_central)
+            stats.bytes_before += sz_before
+            if status_only:
+                profiles.append(ProfileEntry(root, profile_dir, is_central, is_wt_or_cache, sz_before, mt_before, live))
+                continue
+
+            if live:
+                stats.profiles_skipped_busy += 1
+                profiles.append(ProfileEntry(root, profile_dir, is_central, is_wt_or_cache, sz_before, mt_before, True))
+                continue
+
+            locks = acquire_cargo_locks(profile_dir, root)
+            if locks is None:
+                stats.profiles_skipped_busy += 1
+                profiles.append(ProfileEntry(root, profile_dir, is_central, is_wt_or_cache, sz_before, mt_before, True))
+                continue
+
+            try:
+                # Phase 1: surgical stale-hash & stale-incremental pruning.
+                p1_freed = prune_profile_stale_units(
+                    profile_dir,
+                    now=moment,
+                    grace_secs=grace_secs,
+                    keep_per_stem=keep_per_stem,
+                    keep_incr_per_crate=keep_incr_per_crate,
+                    dry_run=dry_run,
+                    stats=stats,
+                )
+                sz_after_p1, _ = (
+                    (max(0, sz_before - p1_freed), mt_before)
+                    if dry_run
+                    else _profile_managed_size_and_mtime(profile_dir, is_central)
+                )
+                profiles.append(
+                    ProfileEntry(root, profile_dir, is_central, is_wt_or_cache, sz_after_p1, mt_before, False)
+                )
+            finally:
+                release_locks(locks)
+
+    if status_only:
+        stats.bytes_after = stats.bytes_before
+        return stats
+
+    # Phase 2: age-based eviction + global LRU budget enforcement (true high/low hysteresis).
+    high_bytes = int(stats.effective_high_gib * GIB)
+    low_bytes = int(stats.effective_low_gib * GIB)
+    total_managed = sum(p.size_bytes for p in profiles)
+    trimming_to_low = total_managed > high_bytes
+
+    evictable = [p for p in profiles if not p.locked_or_live and p.size_bytes > 0 and p.last_used < (moment - grace_secs)]
+    evictable.sort(key=lambda p: p.last_used)
+
+    for entry in evictable:
+        age_limit_days = max_age_days if (entry.is_central or entry.is_worktree_or_cache) else legacy_src_max_age_days
+        expired = entry.last_used < (moment - age_limit_days * 86400.0)
+        if not expired:
+            if not trimming_to_low or total_managed <= low_bytes:
+                continue
+
+        # Re-check locks right before profile eviction.
+        locks = acquire_cargo_locks(entry.profile_dir, entry.root)
+        if locks is None:
+            stats.profiles_skipped_busy += 1
+            continue
+        try:
+            freed = _evict_profile(entry, central_build_dir, dry_run)
+            if freed > 0 or (not dry_run and not entry.profile_dir.exists()):
+                stats.profiles_evicted += 1
+                stats.bytes_freed += freed
+                total_managed = max(0, total_managed - freed)
+                if total_managed <= low_bytes:
+                    trimming_to_low = False
+                reason = "age" if expired else "cap"
+                stats.actions.append(f"evict({reason}) {entry.profile_dir} ({freed / GIB:.2f} GiB)")
+        finally:
+            release_locks(locks)
+
+    stats.bytes_after = total_managed
+    return stats
+
+
+def _acquire_instance_lock(state_dir: Path) -> int | None:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / "rust-cache-gc.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Bounded, lock-safe Rust build cache garbage collector.")
+    parser.add_argument("--dry-run", action="store_true", help="Report what would be pruned without deleting.")
+    parser.add_argument("--status", action="store_true", help="Measure current Rust build cache usage and exit.")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary.")
+    parser.add_argument("--high-gib", type=float, default=float(os.environ.get("RUST_CACHE_GC_HIGH_GIB", DEFAULT_HIGH_GIB)))
+    parser.add_argument("--low-gib", type=float, default=float(os.environ.get("RUST_CACHE_GC_LOW_GIB", DEFAULT_LOW_GIB)))
+    parser.add_argument("--grace-min", type=float, default=DEFAULT_GRACE_MIN)
+    parser.add_argument("--keep-per-stem", type=int, default=DEFAULT_KEEP_PER_STEM)
+    parser.add_argument("--keep-incr", type=int, default=DEFAULT_KEEP_INCR_PER_CRATE)
+    parser.add_argument("--max-age-days", type=float, default=DEFAULT_MAX_AGE_DAYS)
+    parser.add_argument("--no-sccache-check", action="store_true")
+    args = parser.parse_args(argv)
+
+    state_dir = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    lock_fd: int | None = None
+    if not args.status:
+        lock_fd = _acquire_instance_lock(state_dir)
+        if lock_fd is None:
+            if args.json:
+                print(json.dumps({"skipped": "already-running"}))
+            return 0
+
+    try:
+        stats = run_gc(
+            high_gib=args.high_gib,
+            low_gib=args.low_gib,
+            grace_min=args.grace_min,
+            keep_per_stem=args.keep_per_stem,
+            keep_incr_per_crate=args.keep_incr,
+            max_age_days=args.max_age_days,
+            dry_run=args.dry_run,
+            status_only=args.status,
+            check_sccache=not args.no_sccache_check,
+        )
+    finally:
+        if lock_fd is not None:
+            release_locks([lock_fd])
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "dry_run": args.dry_run,
+                    "status_only": args.status,
+                    "disk_free_gib": round(stats.disk_free_gib, 2),
+                    "effective_high_gib": round(stats.effective_high_gib, 2),
+                    "effective_low_gib": round(stats.effective_low_gib, 2),
+                    "roots_scanned": stats.roots_scanned,
+                    "profiles_skipped_busy": stats.profiles_skipped_busy,
+                    "bytes_before_gib": round(stats.bytes_before / GIB, 2),
+                    "bytes_after_gib": round(stats.bytes_after / GIB, 2),
+                    "bytes_freed_gib": round(stats.bytes_freed / GIB, 2),
+                    "stale_units_removed": stats.stale_units_removed,
+                    "stale_incr_removed": stats.stale_incr_removed,
+                    "profiles_evicted": stats.profiles_evicted,
+                    "sccache_refilled": stats.sccache_refilled,
+                    "actions": stats.actions[:40],
+                },
+                indent=2,
+            )
+        )
+    else:
+        verb = "status" if args.status else ("dry-run" if args.dry_run else "cleaned")
+        print(
+            f"rust-cache-gc ({verb}): {stats.bytes_before / GIB:.2f} -> {stats.bytes_after / GIB:.2f} GiB "
+            f"(freed {stats.bytes_freed / GIB:.2f} GiB; units={stats.stale_units_removed}, "
+            f"incr={stats.stale_incr_removed}, profiles={stats.profiles_evicted}, "
+            f"busy_skipped={stats.profiles_skipped_busy}, cap={stats.effective_high_gib:.0f}/{stats.effective_low_gib:.0f} GiB, "
+            f"disk_free={stats.disk_free_gib:.0f} GiB)"
+        )
+        for line in stats.actions[:20]:
+            print(f"  {line}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

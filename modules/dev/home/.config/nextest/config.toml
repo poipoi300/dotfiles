@@ -1,0 +1,10 @@
+# Per-user cargo-nextest defaults: enable strictly bounded run recording so any test failure
+# can be re-checked instantaneously with `cargo nextest run -R latest`.
+[experimental]
+record = true
+
+[record]
+enabled = true
+max-records = 20
+max-total-size = "256MB"
+max-age = "7d"

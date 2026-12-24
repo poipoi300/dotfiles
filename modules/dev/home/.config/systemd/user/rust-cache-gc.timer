@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Rust build cache pruning and sccache health check
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

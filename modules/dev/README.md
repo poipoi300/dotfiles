@@ -5,7 +5,14 @@ Python environments are per project: uv, or pixi when conda packages are needed 
 `~/.config/uv/.python-version` pins 3.15 as the default; install it once per machine with
 `uv python install 3.15`. No other system Python packages beyond what other packages pull in.
 
-Rust comes from rustup (`rustup default stable`).
+Rust comes from rustup (`rustup default stable`). `home/.cargo/config.toml` wires up
+`sccache` (for Rust, `cc-rs`, and CMake native builds), `mold`, and Cargo's centralized
+per-workspace `build-dir` (`{cargo-cache-home}/build/{workspace-path-hash}`). `sccache.service`
+runs the cache server in a clean cgroup (`40 GiB` disk cap in `home/.config/sccache/config`),
+`rust-cache-gc.timer` prunes superseded build hashes/incremental sessions and enforces a
+global LRU cap (`35/25 GiB`, tightening under low disk space) while also recovering wedged
+`sccache` jobserver slots, and `home/.config/nextest/config.toml` enables bounded run
+recording (`256 MiB`) for fast `-R latest` failure reruns.
 
 The `cargo recast` launcher runs a local release of
 [Cargo Recast](https://github.com/poipoi300/cargo-recast) for live edits.

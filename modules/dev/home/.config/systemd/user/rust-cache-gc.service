@@ -1,0 +1,9 @@
+[Unit]
+Description=Keep Rust build caches bounded and recover wedged sccache jobserver slots
+
+[Service]
+Type=oneshot
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=512M
+ExecStart=/usr/bin/python3 -I -B %h/.local/bin/rust-cache-gc

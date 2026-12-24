@@ -1,6 +1,20 @@
 # Machine-wide: a repo-level wrapper would break builds for contributors without sccache.
 [build]
 rustc-wrapper = "sccache"
+# Keep heavy intermediate artifacts (build/, incremental/) centralized and isolated per checkout
+# while leaving final executables in each workspace's target/. Because this lives in config.toml
+# rather than CARGO_TARGET_DIR/CARGO_BUILD_BUILD_DIR env vars, sccache keys stay shared across
+# worktrees and repositories, and rust-cache-gc bounds total build disk usage automatically.
+build-dir = "{cargo-cache-home}/build/{workspace-path-hash}"
+
+[cache]
+auto-clean-frequency = "1 day"
+
+[env]
+# Cache CMake-based native -sys crates (e.g. shaderc-sys, libgit2-sys) across worktrees without
+# affecting Rust sccache keys. cc-rs >= 1.x already picks up RUSTC_WRAPPER automatically.
+CMAKE_C_COMPILER_LAUNCHER = "sccache"
+CMAKE_CXX_COMPILER_LAUNCHER = "sccache"
 
 # Native Linux only: wasm32, Apple and Android cross-targets keep their own linkers.
 # mold replaces rustc's default rust-lld; unpacked debug info skips the debuginfo link step.
