@@ -591,7 +591,7 @@ class ProviderHomeTests(unittest.TestCase):
         )
         after_fail_bytes = state_path.read_bytes()
         after_fail_state = json.loads(after_fail_bytes)
-        self.assertEqual(list(after_fail_state), ["version", "claude", "codex", "claudePlugins", "antigravity"])
+        self.assertEqual(list(after_fail_state), ["version", "claude", "codex", "claudePlugins", "antigravity", "antigravitySkills"])
         self.assertEqual(after_fail_state["claude"], {})
         self.assertNotEqual(after_fail_state["antigravity"], state["antigravity"])
 
@@ -615,7 +615,7 @@ class ProviderHomeTests(unittest.TestCase):
         )
         self.assertEqual(
             list(json.loads(state_path.read_text())),
-            ["version", "claude", "codex", "claudePlugins", "antigravity"],
+            ["version", "claude", "codex", "claudePlugins", "antigravity", "antigravitySkills"],
         )
         self.assertEqual(sync.prepare(self.home, self.registry)[0], [])
 
@@ -629,7 +629,7 @@ class ProviderHomeTests(unittest.TestCase):
         before_removal_bytes = state_path.read_bytes()
         self.assertEqual(
             list(json.loads(before_removal_bytes)),
-            ["version", "claude", "codex", "claudePlugins", "claudeSkillOverrides", "codexDisabledSkills", "antigravity"],
+            ["version", "claude", "codex", "claudePlugins", "claudeSkillOverrides", "codexDisabledSkills", "antigravity", "antigravitySkills"],
         )
         (skill / "SKILL.md").unlink()
 
@@ -680,7 +680,7 @@ class ProviderHomeTests(unittest.TestCase):
         mixed_bytes = state_path.read_bytes()
         self.assertEqual(
             list(json.loads(mixed_bytes)),
-            ["version", "claude", "codex", "claudePlugins", "claudeSkillOverrides", "antigravity"],
+            ["version", "claude", "codex", "claudePlugins", "claudeSkillOverrides", "antigravity", "antigravitySkills"],
         )
         self.assertEqual(sync.prepare(self.home, self.registry, {"claude": mixed_problems["claude"]})[0], [])
         mixed_state_writes: list[bytes] = []
@@ -699,7 +699,7 @@ class ProviderHomeTests(unittest.TestCase):
         sync.apply(self.home, self.registry)
         self.assertEqual(
             list(json.loads(state_path.read_text())),
-            ["version", "claude", "codex", "claudePlugins", "antigravity"],
+            ["version", "claude", "codex", "claudePlugins", "antigravity", "antigravitySkills"],
         )
         self.assertEqual(sync.prepare(self.home, self.registry)[0], [])
 
@@ -784,9 +784,10 @@ class ProviderHomeTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"tomlkit": None}), self.assertRaisesRegex(sync.SyncError, "python-tomlkit"):
             sync.prepare(self.home, self.registry)
 
-    def test_antigravity_skill_links_are_retired_because_it_scans_shared_skills(self):
-        # Antigravity scans ~/.agents/skills itself, and since 1.5.30 it denies read_file through
-        # links in its config/skills folder, so the links made there are removed, not created.
+    def test_antigravity_skills_use_manifest_and_cli_links_while_retiring_config_skills(self):
+        # Antigravity 1.5.30 denies read_file through ~/.gemini/config/skills and does not scan
+        # ~/.agents/skills globally: sync.py retires config/skills links, writes skills.json to
+        # load ~/.agents/skills cleanly, and links into ~/.gemini/antigravity-cli/skills for T3.
         self.enable("antigravity")
         source = self.home / ".agents/skills/example"
         source.mkdir(parents=True)
@@ -804,7 +805,13 @@ class ProviderHomeTests(unittest.TestCase):
         foreign.symlink_to(self.home / "elsewhere")
         alias = skills / "my-alias"  # a user's own name for a shared skill, not a link sync.py made
         alias.symlink_to(source)
-        self.assertNotIn("antigravity", sync.skill_link_roots(self.home))
+        # Existing user entries in skills.json are preserved alongside the managed shared entry.
+        manifest_path = self.home / sync.ANTIGRAVITY_SKILLS_MANIFEST
+        manifest_path.write_text(json.dumps({"entries": [{"path": "~/custom-skills"}]}))
+        self.assertEqual(
+            sync.skill_link_roots(self.home)["antigravity"],
+            self.home / ".gemini/antigravity-cli/skills",
+        )
         sync.apply(self.home, self.registry)
         self.assertFalse(os.path.lexists(retired))
         self.assertFalse(os.path.lexists(dangling))
@@ -812,6 +819,11 @@ class ProviderHomeTests(unittest.TestCase):
         self.assertTrue(foreign.is_symlink())
         self.assertTrue(alias.is_symlink())
         self.assertTrue((self.home / ".claude/skills/example").samefile(source))
+        self.assertTrue((self.home / ".gemini/antigravity-cli/skills/example").samefile(source))
+        self.assertEqual(
+            json.loads(manifest_path.read_text()),
+            {"entries": [{"path": "~/custom-skills"}, {"path": "~/.agents/skills"}]},
+        )
         manifest = json.loads(sorted((self.home / ".agents/backups").glob("*/manifest.json"))[-1].read_text())
         self.assertEqual({entry["path"] for entry in manifest["removedLinks"]}, {str(retired), str(dangling)})
         self.assertEqual(sync.apply(self.home, self.registry), [])
@@ -1575,6 +1587,7 @@ class LaunchTests(unittest.TestCase):
         (src / "AGENTS.md").write_text("# rules\n")
         (src / "hooks.json").write_text('{"agents-common": {}}')
         (src / "mcp_config.json").write_text('{"mcpServers": {"a": {"command": "x"}}}')
+        (src / "skills.json").write_text('{"entries": [{"path": "~/.agents/skills"}]}')
 
         profile = self.home / "t3-profile"
         (profile / "config/agents").mkdir(parents=True)  # empty placeholder dir
@@ -1582,7 +1595,7 @@ class LaunchTests(unittest.TestCase):
         (profile / "config/config.json").write_text('{"keep": true}')
 
         self.launch.link_antigravity_profile(self.home, profile)
-        for name in ("AGENTS.md", "hooks.json", "mcp_config.json", "agents"):
+        for name in ("AGENTS.md", "hooks.json", "mcp_config.json", "skills.json", "agents"):
             dest = profile / "config" / name
             self.assertTrue(dest.is_symlink(), name)
             self.assertEqual(os.path.realpath(dest), os.path.realpath(src / name))

@@ -13,11 +13,13 @@ deployed as `~/.agents` and ported from the Windows setup.
 | Tests | `home/.agents/tests/`, `home/.agents/hooks/tests/` |
 | RTK (github.com/rtk-ai/rtk) and the Impeccable engine, pinned and checksummed | `pkg/rtk/`, `pkg/impeccable-engine/` |
 
-Skills sync to Claude (`~/.claude/skills`) and Codex (`~/.codex/skills`) through
-`skill_link_roots` in `sync.py`; Antigravity and Grok read `~/.agents/skills` themselves.
+Skills sync to Claude (`~/.claude/skills`), Codex (`~/.codex/skills`), and Antigravity's
+T3 picker root (`~/.gemini/antigravity-cli/skills`) through `skill_link_roots` in `sync.py`;
+Grok reads `~/.agents/skills` itself, and Antigravity loads `~/.agents/skills` via
+`~/.gemini/config/skills.json` (linked into T3 `--gemini-dir` profiles by `launch.py`).
 Antigravity 1.5.30 refuses to read skills through links in `~/.gemini/config/skills`, so
-`sync.py` removes the links it used to make there (`retired_skill_link_roots`). Keep this list
-updated when adding or removing providers.
+`sync.py` removes links there (`retired_skill_link_roots`). Keep this list updated when adding
+or removing providers.
 
 Not in this module, on purpose: `settings.json` for Claude and `config.toml`/`hooks.json` for
 Codex (they hold local state), the MCP registry `mcp.json` (see `mcp.example.json`), usage
@@ -72,14 +74,14 @@ OpenCode gets `~/.config/opencode/AGENTS.md` (linked to the shared `AGENTS.md`) 
 OpenCode session via `experimental.chat.system.transform`).
 
 T3 Code launches `agy acp --gemini-dir <profile>` with a private profile where T3 links only
-`skills`; `bin/agy` (`launch.py`) links `~/.gemini/config/{AGENTS.md,hooks.json,mcp_config.json,agents}`
+`skills`; `bin/agy` (`launch.py`) links `~/.gemini/config/{AGENTS.md,hooks.json,mcp_config.json,skills.json,agents}`
 into `<profile>/config/` on every start (replacing only empty placeholders and never touching auth
 state, `config.json`, `projects/`, or `skills`).
 
 | | Antigravity CLI | Standalone Grok CLI |
 |---|---|---|
 | Instructions | `~/.gemini/config/AGENTS.md` (global rule, linked into T3 `--gemini-dir` profiles) | `~/.grok/rules/AGENTS.md` (global rule) |
-| Skills | scans `~/.agents/skills` itself; `~/.gemini/config/skills/` (also linked into T3 profiles) holds no shared-skill links, because reads through them are denied | scans `~/.agents/skills` itself |
+| Skills | `~/.gemini/config/skills.json` points Antigravity at `~/.agents/skills` (linked into T3 profiles); `~/.gemini/antigravity-cli/skills/` holds links for T3's `/skill` picker; `~/.gemini/config/skills/` stays clear because reads through it are denied | scans `~/.agents/skills` itself |
 | MCP servers | owned entries in `~/.gemini/config/mcp_config.json` (linked into T3 profiles) | owned `[mcp_servers.<name>]` tables in `~/.grok/config.toml` |
 | Roles | `~/.gemini/config/agents/*.md`: subagents, Claude tool grants mapped to native tools | `~/.grok/agents/*.md`, which win over the same names in `~/.claude/agents` |
 | Hooks | named entry `agents-common` in `~/.gemini/config/hooks.json` | whole file `~/.grok/hooks/agents.json` |

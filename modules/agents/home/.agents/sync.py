@@ -34,6 +34,8 @@ PROVIDERS = ("claude", "codex", "antigravity", "grok")
 # Provider homes; Antigravity and Grok are managed only once their CLI has created its folder.
 PROVIDER_HOMES = {"antigravity": ".gemini", "grok": ".grok"}
 ANTIGRAVITY_MCP = Path(".gemini/config/mcp_config.json")
+ANTIGRAVITY_SKILLS_MANIFEST = Path(".gemini/config/skills.json")
+ANTIGRAVITY_SHARED_SKILLS_ENTRY = {"path": "~/.agents/skills"}
 GROK_CONFIG = Path(".grok/config.toml")
 # Grok's Claude compatibility scan reads the home and project Claude files. Two home-level parts
 # are turned off because the native files replace them: the ~/.claude.json MCP entries (the cell
@@ -574,17 +576,22 @@ def skill_link_roots(home: Path) -> dict[str, Path]:
     Grok scans ~/.agents/skills itself (including per-file symlinks). Codex also scans
     ~/.agents/skills, but ignores symlinked SKILL.md files (such as arcus's per-file
     links), so those are linked as directory symlinks into ~/.codex/skills pointing at
-    the real skill directory where SKILL.md is a regular file. Antigravity scans ~/.agents/skills
-    itself; see retired_skill_link_roots."""
-    return {"claude": home / ".claude/skills", "codex": home / ".codex/skills"}
+    the real skill directory where SKILL.md is a regular file. Antigravity 1.5.30 does
+    not scan ~/.agents/skills globally: it loads shared skills via ~/.gemini/config/skills.json
+    (outside the protected config/skills folder, which stays in retired_skill_link_roots),
+    while ~/.gemini/antigravity-cli/skills holds links for T3 Code's /skill picker."""
+    roots = {"claude": home / ".claude/skills", "codex": home / ".codex/skills"}
+    if provider_enabled(home, "antigravity"):
+        roots["antigravity"] = home / ".gemini/antigravity-cli/skills"
+    return roots
 
 
 def retired_skill_link_roots(home: Path) -> dict[str, Path]:
     """Folders shared skills used to be linked into; links there to shared skills are removed.
 
     Antigravity 1.5.30 denies read_file through links in its config/skills folder ("Matches
-    hardcoded system protection boundary rule"), so every skill it listed from there was unreadable.
-    It reads the same skills through ~/.agents/skills, which it scans by default."""
+    hardcoded system protection boundary rule"), and config/skills outranks skills.json, so
+    links there must stay removed while skills.json points Antigravity at ~/.agents/skills."""
     return {"antigravity": home / ".gemini/config/skills"} if provider_enabled(home, "antigravity") else {}
 
 
@@ -705,6 +712,7 @@ STATE_SECTIONS = (
     ("claudeSkillOverrides", "claude", False),
     ("codexDisabledSkills", "codex", False),
     ("antigravity", "antigravity", False),
+    ("antigravitySkills", "antigravity", False),
     ("grok", "grok", False),
     ("grokClaudeCompat", "grok", False),
     ("grokSkillsIgnore", "grok", False),
@@ -917,7 +925,30 @@ def prepare(home: Path, registry_path: Path, problems: dict | None = None) -> tu
         if merged != current:
             config["mcpServers"] = merged
             stage(antigravity_path, json_bytes(config))
-        return {"antigravity": fingerprints(desired)}
+
+        skills_manifest_path = home / ANTIGRAVITY_SKILLS_MANIFEST
+        manifest = read_json(skills_manifest_path)
+        entries = manifest.get("entries", [])
+        if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+            raise SyncError("Antigravity skills.json entries must be a list of objects")
+        shared_path = ANTIGRAVITY_SHARED_SKILLS_ENTRY["path"]
+        matching = [item for item in entries if item.get("path") == shared_path]
+        if len(matching) > 1:
+            raise SyncError(f"Duplicate Antigravity skills.json entry for {shared_path}")
+        current_skills = {shared_path: matching[0]} if matching else {}
+        prior_skills = dict(state.get("antigravitySkills", {}))
+        if shared_path not in prior_skills and current_skills.get(shared_path) == ANTIGRAVITY_SHARED_SKILLS_ENTRY:
+            prior_skills[shared_path] = fingerprint(ANTIGRAVITY_SHARED_SKILLS_ENTRY)
+        desired_skills = {shared_path: ANTIGRAVITY_SHARED_SKILLS_ENTRY}
+        reconcile(current_skills, desired_skills, prior_skills, "Antigravity skills.json")
+        if not matching:
+            manifest["entries"] = [*entries, dict(ANTIGRAVITY_SHARED_SKILLS_ENTRY)]
+            stage(skills_manifest_path, json_bytes(manifest))
+
+        return {
+            "antigravity": fingerprints(desired),
+            "antigravitySkills": fingerprints(desired_skills),
+        }
 
     def grok(stage) -> dict:
         grok_path = home / GROK_CONFIG

@@ -33,6 +33,7 @@ ANTIGRAVITY_PROFILE_ITEMS = (
     ("AGENTS.md", False),
     ("hooks.json", False),
     ("mcp_config.json", False),
+    ("skills.json", False),
     ("agents", True),
 )
 
