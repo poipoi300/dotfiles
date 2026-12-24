@@ -71,6 +71,7 @@ class TmpGuardTests(unittest.TestCase):
         }
         for provider, payload in payloads.items():
             with self.subTest(provider=provider), patch.object(tmp_guard, "check") as check, \
+                    patch.object(native.rust_cache_guard, "check"), \
                     patch.object(native.model_guard, "guard", return_value=None), \
                     patch.object(native.vcs_guard, "guard", return_value=None), \
                     patch.object(native, "budget", None):

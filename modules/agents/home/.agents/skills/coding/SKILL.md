@@ -18,7 +18,7 @@ user owns follow `AGENTS.md` "Fixing what you find broken"):
 - Hardcoded paths or magic numbers that should be config parameters.
 
 For Rust app edits, check for a live session first with the
-[Rust edit loop](../project-setup/SKILL.md#rust-edit-loop). A project-specific
+[Rust edit loop](../project-setup/references/rust.md#rust-edit-loop). A project-specific
 live runner takes precedence.
 
 ## Goal-driven execution

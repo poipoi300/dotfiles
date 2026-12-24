@@ -794,8 +794,8 @@ class AntigravityTests(unittest.TestCase):
             # Subprocess CLI emits empty stdout on PostToolUse and clean Stop (isolated root copy).
             stage = root / "stage"
             (stage / "hooks").mkdir(parents=True)
-            for name in ("native.py", "behavior.py", "model_guard.py", "tmp_guard.py", "vcs_guard.py", "fix_route.py",
-                     "t3_folders.py"):
+            for name in ("native.py", "behavior.py", "model_guard.py", "rust_cache_guard.py", "tmp_guard.py",
+                     "vcs_guard.py", "fix_route.py", "t3_folders.py"):
                 shutil.copy2(ROOT / "hooks" / name, stage / "hooks" / name)
             cli_env = {**os.environ, "HOME": td, "IMPECCABLE_BIN": str(behavior.impeccable_engine(ROOT / "skills/impeccable"))}
             for cli_payload in (

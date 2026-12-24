@@ -189,6 +189,9 @@ class InstalledContentTests(unittest.TestCase):
                  SKILLS / "batch-loop/SKILL.md",
                  SKILLS / "pr-loop/SKILL.md", SKILLS / "issue-loop/SKILL.md",
                  SKILLS / "poi-mode/SKILL.md",
+                 SKILLS / "coding/SKILL.md",
+                 SKILLS / "project-setup/SKILL.md",
+                 *list((SKILLS / "project-setup/references").glob("*.md")),
                  SKILLS / "blender-modeling/APP.md",
                  *list((SKILLS / "blender-modeling/references").glob("*.md"))]
         for path in files:

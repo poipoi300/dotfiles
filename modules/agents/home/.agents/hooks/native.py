@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT / "usage"))
 
 import behavior
 import model_guard
+import rust_cache_guard
 import tmp_guard
 import vcs_guard
 
@@ -752,8 +753,9 @@ def dispatch_antigravity(payload: dict) -> dict:
 
 def dispatch(provider: str, payload: dict) -> dict:
     if (payload.get("hook_event_name") or payload.get("hookEventName")) == "PreToolUse":
-        # Before the shell call runs: a full /tmp breaks every harness's tool output.
+        # Before the shell call runs: a full /tmp or home disk breaks every harness.
         tmp_guard.check(ROOT / "hooks" / "state")
+        rust_cache_guard.check(ROOT / "hooks" / "state")
     if provider == "grok":
         return dispatch_grok(payload)
     if provider == "antigravity":

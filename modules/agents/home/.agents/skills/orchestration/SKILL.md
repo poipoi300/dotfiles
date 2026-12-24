@@ -21,7 +21,7 @@ Helper scripts live in `S = ~/.agents/skills/orchestration/scripts`.
 
 ## 1. Decompose, size, and sequence before spawning
 
-- For live Rust apps, follow the [Rust edit loop](../project-setup/SKILL.md#rust-edit-loop).
+- For live Rust apps, follow the [Rust edit loop](../project-setup/references/rust.md#rust-edit-loop).
   One thread owns the default-branch session and takes the user's bug reports.
   Give each builder a worktree on that machine, a feature and a verification
   target. Route each issue to its builder with the active revision, steps,
