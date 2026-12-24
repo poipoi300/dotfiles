@@ -43,6 +43,28 @@ independently; weak ones ("make it work") invite unnecessary clarification.
   if work has drifted into private experiments, proxy-metric perfectionism, or
   secondary tooling.
 
+## Test receipts
+
+A native PreToolUse/PostToolUse hook caches passing allowlisted read-only test
+and check commands per repository under
+`~/.agents/hooks/state/test-receipts/<repo-id>/` and appends summaries to
+`~/.agents/hooks/state/test-receipts/<repo-id>.jsonl`. The deny message names
+the exact log file, or you can grep `~/.agents/hooks/state/test-receipts/*.jsonl`
+by commit prefix or command. Linked worktrees on the same clean tree share
+receipts. The hook blocks redundant exact-match reruns on an unmodified tree.
+Other commands, and canonical commands over 240 characters, run normally.
+
+Receipts expire after 24 hours by default. Set `AGENTS_TEST_RECEIPT_TTL` in the
+environment or inline to change the lifetime in seconds. Setting it to `0`
+bypasses blocking and pass recording, while failing runs still invalidate stale
+receipts.
+
+Cite the builder's proof, the deny message, or the matching receipt line
+instead of re-running passing suites on an unchanged tree. Prefix
+`AGENTS_FORCE_RERUN=1` only to check flakiness or an external input outside
+git's fingerprint (such as a gitignored file, live service, toolchain change,
+or unhashed env var).
+
 ## Style
 - Functional and component-based; highly reactive where the platform supports it (Vue reactivity, Convex live queries, React state derived not duplicated).
 - **No explicit state machines:** avoid hand-rolled state enums, synced status fields, and transition tables—they have better alternatives and invite drift and edge-case guards. Express sequencing with plain control flow and derive current state from the real underlying source of truth (git, database facts, live process handles).

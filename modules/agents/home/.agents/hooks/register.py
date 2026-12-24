@@ -108,19 +108,19 @@ def handlers(home: Path, provider: str) -> dict:
                                             *(app_router.ANTIGRAVITY_BROWSER_TOOL_MAP.keys() if app_router is not None else ()),
                                             *vcs_guard.ANTIGRAVITY_PR_TOOLS)],
                 "PostToolUse": [{"matcher": tool, "hooks": [dict(handler)]}
-                                for tool in ("edit_file", "write_file")],
+                                for tool in ("edit_file", "write_file", "run_command")],
                 "SessionStart": [{**handler, "timeout": 20}],
                 "PreInvocation": [{**handler, "timeout": 20}],
                 "Stop": [{**handler, "timeout": 30}]}
     result = {}
     events = [
         ("SessionStart", None, 20),
+        *([] if app_router is None else [("UserPromptSubmit", None, 5)]),
         ("PostToolUse", "^(Edit|Write|apply_patch)$", 5),
         ("PostToolUse", "^Bash$", 5),
+        *([] if provider != "claude" else [("PostToolUseFailure", "^Bash$", 5)]),
         ("Stop", None, 30),
     ]
-    if app_router is not None:
-        events.insert(1, ("UserPromptSubmit", None, 5))
     for event, matcher, timeout in events:
         group = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
         if matcher:

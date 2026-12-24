@@ -7,6 +7,22 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+CORE_HOOK_FILES = (
+    "_private_fs.py",
+    "_receipt_cmd.py",
+    "_receipt_fp.py",
+    "_receipt_store.py",
+    "native.py",
+    "behavior.py",
+    "model_guard.py",
+    "receipt_guard.py",
+    "rust_cache_guard.py",
+    "tmp_guard.py",
+    "vcs_guard.py",
+    "fix_route.py",
+    "t3_folders.py",
+)
+
 
 def isolate_hook_module(native_mod, prefix: str) -> Path:
     """Keep hook tests off live usage/routing modules and real ~/.agents/hooks/state."""

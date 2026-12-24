@@ -34,6 +34,72 @@ import rust_cache_guard
 import tmp_guard
 import vcs_guard
 
+# Copies of receipt_guard.RESPONSE_KEYS / ERROR_KEYS and _receipt_cmd runner heads (parity verified by tests)
+# so ordinary non-test Bash hooks avoid importing receipt_guard.
+_RECEIPT_RESPONSE_KEYS = ("tool_response", "toolResponse", "tool_result", "toolResult", "result", "response", "output")
+_RECEIPT_ERROR_KEYS = ("error", "is_error", "isError")
+_RECEIPT_RUNNER_TOKENS = frozenset({
+    "pytest", "unittest", "cargo", "ruff", "mypy", "pyright", "basedpyright",
+    "ty", "bun", "vitest", "jest", "tsc", "vue-tsc", "biome", "go", "zig",
+})
+_QUOTE_STRIP_TABLE = str.maketrans("", "", "'\"\\")
+
+
+def _maybe_receipt_command(payload: dict) -> bool:
+    tool_input = payload.get("tool_input")
+    cmd = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(cmd, str) or not cmd:
+        return False
+    # Strip quotes/backslashes so quoted or escaped runner names still match without triggering on ordinary quoted commands.
+    return any(tok in _RECEIPT_RUNNER_TOKENS for tok in cmd.translate(_QUOTE_STRIP_TABLE).split())
+
+
+def _pending_key_for_payload(payload: dict) -> str | None:
+    """Compute the `.pending/<key>.json` filename hash matching `_receipt_store.pending_key` without importing it."""
+    raw_id = payload.get("tool_use_id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        return None
+    session_id = (_first_non_empty_str(payload, "session_id", "sessionId") or "").strip()
+    try:
+        h = hashlib.sha256()
+        for part in ("pending-v2", session_id, raw_id.strip()):
+            h.update(part.encode("utf-8", errors="strict"))
+            h.update(b"\0")
+        return h.hexdigest()[:32]
+    except UnicodeEncodeError:
+        return None
+
+
+def _has_pending_receipt(payload: dict) -> bool:
+    key = _pending_key_for_payload(payload)
+    if key is None:
+        return False
+    return (ROOT / "hooks" / "state" / "test-receipts" / ".pending" / f"{key}.json").is_file()
+
+
+def _receipt_guard_pre(payload: dict) -> str | None:
+    if payload.get("tool_name") != "Bash" or not _maybe_receipt_command(payload):
+        return None
+    # Lazy import keeps non-test Bash hooks free of receipt_guard startup cost; fail open if unlinked/broken.
+    try:
+        import receipt_guard
+        return receipt_guard.guard(payload, ROOT / "hooks" / "state")
+    except Exception:
+        return None
+
+
+def _receipt_guard_post(payload: dict, provider: str) -> None:
+    if payload.get("tool_name") != "Bash":
+        return
+    if not _maybe_receipt_command(payload) and not _has_pending_receipt(payload):
+        return
+    # Lazy import keeps non-test Bash hooks free of receipt_guard startup cost; fail open if unlinked/broken.
+    try:
+        import receipt_guard
+        receipt_guard.record(payload, ROOT / "hooks" / "state", provider=provider)
+    except Exception:
+        return
+
 try:
     import app_router
 except Exception:
@@ -149,6 +215,9 @@ def canonical(provider: str, payload: dict) -> dict:
         session = _first_non_empty_str(payload, "session_id", "sessionId")
         if session:
             shaped["session_id"] = session
+        tool_use_id = _first_non_empty_str(payload, "tool_use_id", "toolUseId")
+        if tool_use_id:
+            shaped["tool_use_id"] = tool_use_id
         raw_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else (
             payload.get("toolInput") if isinstance(payload.get("toolInput"), dict) else None
         )
@@ -188,10 +257,14 @@ def canonical(provider: str, payload: dict) -> dict:
               "workspacePaths": workspace_paths,
               "session_id": payload.get("conversationId"), "model_name": payload.get("modelName"),
               "transcript_path": payload.get("transcriptPath"),
+              "step_idx": payload.get("stepIdx"),
               "tool_use_id": call.get("id"),
               "last_user_input": payload.get("lastUserInput")}
     if tool == "Bash":
-        result.update(tool_name=tool, tool_input={"command": arguments.get("CommandLine")},
+        bash_input: dict[str, object] = {"command": arguments.get("CommandLine")}
+        if arguments.get("IsDaemon"):
+            bash_input["run_in_background"] = True
+        result.update(tool_name=tool, tool_input=bash_input,
                       cwd=shell_directory(cwd, arguments.get("Cwd")))
     elif tool in ("Edit", "Write"):
         copied = dict(arguments)
@@ -203,6 +276,9 @@ def canonical(provider: str, payload: dict) -> dict:
         result.update(tool_name=tool, tool_input=dict(arguments))
     if event == "Stop":
         result["stop_hook_active"] = payload.get("continuationActive") is True
+    for resp_key in (*_RECEIPT_RESPONSE_KEYS, *_RECEIPT_ERROR_KEYS):
+        if resp_key in payload:
+            result[resp_key] = payload[resp_key]
     return result
 
 
@@ -656,6 +732,9 @@ def dispatch_grok(payload: dict) -> dict:
         rbw_denied = _safe_rbw_guard(shaped)
         if rbw_denied:
             return _deny_reply("grok", rbw_denied)
+        receipt_denied = _receipt_guard_pre(shaped)
+        if receipt_denied:
+            return _deny_reply("grok", receipt_denied)
         # Rewrite only an input Grok reports as whole.
         result = behavior.rewrite_shell(shaped) if payload.get("toolInputTruncated") is False else {}
         context = _grok_session_usage(payload)
@@ -667,9 +746,10 @@ def dispatch_grok(payload: dict) -> dict:
         return result
     if event == "PostToolUse":
         if shaped.get("tool_name") == "Bash":
+            _receipt_guard_post(shaped, "grok")
             return vcs_guard.remind(shaped) or {}
         if shaped.get("tool_name") in ("Edit", "Write", "apply_patch"):
-            if payload.get("error") or payload.get("isError") or payload.get("is_error"):
+            if any(payload.get(k) for k in _RECEIPT_ERROR_KEYS):
                 return {}
             return _run_design_hook("grok", shaped)
         return {}
@@ -703,11 +783,17 @@ def dispatch_antigravity(payload: dict) -> dict:
         rbw_denied = _safe_rbw_guard(shaped)
         if rbw_denied:
             return _deny_reply("antigravity", rbw_denied)
+        receipt_denied = _receipt_guard_pre(shaped)
+        if receipt_denied:
+            return _deny_reply("antigravity", receipt_denied)
         routed = _safe_route_tool("antigravity", shaped)
         if routed is not None and routed.should_deny and routed.context:
             return _deny_reply("antigravity", routed.context)
         return {}
     if event == "PostToolUse":
+        if shaped.get("tool_name") == "Bash":
+            _receipt_guard_post(shaped, "antigravity")
+            return {}
         if shaped.get("tool_name") in ("Edit", "Write") and not payload.get("error"):
             output = _run_design_hook("antigravity", shaped)
             context = _extract_design_context(output)
@@ -802,6 +888,9 @@ def dispatch(provider: str, payload: dict) -> dict:
         rbw_denied = _safe_rbw_guard(payload)
         if rbw_denied:
             return _deny_reply(provider, rbw_denied)
+        receipt_denied = _receipt_guard_pre(payload)
+        if receipt_denied:
+            return _deny_reply(provider, receipt_denied)
         result = behavior.rewrite_shell(payload) if provider == "codex" else {}
         routed = _safe_route_tool(provider, payload)
         if routed is not None and routed.should_deny and routed.context:
@@ -811,15 +900,20 @@ def dispatch(provider: str, payload: dict) -> dict:
         context = _mid_session_budget(provider, payload)
         _append_additional_context(result, "PreToolUse", non_blocking_router, context)
         return result
-    if event not in ("SessionStart", "PostToolUse", "Stop"):
+    if event not in ("SessionStart", "PostToolUse", "PostToolUseFailure", "Stop"):
+        return {}
+    if event == "PostToolUseFailure":
+        if payload.get("tool_name") == "Bash":
+            _receipt_guard_post(payload, provider)
         return {}
     if event == "SessionStart" and payload.get("source") in ("compact", "clear") and app_router is not None:
         try:
             app_router.reset_session(provider, payload, ROOT)
         except Exception:
             pass
+    # Bash is registered only for receipt recording and route reminders; design feedback is for file edits.
     if event == "PostToolUse" and payload.get("tool_name") == "Bash":
-        # Bash is registered only for the route reminder; design feedback is for file edits.
+        _receipt_guard_post(payload, provider)
         return vcs_guard.remind(payload) or {}
     output = _run_design_hook(provider, payload)
     if event == "SessionStart" and provider == "claude":

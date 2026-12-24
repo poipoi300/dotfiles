@@ -769,8 +769,7 @@ class AntigravityTests(unittest.TestCase):
             # Subprocess CLI emits empty stdout on PostToolUse and clean Stop (isolated root copy).
             stage = root / "stage"
             (stage / "hooks").mkdir(parents=True)
-            for name in ("native.py", "behavior.py", "model_guard.py", "rust_cache_guard.py", "tmp_guard.py",
-                     "vcs_guard.py", "fix_route.py", "t3_folders.py"):
+            for name in _isolation.CORE_HOOK_FILES:
                 shutil.copy2(ROOT / "hooks" / name, stage / "hooks" / name)
             cli_env = {**os.environ, "HOME": td, "IMPECCABLE_BIN": str(behavior.impeccable_engine(ROOT / "skills/impeccable"))}
             for cli_payload in (
@@ -951,7 +950,7 @@ class RegistrationTests(unittest.TestCase):
             "mcp_t3-code_tool_call", "mcp_t3-code_preview_open", "mcp_t3-code_preview_navigate",
             "mcp_t3-code_pull_request_create", "mcp_t3-code_pull_request_update",
         ])
-        self.assertEqual([group["matcher"] for group in entry["PostToolUse"]], ["edit_file", "write_file"])
+        self.assertEqual([group["matcher"] for group in entry["PostToolUse"]], ["edit_file", "write_file", "run_command"])
         self.assertTrue(all(group["hooks"][0]["timeout"] == 10 for group in entry["PostToolUse"]))
         self.assertTrue(entry["SessionStart"][0]["command"].endswith(" antigravity || true"))
         self.assertTrue(entry["PreInvocation"][0]["command"].endswith(" antigravity || true"))

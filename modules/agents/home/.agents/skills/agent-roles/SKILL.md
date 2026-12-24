@@ -29,7 +29,9 @@ Honor a request to work directly or without further subagents.
 ## What each brief carries
 
 - **Builders and ordinary reviewers:** quote the user's artifact requirements
-  verbatim, separate from your own summary and scope.
+  verbatim, separate from your own summary and scope. Include verification
+  proof so recipients follow the `coding` skill's Test receipts section instead
+  of re-running passing suites.
 - **Adversarial and blind reviewers:** do not pass the user's intent or
   requirements. Give them the scope, base, checks, and how to run the code.
   Council seats follow the council skill.

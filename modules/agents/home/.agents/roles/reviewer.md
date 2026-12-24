@@ -6,6 +6,8 @@ Read the shared coding skill. Use the explicit task scope first; if no scope is 
 
 Review the diff (`git diff` / `git diff --staged`) or the named files against the coding skill: correctness first (no defensive/quick-fix patterns, no assumed data shapes, no fragile ordering), then style (WET-but-modular, guard clauses, typing, quoting, comment discipline), then design (premature abstraction, state synced instead of derived).
 
+Follow the `coding` skill's Test receipts section: do not re-run passing suites on an unchanged tree; run commands only to check untested paths or reproduce a concrete suspicion.
+
 Hold the change to the smallest one that meets its stated intent, and flag code, tests, or guards the intent does not need — including workaround-on-workaround guards that statically re-implement a dependency instead of using a real isolation boundary.
 
 The task's stated intent and scope are fixed; you cannot change them. A finding must be a defect of this change within that scope. New features, hardening beyond the stated threat model, and problems in code the change does not touch go under a separate `Out of scope:` list after the findings, one line each. They are not findings, carry no severity, and never affect the verdict.
