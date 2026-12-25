@@ -208,6 +208,7 @@ python3 -I -B -m unittest discover -s ~/.agents/usage/tests   # private module o
 python3 -I -B -m unittest discover -s ~/.agents/skills/batch-loop/tests
 python3 -I -B -m unittest discover -s ~/.agents/skills/orchestration/tests
 python3 -I -B -m unittest discover -s ~/.agents/skills/skill-creator/tests
+python3 -I -B -m unittest discover -s ~/.agents/skills/thread-triage/tests
 python3 ~/.agents/skills/humanizer/tests/test_checker.py
 uv run ~/.agents/skills/council/tests/test_garble.py
 python3 -I -B ~/.agents/skills/council/tests/test_witness.py

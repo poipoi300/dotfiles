@@ -135,7 +135,7 @@ class InstalledContentTests(unittest.TestCase):
             "systematic-debugging", "system-changes", "vcs", "council", "correct", "bro",
             "benchmark-checklist", "hillclimb", "statechart", "create-verification-skill",
             "maintain-verification-skill", "thanos-snap", "batch-loop", "pr-loop", "issue-loop",
-            "poi-mode",
+            "poi-mode", "thread-triage",
         )
         for name in names:
             if not (SKILLS / name).is_dir():
@@ -189,6 +189,8 @@ class InstalledContentTests(unittest.TestCase):
                  SKILLS / "batch-loop/SKILL.md",
                  SKILLS / "pr-loop/SKILL.md", SKILLS / "issue-loop/SKILL.md",
                  SKILLS / "poi-mode/SKILL.md",
+                 SKILLS / "thread-triage/SKILL.md",
+                 *list((SKILLS / "thread-triage/references").glob("*.md")),
                  SKILLS / "coding/SKILL.md",
                  SKILLS / "project-setup/SKILL.md",
                  *list((SKILLS / "project-setup/references").glob("*.md")),
