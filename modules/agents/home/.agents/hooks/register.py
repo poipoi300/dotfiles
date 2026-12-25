@@ -67,8 +67,9 @@ def atomic_json(path: Path, value: dict) -> None:
 def python_command(home: Path, script: str, argument: str) -> str:
     """`python3 -I -B "$HOME/.agents/<script>" <argument>`; the shell expands $HOME.
 
-    A home other than the invoking user's (tests, a staged tree) gets its absolute path."""
-    if home.absolute() == Path.home().absolute():
+    A home other than the invoking user's (tests, a staged tree) gets its absolute path; one reached
+    through another name, such as a link, is the same home."""
+    if os.path.realpath(home) == os.path.realpath(Path.home()):
         path = f"$HOME/.agents/{script}"
     else:
         path = (home / ".agents" / script).as_posix()

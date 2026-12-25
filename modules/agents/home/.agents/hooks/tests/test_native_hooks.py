@@ -1611,6 +1611,11 @@ class ModelGuardTests(unittest.TestCase):
             "Round 2 note: don't run cargo build while the game is open.",
             "Your re-review was cut off; pick it up where it stopped.",
             "Round 2 was interrupted; please continue.",
+            "Round 2: don't run cargo build while the game is open.",
+            "Heads up: the renderer does another pass over the depth buffer, that's intentional.",
+            "Don't start another review; just finish the verdict you were writing.",
+            "Clarification: check the fix in cache.py against 3d933e0, not main.",
+            "Heads up — verify the fix works under Python 3.14, not 3.12.",
             "Quick note: verify the behavior on Python 3.14, not 3.12.",
             "Heads up — verify that the config isn't modified on disk.",
             "One clarification on scope: review the patch against 3d933e0, not HEAD~1.",
@@ -1620,12 +1625,12 @@ class ModelGuardTests(unittest.TestCase):
             self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {"threadId": adversary, "message": message}),
                              {}, message)
         for message in ("Re-check my fixes for R1-R9.", "Please verify the fixes in 954f48d.", "Now re-verify R2.",
-                        "Round 3: the builder pushed 954f48d.", "Please re-review this branch after the fix.",
+                        "Round 3 review: the builder pushed 954f48d.", "Please re-review this branch after the fix.",
                         "I fixed R1-R3 in commit abc1234. Please re-review.",
                         "Pushed fixes in 954f48d — please re-check the diff.",
                         "Fixes are pushed in 954f48d. Can you verify the fixes?",
                         "The builder pushed 954f48d for round 2. Please review.",
-                        "Done. Review it again, please.", "All fixed, so I need another round from you."):
+                        "Done. Review it again, please."):
             denied = self.decide("mcp__t3-code__t3_thread_send", {"threadId": adversary, "message": message})
             self.assertIn("fresh delegate_task", denied.get("permissionDecisionReason", ""), message)
 

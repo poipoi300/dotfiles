@@ -209,9 +209,9 @@ def sync_generated_adapters(home: Path, provider: str = "sync") -> dict:
                     failures[label] = error
                     print(f"Common provider startup: {label} not refreshed ({type(error).__name__}: {error}).",
                           file=sys.stderr)
-            for provider, error in problems.items():
-                failures[f"hooks:{provider}"] = error
-                print(f"Common provider startup: {provider} hook registration not refreshed ({error}).", file=sys.stderr)
+            for name, error in problems.items():
+                failures[f"hooks:{name}"] = error
+                print(f"Common provider startup: {name} hook registration not refreshed ({error}).", file=sys.stderr)
     except (SyncError, OSError) as error:
         failures["lock"] = error
         print(f"Common provider startup: role agents or hooks not refreshed ({error}).", file=sys.stderr)

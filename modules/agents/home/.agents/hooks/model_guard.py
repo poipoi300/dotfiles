@@ -1761,16 +1761,14 @@ def group_review_candidates(candidates: list[dict[str, object]]) -> list[list[di
     return titled_groups + list(unmatched_by_slug.values())
 
 
-# How a message to an existing reviewer asks for another round. "Verify" and "review" alone also occur
-# in ordinary notes ("one clarification: review the patch against 3d933e0"), so they count only with
-# the fixes, "again", or as the whole request.
+# A message that asks an existing reviewer for another round. Only unmistakable requests count, because
+# refusing an ordinary note ("check the fix in cache.py against main") costs more than missing a request.
 RECHECK_RE = re.compile(
-    r"(?:^|[.!?:;\n]\s*|\s[-–—]\s*)(?:(?:please|now|then|so|and|(?:can|could)\s+you)\W+)*"
-    r"(?:re-?(?:review|check|verify)\b"
-    r"|(?:verify|review|check)\s+(?:(?:the|my|our|these|those|all|new|latest)\s+)*fix(?:es)?\b"
+    r"(?:^|[.!?\n]\s*|\s[-–—]\s*)(?:(?:please|now|then|so|and|(?:can|could)\s+you)\W+)*re-?(?:review|check|verify)\b"
+    r"|(?:^|[.!?\n]\s*)(?:(?:please|now|then|so|and|(?:can|could)\s+you)\W+)*"
+    r"(?:(?:verify|review|check)\s+(?:(?:the|my|our|these|those|all|new|latest)\s+)+fixes\b"
     r"|review\s+(?:(?:it|this|everything)\s+)?again\b|review\s*(?:[.!?]\s*)?$)"
-    r"|\banother\s+(?:review|round|pass)\b"
-    r"|^\W*(?:(?:delta|final)\s+)?round\s*#?\s*[2-9]\s*(?:review\b|[:–—-]|$)",
+    r"|^\W*(?:(?:delta|final)\s+)?round\s*#?\s*[2-9]\s+review\b",
     re.IGNORECASE,
 )
 

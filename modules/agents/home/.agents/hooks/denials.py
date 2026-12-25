@@ -35,7 +35,7 @@ def report(provider: str, payload: dict, output: dict, state: Path) -> dict:
     try:
         _append(state, {"at": time.time(), "provider": provider,
                         "session": payload.get("session_id") or payload.get("sessionId") or payload.get("conversationId"),
-                        "subagent": bool(payload.get("agent_id") or payload.get("subagentType")),
+                        "subagent": bool(payload.get("agent_id") or payload.get("subagentType") or payload.get("subagent_type")),
                         "tool": payload.get("tool_name") or payload.get("toolName")
                         or (payload.get("toolCall") or {}).get("name"),
                         "reason": reason[:MAX_REASON_CHARS]})

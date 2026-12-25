@@ -170,9 +170,11 @@ class CodexTrustTests(unittest.TestCase):
         link = self.home.with_name("Linked")
         link.symlink_to(self.home)
         self.assertFalse(codex_trust.lapsed(link, register.handlers(link, "codex")))
+        self.assertEqual(codex_trust.untrusted(link, register.handlers(link, "codex")), [])
         config = self.home / ".codex/config.toml"
         config.write_text(config.read_text().replace(str(self.home), "/home/Old"))
         self.assertTrue(codex_trust.lapsed(self.home, generated))
+        self.assertTrue(codex_trust.lapsed(link, register.handlers(link, "codex")))
         with mock.patch.object(native, "ROOT", self.home / ".agents"), mock.patch.object(native, "budget", None):
             self.assertEqual(native.dispatch("claude", {"hook_event_name": "SessionStart"}), {})
         self.assertFalse(codex_trust.lapsed(self.home, generated))
