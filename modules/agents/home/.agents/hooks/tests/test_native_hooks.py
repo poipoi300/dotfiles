@@ -281,6 +281,11 @@ class ModelGuardTests(unittest.TestCase):
         denied = self.decide("Agent", {"prompt": "x", "subagent_type": "Explore", "model": "fable"}, agent_id="a1")
         self.assertIn("[ultra:", denied["permissionDecisionReason"])
 
+    def test_a_finding_id_before_fix_is_not_a_review_round(self):
+        for title in ("arcus apt: review R15 fix", "Re-check the R9 fixes", "Review R12 finding"):
+            self.assertIsNone(model_guard.extract_review_round("", title), title)
+        self.assertEqual(model_guard.extract_review_round("", "Review #42 R3"), 3)
+
     def test_claude_max_and_ultrathink_effort_are_blocked_while_xhigh_and_non_claude_pass(self):
         self._seed_statev2([
             ("claude-top-1", "Main Claude Thread", None, None, "idle", "claudeAgent", "claude-opus-5-5"),
@@ -1603,12 +1608,18 @@ class ModelGuardTests(unittest.TestCase):
             "Your turn ended while the tests were still running, so no verdict came back. Continue the review.",
             "Continue this same review; it isn't finished.",
             "One added limit for your review, nothing else changes: run no cargo build while the game is open.",
+            "Round 2 note: don't run cargo build while the game is open.",
+            "Your re-review was cut off; pick it up where it stopped.",
             "A note on the candidate: at fac5533 its tests did not compile. The worktree now has them adapted.",
         ):
             self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {"threadId": adversary, "message": message}),
                              {}, message)
         for message in ("Re-check my fixes for R1-R9.", "Please verify the fixes in 954f48d.", "Now re-verify R2.",
-                        "Round 3: the builder pushed 954f48d.", "Please re-review this branch after the fix."):
+                        "Round 3: the builder pushed 954f48d.", "Please re-review this branch after the fix.",
+                        "I fixed R1-R3 in commit abc1234. Please re-review.",
+                        "Pushed fixes in 954f48d — please re-check the diff.",
+                        "Fixes are pushed in 954f48d. Can you verify the fixes?",
+                        "The builder pushed 954f48d for round 2. Please review."):
             denied = self.decide("mcp__t3-code__t3_thread_send", {"threadId": adversary, "message": message})
             self.assertIn("fresh delegate_task", denied.get("permissionDecisionReason", ""), message)
 

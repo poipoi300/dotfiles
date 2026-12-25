@@ -24,7 +24,7 @@ agent-roles "Review loops". A worker may use subagents for parts of its task and
 stays responsible for what they return.
 
 In Codex, the generated custom agents in `~/.codex/agents` read the same briefs;
-spawn them by name when authorized by the current task. If delegation is unavailable or prohibited, perform permitted work
+spawn them by name. If delegation is unavailable or prohibited, perform permitted work
 directly and disclose that a review was not independent. A read-only role's
 access contract still applies; prompt constraints are not an OS sandbox.
 

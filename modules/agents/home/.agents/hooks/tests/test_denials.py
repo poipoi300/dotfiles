@@ -9,12 +9,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest.mock import patch
 
 HOOKS = Path(os.path.abspath(__file__)).parents[1]
 sys.path.insert(0, str(HOOKS))
 
 import denials
+import native
 
 
 def deny(reason: str) -> dict:
@@ -55,12 +58,23 @@ class DenialTests(unittest.TestCase):
         output = denials.report("claude", {"tool_name": "Agent"}, deny("No."), self.state)
         self.assertEqual(output["hookSpecificOutput"]["permissionDecision"], "deny")
 
+    def test_a_failure_to_report_never_turns_a_denial_into_an_allow(self):
+        for broken in (None, types.SimpleNamespace(report=lambda *_: {}["missing"])):
+            with patch.object(native, "denials", broken):
+                self.assertEqual(native._safe_report_denial("claude", {}, deny("No.")), deny("No."))
+
+    def test_a_truncated_line_is_skipped(self):
+        denials.report("claude", {"tool_name": "Agent"}, deny("No."), self.state)
+        with (self.state / denials.LOG_FILE).open("a") as log:
+            log.write('\n{"at": 1')
+        self.assertEqual(len(list(denials.rows(self.state, 0))), 1)
+
     def test_the_hook_process_reports_through_this_module(self):
         home = self.state.parent
         (home / ".agents").symlink_to(HOOKS.parent)
         payload = {"hook_event_name": "PreToolUse", "tool_name": "Agent", "cwd": str(home),
                    "tool_input": {"prompt": "x", "model": "claude-opus-5-6", "options": {"effort": "max"}}}
-        script = ("import sys, runpy; sys.path.insert(0, sys.argv[1]); import native, pathlib; "
+        script = ("import sys; sys.path.insert(0, sys.argv[1]); import native, pathlib; "
                   "native.ROOT = pathlib.Path(sys.argv[2]); sys.argv = ['native.py', 'claude']; native.main()")
         run = subprocess.run([sys.executable, "-I", "-B", "-c", script, str(HOOKS), str(home / "root")],
                              input=json.dumps(payload), capture_output=True, text=True, check=True, timeout=20)

@@ -1,6 +1,6 @@
 ---
 name: agent-roles
-description: Use the shared reviewer, adversary, verifier, data-profiler, Explore, ML reviewer, or Impeccable worker briefs when a task needs one of these roles or asks to delegate to one, especially for a T3 delegated task on another provider. Also load it for a review loop (budget, ledger, answering findings, and when to stop). Does not itself authorize delegation.
+description: Use the shared reviewer, adversary, verifier, data-profiler, Explore, ML reviewer, or Impeccable worker briefs when a task needs one of these roles or asks to delegate to one, especially for a T3 delegated task on another provider. Also load it for a review loop (budget, ledger, answering findings, and when to stop).
 ---
 
 # Shared agent roles

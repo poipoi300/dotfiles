@@ -65,7 +65,10 @@ def rows(state: Path, since: float) -> Iterator[dict]:
         except FileNotFoundError:
             continue
         for line in lines:
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue  # cut short by a crash or a full disk
             if row["at"] >= since:
                 yield row
 

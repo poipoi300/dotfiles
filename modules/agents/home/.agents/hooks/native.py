@@ -42,8 +42,8 @@ except Exception:
 
 try:
     import denials
-except ImportError:
-    denials = None  # a new file is missing until arcus links it; the guards must run meanwhile
+except Exception:
+    denials = None  # missing until arcus links it, or broken; the guards must run either way
 
 try:
     import budget  # usage/budget.py ships in the private module; the hooks work without it
@@ -406,8 +406,16 @@ def _safe_route_tool(provider: str, shaped: dict):
         return None
 
 
+def _safe_report_denial(provider: str, payload: dict, output: dict) -> dict:
+    """Log a denial and ask for feedback on it; a failure here must never turn it into an allow."""
+    try:
+        return denials.report(provider, payload, output, ROOT / "hooks" / "state")
+    except Exception:
+        return output
+
+
 def _safe_heal_codex_trust() -> str | None:
-    """Any provider's session start restores Codex's trust in these hooks: Codex can't, it skips them."""
+    """A Claude session start restores Codex's trust in these hooks: Codex can't, it skips them."""
     try:
         import register
         return register.heal_codex_trust(ROOT.parent)
@@ -814,7 +822,7 @@ def dispatch(provider: str, payload: dict) -> dict:
         # Bash is registered only for the route reminder; design feedback is for file edits.
         return vcs_guard.remind(payload) or {}
     output = _run_design_hook(provider, payload)
-    if event == "SessionStart":
+    if event == "SessionStart" and provider == "claude":
         _append_additional_context(output, event, _safe_heal_codex_trust())
     if event == "SessionStart" and budget is not None and not os.environ.get("WPO_SESSION"):
         try:
@@ -837,8 +845,7 @@ def main() -> None:
         if not isinstance(payload, dict):
             raise TypeError("Hook payload must be an object")
         output = dispatch(arguments.provider, payload)
-        if denials is not None:
-            output = denials.report(arguments.provider, payload, output, ROOT / "hooks" / "state")
+        output = _safe_report_denial(arguments.provider, payload, output)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.TimeoutExpired):
         # Never echo payloads, provider logs, exception strings, or credentials.
         output = {"systemMessage": "Shared native hook unavailable; usage is unknown and automatic design feedback may be missing."}

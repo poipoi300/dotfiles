@@ -323,8 +323,8 @@ the command through RTK.
 Threat model: the guard steers well-meaning agents away from the wrong integration route. It is
 not a security boundary against a deliberately crafted command (an option value that looks like a
 flag, shell variable state, an overridden `GH_HOST`), and it is not a Git or gh parser.
-Claude's RTK rewrite stays its own `rtk hook claude` hook. Native hook trust and
-lifecycle delivery still require acceptance in a fresh session. Shared script
+Claude's RTK rewrite stays its own `rtk hook claude` hook. Check lifecycle
+delivery in a fresh session after changing it. Shared script
 changes use the same path in both providers; do not maintain second provider copies.
 
 Codex silently skips a hook until its hash is trusted (`[hooks.state]` of `~/.codex/config.toml`,

@@ -1369,10 +1369,6 @@ def resolve_thread_role(
     return classify_thread_role(slug, title, body=body)
 
 
-def _is_review_or_adversary_thread(slug: str, title: str) -> bool:
-    return classify_thread_role(slug, title) in ("review", "adversary")
-
-
 def _extract_declared_round_from_segment(segment: str) -> int | None:
     label_end: int | None = None  # End of the last bare `R<N>` label that followed a reference word.
     for match in DECLARED_ROUND_RE.finditer(segment):
@@ -1765,10 +1761,13 @@ def group_review_candidates(candidates: list[dict[str, object]]) -> list[list[di
     return titled_groups + list(unmatched_by_slug.values())
 
 
-# How a message to an existing reviewer opens when it asks for another round.
-RECHECK_HEAD_RE = re.compile(
-    r"^\W*(?:(?:please|now|then)\W+)*(?:re-?(?:review|check|verify)|verify\s+(?:the|my|our|these|that)\b|"
-    r"(?:delta\s+|final\s+)?round\s*#?\s*[2-9])",
+# Where a message to an existing reviewer asks for another round: a sentence that opens with it, or a
+# message headed "Round 2" (but not "Round 2 note").
+RECHECK_RE = re.compile(
+    r"(?:^|[.!?:;\n]\s*|\s[-–—]\s*)(?:(?:please|now|then|so|and|(?:can|could)\s+you)\W+)*"
+    r"(?:re-?(?:review|check|verify)\b|verify\s+(?:the|my|our|these|those|that|they)\b|"
+    r"review(?:\s*(?:[.!?]|$)|\s+(?:it|this|again|the\s+(?:new|latest|diff|fix(?:es)?|changes?|branch|commit|patch))\b))"
+    r"|^\W*(?:(?:delta|final)\s+)?round\s*#?\s*[2-9]\b(?!\s+notes?\b)",
     re.IGNORECASE,
 )
 
@@ -1806,7 +1805,7 @@ def _check_thread_send(payload: dict, home: Path | None = None) -> dict | None:
         else "builder"
     )
     is_reviewer = is_child and role in ("review", "adversary")
-    if is_child and (_requests_review(msg) or (is_reviewer and RECHECK_HEAD_RE.search(msg))):
+    if is_child and (_requests_review(msg) or (is_reviewer and RECHECK_RE.search(msg))):
         return _deny(
             "Every new delegate review or re-check must be a fresh delegate_task (with brief, ledger, and diff), "
             "never t3_thread_send. Launch a new delegate_task instead. Notes and 'continue' messages to a "

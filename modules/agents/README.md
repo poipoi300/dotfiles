@@ -52,7 +52,7 @@ and `grok` from the `ai` module. `ripgrep` and `git` are expected from the base 
    Once `~/.gemini` and `~/.grok` exist it also does the same for Antigravity and Grok (see
    below); their hook registrations are generated whole, with nothing to merge by hand.
 5. `python3 -I -B ~/.agents/sync.py check` must print that everything is current (exit 0).
-6. Run the tests (see `home/.agents/README.md`); trust the Codex hooks once in its TUI; start
+6. Run the tests (see `home/.agents/README.md`) and `register.py check`, then start
    fresh Claude, Codex, Antigravity and Grok sessions.
 7. Optional: set T3 Code's provider `binaryPath` to `~/.agents/bin/agent-claude`,
    `~/.agents/bin/agent-codex`, or `~/.agents/bin/agy` (absolute paths) so every start repeats

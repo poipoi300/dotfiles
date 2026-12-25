@@ -19,10 +19,15 @@ try:
     import app_router
 except ImportError:
     app_router = None  # type: ignore[assignment]
-import codex_trust
+try:
+    import codex_trust
+except ImportError:
+    codex_trust = None  # missing until arcus links it; providers must start meanwhile
 import model_guard
 import vcs_guard
 from sync import SyncError, provider_enabled, sync_lock
+
+CodexTrustError = codex_trust.CodexTrustError if codex_trust is not None else ()  # `except ()` catches nothing
 
 # Antigravity's hooks.json is shared by named hooks; this is the one these scripts own.
 ANTIGRAVITY_HOOK = "agents-common"
@@ -324,19 +329,24 @@ def synchronize(home: Path, apply: bool = False, problems: dict | None = None) -
 
 def trust_codex_hooks(home: Path) -> list[str]:
     """Have Codex, where installed, trust the hooks generated here; returns the ones it was skipping."""
+    if codex_trust is None:
+        return []
     try:
-        return codex_trust.trust(home, hook_command(home, "codex"))
+        return codex_trust.trust(home, handlers(home, "codex"))
     except codex_trust.CodexMissing:
         return []
 
 
 def heal_codex_trust(home: Path) -> str | None:
     """Restore lost trust at a session start. Returns a warning when Codex keeps skipping the hooks."""
-    if not codex_trust.lapsed(home):
+    command = hook_command(home, "codex")
+    if codex_trust is None or not codex_trust.lapsed(home, command):
         return None
     try:
-        trust_codex_hooks(home)
-    except (OSError, ValueError) as error:
+        with sync_lock(home):  # sessions often start together, and sync.py writes the same config
+            if codex_trust.lapsed(home, command):
+                trust_codex_hooks(home)
+    except (OSError, ValueError, SyncError) as error:
         return (f"Codex is skipping the shared safety hooks and they could not be re-trusted ({error}). Tell the "
                 "user, and run `python3 -I -B ~/.agents/hooks/register.py sync` once the cause is fixed.")
     return None
@@ -351,27 +361,30 @@ def main(argv: list[str] | None = None) -> None:
         if arguments.action == "sync":
             with sync_lock(home):
                 changed = synchronize(home, apply=True)
+                restored = trust_codex_hooks(home)
         else:
             changed = synchronize(home, apply=False)
+    except CodexTrustError as error:
+        print(f"Codex skips the shared hooks: {error}", file=sys.stderr)
+        raise SystemExit(1)
     except (OSError, SyncError, ValueError, TypeError, AttributeError):
         print("Hook registration refused: invalid configuration, collision, drift, or concurrent edit.", file=sys.stderr)
         raise SystemExit(2)
     print("Hooks " + ("updated: " if arguments.action == "sync" and changed else "need sync: " if changed else "current") + ", ".join(changed))
+    if arguments.action == "sync":
+        if restored:
+            print(f"Codex now trusts {len(restored)} hooks it was skipping")
+        return
     try:
-        if arguments.action == "sync":
-            if restored := trust_codex_hooks(home):
-                print(f"Codex now trusts {len(restored)} hooks it was skipping")
-            skipped = []
-        else:
-            skipped = codex_trust.untrusted(home, hook_command(home, "codex"))
+        skipped = codex_trust.untrusted(home, handlers(home, "codex")) if codex_trust is not None else []
     except codex_trust.CodexMissing:
         skipped = []
-    except OSError as error:
-        print(f"Codex hook trust not checked: {error}", file=sys.stderr)
+    except CodexTrustError as error:
+        print(f"Codex skips the shared hooks: {error}", file=sys.stderr)
         raise SystemExit(1)
     if skipped:
         print(f"Codex skips {len(skipped)} shared hooks until `register.py sync` trusts them", file=sys.stderr)
-    if arguments.action == "check" and (changed or skipped):
+    if changed or skipped:
         raise SystemExit(1)
 
 

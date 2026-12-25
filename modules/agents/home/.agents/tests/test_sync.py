@@ -301,13 +301,15 @@ class SyncTests(unittest.TestCase):
         for name in ("roles", "hooks"):
             shutil.copytree(MODULE.parent / name, self.home / ".agents" / name,
                             ignore=shutil.ignore_patterns("archive", "state", "backups", "*-state.json", "__pycache__"))
-        (self.home / ".agents/hooks/app_router.py").unlink()
+        for name in ("app_router", "codex_trust", "denials"):  # new files wait for `arcus apply` to link them
+            (self.home / f".agents/hooks/{name}.py").unlink()
         launch = self.load_launch()
         with mock.patch.dict(sys.modules), \
              mock.patch.object(sys, "path", [p for p in sys.path if not p.endswith("/hooks")]), \
              mock.patch("sys.stdout", new_callable=StringIO) as stdout, \
              mock.patch("sys.stderr", new_callable=StringIO) as stderr:
-            sys.modules.pop("app_router", None)
+            for name in ("app_router", "codex_trust", "denials"):
+                sys.modules.pop(name, None)
             launch.sync_generated_adapters(self.home)
         self.assertEqual(stdout.getvalue(), "")
         self.assertNotIn("not refreshed", stderr.getvalue())

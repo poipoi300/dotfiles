@@ -194,7 +194,8 @@ def sync_generated_adapters(home: Path, provider: str = "sync") -> dict:
     def sync_hooks():
         module = load_module("common_hook_register", home / ".agents/hooks/register.py")
         # Asking Codex takes half a second, so other providers skip it when nothing changed.
-        if "codex" in module.synchronize(home, apply=True, problems=problems) or provider in ("codex", "sync"):
+        changed = module.synchronize(home, apply=True, problems=problems)
+        if "codex" not in problems and ("codex" in changed or provider in ("codex", "sync")):
             steps.append(("Codex hook trust", lambda: module.trust_codex_hooks(home)))
 
     steps.append(("hook registrations", sync_hooks))
