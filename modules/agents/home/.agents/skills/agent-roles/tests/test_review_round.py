@@ -141,6 +141,7 @@ class ReviewRoundTests(unittest.TestCase):
         with patch.object(Path, "home", return_value=self.home), \
              patch.object(model_guard, "routing", None), \
              patch.object(model_guard, "_host_resources", return_value=HEALTHY_HOST), \
+             patch.object(model_guard.agent_memory, "reserve_builders", return_value=None), \
              patch.object(model_guard, "datetime") as mock_dt:
             mock_dt.now.return_value = real_dt.fromtimestamp(self.now_ts, tz=model_guard.timezone.utc)
             mock_dt.fromisoformat.side_effect = real_dt.fromisoformat

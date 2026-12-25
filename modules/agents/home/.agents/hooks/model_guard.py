@@ -4,7 +4,7 @@ Enforces model-agnostic checks without hardcoding model version slugs:
 1. Block review/council delegation prompts that leak a numeric target score / pass threshold.
 2. Block `t3_thread_send` that asks a delegated thread for a new review, or recycles it onto a new task.
 3. Block Claude `effort="max"` / `"ultrathink"` unless explicitly opted in with `[max-effort: <reason>]`.
-4. Enforce active worktree/builder concurrency caps and host RAM/disk/`/dev/shm` headroom before launching builders.
+4. Launch a builder only when the memory it is expected to need is free, with disk and `/dev/shm` headroom.
 5. Block Claude native transcript forks when the parent context exceeds 150k tokens.
 6. Block Antigravity subagents from inheriting a non-Gemini third-party (`3p`) pool model.
 7. Require an explicit `[ultra: <reason>]` opt-in when delegating to an ultra-tier model
@@ -40,20 +40,21 @@ try:
 except ImportError:
     routing = None
 
+try:
+    import agent_memory
+except Exception:
+    agent_memory = None  # missing until arcus links it, or broken; the other guards must run either way
+
 FORK_CONTEXT_LIMIT = 150_000
 ULTRA_COST_RATIO = 3.0
-DEFAULT_COMPILED_MAX_BUILDERS = 4
-DEFAULT_MAX_BUILDERS = 6
 DEFAULT_MAX_REVIEW_ROUNDS = 5
 DEFAULT_MAX_BUILDER_FOLLOWUP_RUNS = 6
-MIN_BUILDER_MEM_GIB = 8.0
 MIN_ANY_MEM_GIB = 3.0
 MIN_ROOT_DISK_GIB = 6.0
 MIN_SHM_GIB = 4.0
 MIN_SHM_TOTAL_GIB = 8.0
 ACTIVE_RUN_MAX_IDLE_SECONDS = 12 * 3600
 REVIEW_LOOKBACK_SECONDS = 72 * 3600
-COMPILED_MARKERS = ("Cargo.toml", "CMakeLists.txt", "meson.build", "go.mod", "build.zig")
 TRANSCRIPT_TAIL_BYTES = 131_072
 TRANSCRIPT_MAX_TAIL_BYTES = 4 * 1024 * 1024
 NATIVE_HISTORY_RETENTION_SECONDS = 7 * 86400
@@ -1843,22 +1844,6 @@ def _check_thread_send(payload: dict, home: Path | None = None) -> dict | None:
     return None
 
 
-def _is_compiled_workspace(cwd: object) -> bool:
-    if not isinstance(cwd, str) or not cwd.strip():
-        return False
-    start = Path(cwd)
-    try:
-        cur = start.resolve()
-    except OSError:
-        cur = start
-    for directory in (cur, *cur.parents):
-        if any((directory / marker).is_file() for marker in COMPILED_MARKERS):
-            return True
-        if (directory / ".git").exists():
-            break
-    return False
-
-
 def _target_workspace_paths(tool_input: dict, fallback_cwd: object) -> list[str]:
     paths: list[str] = []
 
@@ -1936,84 +1921,6 @@ def _parse_iso_ts(value: object) -> float | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.timestamp()
-
-
-def _active_builder_count(home: Path, now_ts: float | None = None) -> int:
-    """Count currently running/queued delegated builder threads in T3's statev2 projection."""
-    db_path = home / ".t3/userdata/statev2.sqlite"
-    if not db_path.is_file():
-        return 0
-    try:
-        conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.5)
-        try:
-            rows = conn.execute(
-                "SELECT t.thread_id, t.title, json_extract(t.payload_json, '$.worktreePath'), "
-                "json_extract(p.payload_json, '$.worktreePath'), "
-                "json_extract(t.payload_json, '$.lineage.parentThreadId'), "
-                "COALESCE("
-                "  json_extract(t.payload_json, '$.role'),"
-                "  json_extract(t.payload_json, '$.delegation.role'),"
-                "  json_extract(t.payload_json, '$.lineage.role')"
-                "), "
-                "t.updated_at, r.requested_at "
-                "FROM orchestration_v2_projection_runs r "
-                "JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id "
-                "LEFT JOIN orchestration_v2_projection_threads p "
-                "  ON p.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId') "
-                "WHERE r.status IN ('running', 'starting', 'preparing', 'queued') "
-                "AND r.completed_at IS NULL "
-                "AND t.archived_at IS NULL AND t.deleted_at IS NULL "
-                "AND NOT EXISTS ("
-                "    SELECT 1 FROM orchestration_v2_projection_runs r2 "
-                "    WHERE r2.thread_id = r.thread_id AND r2.ordinal > r.ordinal "
-                "    AND (r2.completed_at IS NOT NULL "
-                "         OR r2.status NOT IN ('running', 'starting', 'preparing', 'queued'))"
-                ") "
-                "AND (t.thread_id LIKE 'thread:delegated-task:%' "
-                "     OR json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent') "
-                "ORDER BY r.ordinal DESC, r.run_id DESC"
-            ).fetchall()
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return 0
-    now = datetime.now(timezone.utc).timestamp() if now_ts is None else now_ts
-    by_thread: dict[str, tuple[str, str | None, str | None, str | None, float | None]] = {}
-    for tid, title, wt, parent_wt, parent_id, payload_role, updated_at, requested_at in rows:
-        tid_s = tid if isinstance(tid, str) else ""
-        if not tid_s:
-            continue
-        ts_vals = [ts for ts in (_parse_iso_ts(updated_at), _parse_iso_ts(requested_at)) if ts is not None]
-        latest_ts = max(ts_vals) if ts_vals else None
-        prev = by_thread.get(tid_s)
-        if prev is not None:
-            prev_title, prev_wt, prev_parent, prev_role, prev_ts = prev
-            merged_ts = latest_ts if (latest_ts is not None and (prev_ts is None or latest_ts > prev_ts)) else prev_ts
-            by_thread[tid_s] = (prev_title, prev_wt, prev_parent, prev_role, merged_ts)
-        else:
-            raw_wt = wt.strip() if isinstance(wt, str) and wt.strip() else None
-            p_wt = parent_wt.strip() if isinstance(parent_wt, str) and parent_wt.strip() else None
-            wt_s = raw_wt if (raw_wt and raw_wt != p_wt) else None
-            parent_s = parent_id.strip() if isinstance(parent_id, str) and parent_id.strip() else None
-            role_s = payload_role.strip().lower() if isinstance(payload_role, str) and payload_role.strip() else None
-            by_thread[tid_s] = (title if isinstance(title, str) else "", wt_s, parent_s, role_s, latest_ts)
-    role_store = _load_delegate_roles(home, now_ts=now)
-    count = 0
-    for tid_s, (title_s, wt_s, parent_s, role_s, latest_ts) in by_thread.items():
-        if latest_ts is not None and (now - latest_ts) > ACTIVE_RUN_MAX_IDLE_SECONDS:
-            continue
-        if resolve_thread_role(
-            tid_s,
-            title_s,
-            parent_thread=parent_s,
-            payload_role=role_s,
-            worktree_path=wt_s,
-            role_store=role_store,
-            now_ts=now,
-        ) != "builder":
-            continue
-        count += 1
-    return count
 
 
 def _is_non_worktree_review_or_research(item: dict, text_keys: tuple[str, ...]) -> bool:
@@ -2243,11 +2150,6 @@ def _check_concurrency_and_resources(payload: dict, home: Path | None = None) ->
     if requested <= 0:
         return None
 
-    if mem_avail is not None and mem_avail < MIN_BUILDER_MEM_GIB:
-        return _deny(
-            f"Low host RAM ({mem_avail:.1f} GiB available < {MIN_BUILDER_MEM_GIB:.0f} GiB) for a new builder. "
-            "Wait for active builds to finish or clean /dev/shm and target/ build directories first."
-        )
     root_free = res.get("root_free_gib")
     if root_free is not None and root_free < MIN_ROOT_DISK_GIB:
         return _deny(
@@ -2268,22 +2170,19 @@ def _check_concurrency_and_resources(payload: dict, home: Path | None = None) ->
             "Delete stale /dev/shm build targets before launching another builder."
         )
 
-    if is_native_worktree:
+    if mem_avail is None or agent_memory is None:
         return None
-
-    cap_env = os.environ.get("AGENTS_MAX_BUILDERS", "").strip()
-    if cap_env.isascii() and cap_env.isdigit() and int(cap_env) > 0:
-        cap = int(cap_env)
-    elif any(_is_compiled_workspace(p) for p in target_paths):
-        cap = DEFAULT_COMPILED_MAX_BUILDERS
-    else:
-        cap = DEFAULT_MAX_BUILDERS
-
-    active = _active_builder_count(root_home)
-    if active + requested > cap:
+    try:
+        room = agent_memory.reserve_builders(requested, mem_avail)
+    except Exception:
+        return None  # its bookkeeping failed; that must not switch the other guards off
+    if room is not None:
+        builders = "another builder" if requested == 1 else f"{requested} more builders"
         return _deny(
-            f"Active builder concurrency cap reached ({active} active + {requested} requested > cap {cap}). "
-            "Wait for an active builder to finish and clean its build directory before launching another."
+            f"No memory for {builders}: about {requested * agent_memory.BUILDER_GIB:.0f} GiB needed, {max(0.0, room):.1f} GiB "
+            f"free after {agent_memory.RESERVE_GIB:.0f} for the desktop and what jobs and builders that just started will "
+            "take (`agent-job --status` lists the jobs). Launch fewer, use a linked worker, do independent work that needs "
+            "no build, or retry in a few minutes."
         )
     return None
 

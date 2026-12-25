@@ -63,15 +63,16 @@ Helper scripts live in `S = ~/.agents/skills/orchestration/scripts`.
 `~/.agents/hooks/model_guard.py` mechanically enforces these invariants on tool
 calls across Claude, Codex, Grok, and Antigravity:
 
-- **Builder cap:** max **4** active delegated builders in compiled workspaces
-  (`Cargo.toml`, `CMakeLists.txt`, `meson.build`, `go.mod`, `build.zig`), **6**
-  otherwise (`AGENTS_MAX_BUILDERS` overrides). Non-worktree `review`/`research`
-  delegates do not consume builder slots.
-- **Host headroom:** blocks builders below `8 GiB` `MemAvailable`, `6 GiB` free
-  on `/` or the target workspace mount, or `4 GiB` free on `/dev/shm` (and
-  blocks all launches below `3 GiB` `MemAvailable`). Both host headroom and the
-  builder cap apply to the local host only—launches targeting a different linked
-  `environmentId` are not blocked by local saturation.
+- **Builder memory:** a builder launches only while the memory it is expected to
+  need is free, after 8 GiB for the desktop, what `agent-job`s that just started
+  are expected to take, and 4 GiB for each builder of the last 3 minutes. There
+  is no fixed number of builders. Non-worktree `review`/`research` delegates do not
+  count. Builds inside builders wait by themselves, through `agent-job`.
+- **Host headroom:** blocks builders below `6 GiB` free on `/` or the target
+  workspace mount, or `4 GiB` free on `/dev/shm`, and all launches below `3 GiB`
+  `MemAvailable`. Memory and headroom apply to the local host only—launches
+  targeting a different linked `environmentId` are not blocked by local
+  saturation.
 - **Claude effort:** blocks `effort="max"` and `"ultrathink"` unless explicitly
   requested with `[max-effort: <reason>]`. Use `xhigh` for hard architecture or
   tricky bugs, and `high` for routine implementation.

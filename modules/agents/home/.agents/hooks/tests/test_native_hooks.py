@@ -30,6 +30,8 @@ needs_rtk = unittest.skipUnless(shutil.which("rtk"), "rtk is not installed")
 needs_engine = unittest.skipUnless(behavior.impeccable_engine(ROOT / "skills" / "impeccable"),
                                    "the impeccable engine is not installed")
 
+NEW_BUILDERS = model_guard.agent_memory._new_builders  # before the isolation below replaces it
+
 
 def setUpModule():
     # The hooks read the T3 thread the agent runs in; a test run inside a T3 thread must not see it.
@@ -435,72 +437,47 @@ class ModelGuardTests(unittest.TestCase):
                 "threadId": top_tid, "message": "Please merge the approved PRs.",
             }), {}, top_tid)
 
-    def test_builder_concurrency_cap_and_resource_headroom_guards(self):
+    def test_builders_launch_while_their_memory_fits(self):
         cargo_dir = self.home / "rust-repo"
         cargo_dir.mkdir()
         (cargo_dir / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
         plain_dir = self.home / "docs-repo"
         plain_dir.mkdir()
 
-        # 4 active delegated builders (including "preview" slug without worktree, R4) + 2 active read-only reviews.
-        # Superseded queued runs, archived threads, and >12h-stale zombie runs must NOT steal builder slots.
-        self._seed_statev2(
-            [
-                ("thread:delegated-task:w1", "Implement #1", "/tmp/w1", "subagent", "running"),
-                ("thread:delegated-task:w2", "Implement #2", "/tmp/w2", "subagent", "running"),
-                ("thread:delegated-task:w3", "Implement #3", "/tmp/w3", "subagent", "starting"),
-                ("thread:delegated-task:fix-preview", "Implement #4 preview", None, "subagent", "queued"),
-                ("thread:delegated-task:review-1-r1", "Review #1 R1", None, "subagent", "running"),
-                ("thread:delegated-task:r2", "Review #2 R1", None, "subagent", "running"),
-                ("thread:delegated-task:research-1", "Research crate options", None, "subagent", "running"),
-                ("thread:delegated-task:r-end", "PR #99 review", None, "subagent", "running"),
-                ("thread:delegated-task:done", "Implement #0", "/tmp/w0", "subagent", "completed"),
-                ("thread:delegated-task:superseded", "Old superseded", "/tmp/old", "subagent", "queued"),
-                ("thread:delegated-task:archived", "Archived run", "/tmp/arch", "subagent", "running", None, None, None, "2026-11-26T00:00:00Z"),
-                ("thread:delegated-task:zombie", "Stale zombie", "/tmp/zmb", "subagent", "running", None, None, "2020-01-01T00:00:00Z"),
-            ],
-            extra_runs=[
-                ("thread:delegated-task:superseded", 2, "failed", "2026-11-21T19:25:00Z", "2026-11-21T19:25:11Z"),
-                ("thread:delegated-task:w1", 2, "queued", None, None),
-            ],
-        )
-        self.assertEqual(model_guard._active_builder_count(self.home), 4)
+        def launch(count: int) -> dict:
+            return self.decide("mcp__t3-code__create_threads", {
+                "threads": [{"prompt": f"Implement #{n}"} for n in range(count)],
+            }, cwd=str(cargo_dir))
+        # 32 GiB available - 8 kept back leaves room for six at 4 each, and a launch counts from the moment it is allowed.
+        with patch.object(model_guard.agent_memory, "_new_builders", NEW_BUILDERS), \
+             patch.object(model_guard.agent_memory, "_runtime_folder", lambda: self.home):
+            self.assertEqual(launch(4), {})
+            self.assertIn("No memory for 3 more builders: about 12 GiB needed, 8.0 GiB free",
+                          launch(3).get("permissionDecisionReason", ""))
+            self.assertEqual(launch(2), {})
+            self.assertIn("No memory for another builder", launch(1).get("permissionDecisionReason", ""))
+        # Trouble with that record must not take the other guards down with it.
+        with patch.object(model_guard.agent_memory, "reserve_builders", side_effect=RuntimeError):
+            self.assertEqual(launch(1), {})
 
-        # 5th builder in a Cargo workspace (including via target cwd when caller cwd is plain_dir, R7) -> denied (cap 4).
-        out_cap = self.decide("mcp__t3-code__delegate_task", {
-            "task": "Implement #5", "isolation": "worktree", "role": "implementation",
-            "cwd": str(cargo_dir), "target": {"model": "claude-sonnet-5-5"},
-        }, cwd=str(plain_dir))
-        self.assertEqual(out_cap.get("permissionDecision"), "deny")
-        self.assertIn("cap 4", out_cap.get("permissionDecisionReason", ""))
-
-        # Read-only reviewers (delegate_task, t3_thread_launch, create_threads, R8) -> ALLOWED even at cap 4.
+        # Read-only reviewers take no builder's share.
         for tool, inp in (
             ("mcp__t3-code__delegate_task", {"task": "Review only. Audit #1.", "role": "review", "target": {"model": "gemini-4-neon"}}),
             ("mcp__t3-code__t3_thread_launch", {"title": "Audit #1", "message": "Independent review of #1."}),
             ("mcp__t3-code__create_threads", {"threads": [{"title": "Review #1", "prompt": "Independent review", "role": "review"}]}),
             ("mcp__t3-code__create_threads", {"threads": [{"message": "Independent review of #1."}]}),
         ):
-            self.assertEqual(self.decide(tool, inp, cwd=str(cargo_dir)), {}, tool)
-
-        # Non-compiled workspace has cap 6 -> 5th builder allowed, batch of 3 denied (4 + 3 > 6).
-        self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
-            "task": "Edit docs #5", "isolation": "worktree", "target": {"model": "claude-sonnet-5-5"},
-        }, cwd=str(plain_dir)), {})
-        out_batch = self.decide("mcp__t3-code__create_threads", {
-            "threads": [{"prompt": "a"}, {"prompt": "b"}, {"prompt": "c"}],
-        }, cwd=str(plain_dir))
-        self.assertEqual(out_batch.get("permissionDecision"), "deny")
-        self.assertIn("cap 6", out_batch.get("permissionDecisionReason", ""))
+            with patch.object(model_guard.agent_memory, "reserve_builders", return_value=0.0):
+                self.assertEqual(self.decide(tool, inp, cwd=str(cargo_dir)), {}, tool)
 
         # Low host RAM / disk / workspace mount / /dev/shm blocks builders & native worktree Agent (R9); critical RAM blocks reviews.
         for tool, bad_res, snippet, is_review, is_worktree in (
-            ("mcp__t3-code__delegate_task", {"mem_avail_gib": 5.2, "root_free_gib": 50.0, "target_free_gib": 50.0, "shm_free_gib": 20.0, "shm_total_gib": 46.0}, "Low host RAM", False, False),
+            ("mcp__t3-code__delegate_task", {"mem_avail_gib": 5.2, "root_free_gib": 50.0, "target_free_gib": 50.0, "shm_free_gib": 20.0, "shm_total_gib": 46.0}, "No memory for another builder", False, False),
             ("mcp__t3-code__delegate_task", {"mem_avail_gib": 30.0, "root_free_gib": 3.1, "target_free_gib": 50.0, "shm_free_gib": 20.0, "shm_total_gib": 46.0}, "Low root disk", False, False),
             ("mcp__t3-code__delegate_task", {"mem_avail_gib": 30.0, "root_free_gib": 50.0, "target_free_gib": 2.5, "shm_free_gib": 20.0, "shm_total_gib": 46.0}, "Low workspace disk", False, False),
             ("mcp__t3-code__delegate_task", {"mem_avail_gib": 30.0, "root_free_gib": 50.0, "target_free_gib": 50.0, "shm_free_gib": 1.8, "shm_total_gib": 46.0}, "Low /dev/shm", False, False),
             ("mcp__t3-code__delegate_task", {"mem_avail_gib": 1.9, "root_free_gib": 50.0, "target_free_gib": 50.0, "shm_free_gib": 20.0, "shm_total_gib": 46.0}, "Critically low host RAM", True, False),
-            ("Agent", {"mem_avail_gib": 5.0, "root_free_gib": 50.0, "target_free_gib": 50.0, "shm_free_gib": 20.0, "shm_total_gib": 46.0}, "Low host RAM", False, True),
+            ("Agent", {"mem_avail_gib": 5.0, "root_free_gib": 50.0, "target_free_gib": 50.0, "shm_free_gib": 20.0, "shm_total_gib": 46.0}, "No memory for another builder", False, True),
         ):
             inp = (
                 {"prompt": "build in wt", "subagent_type": "general-purpose", "isolation": "worktree"}
@@ -512,7 +489,6 @@ class ModelGuardTests(unittest.TestCase):
             payload = {"hook_event_name": "PreToolUse", "cwd": str(plain_dir), "tool_name": tool, "tool_input": inp}
             with patch.object(Path, "home", return_value=self.home), \
                  patch.object(model_guard, "routing", None), \
-                 patch.object(model_guard, "_active_builder_count", return_value=0), \
                  patch.object(model_guard, "_host_resources", return_value=bad_res):
                 out = native.dispatch("claude", payload).get("hookSpecificOutput", {})
             self.assertEqual(out.get("permissionDecision"), "deny", (tool, snippet))
@@ -601,7 +577,7 @@ class ModelGuardTests(unittest.TestCase):
             inp: dict,
             *,
             res: dict = critical_res,
-            active: int = 4,
+            active: int = 0,
             extra_env: dict[str, str] | None = None,
         ) -> dict:
             payload = {"hook_event_name": "PreToolUse", "cwd": str(cargo_dir), "tool_name": tool, "tool_input": inp}
@@ -609,7 +585,7 @@ class ModelGuardTests(unittest.TestCase):
             with patch.dict(os.environ, env_overrides), \
                  patch.object(Path, "home", return_value=self.home), \
                  patch.object(model_guard, "routing", None), \
-                 patch.object(model_guard, "_active_builder_count", return_value=active), \
+                 patch.object(model_guard.agent_memory, "_new_builders", lambda now: [[now, active]]), \
                  patch.object(model_guard, "_host_resources", return_value=res):
                 return native.dispatch("claude", payload).get("hookSpecificOutput", {})
 
@@ -664,9 +640,8 @@ class ModelGuardTests(unittest.TestCase):
                 {"prompt": "Build #12", "target": {"environmentId": worker_env, "model": "claude-sonnet-5-5"}},
                 {"prompt": "Build #13", "target": {"model": "claude-sonnet-5-5"}},
             ],
-        }, res=healthy_res, active=3)
-        self.assertEqual(out_create_cap.get("permissionDecision"), "deny")
-        self.assertIn("cap 4", out_create_cap.get("permissionDecisionReason", ""))
+        }, res=healthy_res, active=7)
+        self.assertIn("No memory for 2 more builders", out_create_cap.get("permissionDecisionReason", ""))
 
         # Misplaced top-level environmentId on delegate_task runs locally and must deny.
         self.assertEqual(run("mcp__t3-code__delegate_task", {
@@ -1680,19 +1655,17 @@ class ModelGuardTests(unittest.TestCase):
              "Opaque audit pass", parent_wt, "subagent", "running", None, None, None, None, "coord-wt-parent"),
             ("thread:delegated-task:cmd%3Adelegate-task%3Aaaaaaaaa-1111-2222-3333-444444444442",
              "Builder 1: Smoked Tonal Glass", parent_wt, "subagent", "running", None, None, None, None, "coord-wt-parent"),
-            ("thread:delegated-task:cmd%3Adelegate-task%3Aaaaaaaaa-1111-2222-3333-444444444443",
-             "Rust rewrite: t3-host backup restore sidecar fix review (Gemini)", "/tmp/wt-other", "subagent", "running"),
-            ("thread:delegated-task:cmd%3Adelegate-task%3Aaaaaaaaa-1111-2222-3333-444444444444",
-             "Rust rewrite: lane 35 P01/G04 PR rows re-review r3 (Opus)", "/tmp/wt-other", "subagent", "running"),
-            ("thread:delegated-task:cmd%3Adelegate-task%3Ab1", "Implement #1", "/tmp/wb1", "subagent", "running"),
-            ("thread:delegated-task:cmd%3Adelegate-task%3Ab2", "Implement #2", "/tmp/wb2", "subagent", "running"),
-            ("thread:delegated-task:cmd%3Adelegate-task%3Ab3", "Implement #3", "/tmp/wb3", "subagent", "running"),
-            ("thread:delegated-task:cmd%3Adelegate-task%3Ab4", "Implement #4", "/tmp/wb4", "subagent", "running"),
         ])
-        self.assertEqual(model_guard._active_builder_count(self.home), 4)
+        for number, title in ((1, "Opaque audit pass"), (2, "Builder 1: Smoked Tonal Glass")):
+            tid = f"thread:delegated-task:cmd%3Adelegate-task%3Aaaaaaaaa-1111-2222-3333-44444444444{number}"
+            self.assertNotEqual(model_guard.resolve_thread_role(tid, title, home=self.home, parent_thread="coord-wt-parent"),
+                                "builder", title)
 
-        # Even at cap 4 in a compiled Cargo repo, shared-checkout role="design" is allowed,
-        # while isolation="worktree" role="design" still counts as a builder and is denied.
+        # With no memory left for a builder, shared-checkout role="design" is still allowed,
+        # while isolation="worktree" role="design" counts as a builder and is denied.
+        full = patch.object(model_guard.agent_memory, "reserve_builders", return_value=0.0)
+        full.start()
+        self.addCleanup(full.stop)
         self.assertEqual(self.decide("mcp__t3-code__delegate_task", {
             "title": "Builder 2: Tactile Hardware",
             "role": "design",
@@ -1707,7 +1680,7 @@ class ModelGuardTests(unittest.TestCase):
             "target": {"model": "claude-sonnet-5-5"},
         }, cwd=str(cargo_dir))
         self.assertEqual(out_wt_design.get("permissionDecision"), "deny")
-        self.assertIn("cap 4", out_wt_design.get("permissionDecisionReason", ""))
+        self.assertIn("No memory for another builder", out_wt_design.get("permissionDecisionReason", ""))
 
 
 class NativeHookTests(unittest.TestCase):

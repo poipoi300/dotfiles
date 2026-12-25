@@ -1,4 +1,4 @@
-description = "Hardware tools: RGB, keyboard firmware, fans, sensors, disks, webcam, UPS; zram swap size"
+description = "Hardware tools: RGB, keyboard firmware, fans, sensors, disks, webcam, UPS; zram swap size, systemd-oomd"
 category    = "system"
 
 [packages]
@@ -9,4 +9,5 @@ aur    = ["opentabletdriver",
           "via-bin"]   # VIA keymap editor; the keyboard's hidraw access is system/etc/udev/rules.d/60-via.rules
 
 [units]
-system = ["coolercontrold.service"]
+# systemd-oomd only acts on slices that ask for it: the agents module's app-t3code-jobs.slice.
+system = ["coolercontrold.service", "systemd-oomd.service"]

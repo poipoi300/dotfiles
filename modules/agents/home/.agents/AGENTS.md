@@ -37,7 +37,7 @@ for normal variation. If you cannot arm a trigger, use the fallback as the
 timed check. If neither is available, say what to check next.
 
 Detach shell jobs over ~15 min from the agent session (e.g. `systemd-run --user`
-with a log/status file) or split them into shorter runs; in-process background
+running `agent-job`, with a log/status file) or split them into shorter runs; in-process background
 tools die when a turn closes or an idle scope is reaped (sometimes logged as
 user cancellation).
 
@@ -102,12 +102,16 @@ fixed, and a silent workaround leaves it broken for the next agent.
   timeout may lose a few minutes of work, never 30 or more. Pick the interval
   from the time per unit of work and the cost of a save. When running an
   existing tool that would lose more, say so before starting it.
-- Run simulations, benchmarks, soak tests and other jobs whose memory can grow
-  under a hard cap, one heavy job at a time (Linux: `systemd-run --user --scope
-  -q -p MemoryMax=4G -p MemorySwapMax=0 timeout 600 <command>`, sized to the
-  job). Put the cap in every delegate brief that runs one. An uncapped job can
-  freeze the user's desktop and wipe `/tmp`, so keep evidence worth having
-  outside `/tmp`.
+- Run builds, test suites, simulations, benchmarks and other jobs whose memory
+  can grow through `agent-job --mem 12G timeout 600 <command>` (Linux; not a
+  bare `systemd-run --scope`). It caps the job, and holds it back while memory is
+  short, so start what you need. Size the cap to the job: the bigger the cap, the
+  more has to be free. Exit 137: it hit its cap or was ended because memory ran
+  out. Exit 75: no memory within `--wait` (default 30m), nothing ran. Exit 125:
+  jobs can't be capped here, nothing ran. `agent-job --status` shows who holds
+  what. Put this in every delegate brief that runs such a job.
+  An uncapped job can freeze the user's desktop and wipe `/tmp`, so keep
+  evidence worth having outside `/tmp`.
 
 ## Model routing and usage
 

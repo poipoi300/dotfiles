@@ -1,0 +1,3 @@
+#!/bin/sh
+# Run one build, test or simulation under a memory cap, once its memory is free: agent-job --help
+exec python3 -I -B "$HOME/.agents/hooks/agent_memory.py" "$@"

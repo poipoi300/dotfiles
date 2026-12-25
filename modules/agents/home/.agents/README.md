@@ -265,8 +265,8 @@ for a new review or re-check or recycles it onto a new task, enforces review-rou
 loop/lane) and delegated builder follow-up turn caps (6 completed runs, automatic
 wake-ups excluded)
 without `[extend-review: <reason>]` / `[extend-builder: <reason>]`, blocks Claude `effort="max"` /
-`"ultrathink"` without `[max-effort: <reason>]`, enforces active builder concurrency caps (4 for
-compiled workspaces, 6 otherwise) and host RAM/disk/`/dev/shm` headroom before launching builders,
+`"ultrathink"` without `[max-effort: <reason>]`, launches a builder only when the memory it is
+expected to need is free (`hooks/agent_memory.py`), with disk and `/dev/shm` headroom,
 denies Claude parent-transcript forks (`Agent`/`Task` with `"fork"` `subagent_type`)
 above 150k tokens, denies Antigravity `invoke_subagent` calls inheriting a non-Gemini `3p` model,
 and requires `[ultra: <short reason>]` for rate-derived ultra-tier models (`>= 3x` provider

@@ -19,7 +19,8 @@ class IsolationHelperTests(unittest.TestCase):
         orig_root = Path("/original/root")
         sentinel_budget = object()
         sentinel_routing = object()
-        fake_model_guard = types.SimpleNamespace(routing=sentinel_routing)
+        fake_model_guard = types.SimpleNamespace(routing=sentinel_routing, agent_memory=types.SimpleNamespace(
+            slice_folder=None, _runtime_folder=None, _new_builders=None))
         fake_native = types.SimpleNamespace(
             ROOT=orig_root,
             budget=sentinel_budget,
@@ -42,6 +43,9 @@ class IsolationHelperTests(unittest.TestCase):
             self.assertIsNone(fake_native.budget)
             self.assertIsNone(fake_model_guard.routing)
             self.assertGreaterEqual(len(cleanups), 4)
+            for folder in (fake_model_guard.agent_memory.slice_folder, fake_model_guard.agent_memory._runtime_folder):
+                self.assertTrue(folder().is_relative_to(temp_root))
+            self.assertEqual(fake_model_guard.agent_memory._new_builders(0.0), [])
         finally:
             for fn, args, kwargs in reversed(cleanups):
                 fn(*args, **kwargs)
@@ -49,6 +53,7 @@ class IsolationHelperTests(unittest.TestCase):
         self.assertEqual(fake_native.ROOT, orig_root)
         self.assertIs(fake_native.budget, sentinel_budget)
         self.assertIs(fake_model_guard.routing, sentinel_routing)
+        self.assertEqual(set(vars(fake_model_guard.agent_memory).values()), {None})
         self.assertFalse(temp_root.exists())
 
 

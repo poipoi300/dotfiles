@@ -10,6 +10,7 @@ deployed as `~/.agents` and ported from the Windows setup.
 | MCP registry sync, skill links (`sync.py`), provider wrappers (`launch.py`, `bin/agent-*`, `bin/agy`), Skydive memory lifecycle (`skydive_memory.py`, `bin/agent-skydive`, `bin/skydive-memory`) | `home/.agents/` |
 | Ten role briefs and the Claude, Codex, Antigravity and Grok adapter generators | `home/.agents/roles/` |
 | Native hooks (route and model guards, RTK rewrite for Codex and Grok, Impeccable design feedback, registration) | `home/.agents/hooks/` |
+| Memory for agent jobs: `agent-job` (a hard cap, and a wait while memory is short, `hooks/agent_memory.py`) and the slice its jobs run in, where systemd-oomd (enabled by `hardware`) ends a job before memory pressure freezes the desktop | `home/.local/bin/`, `home/.config/systemd/user/` |
 | Tests | `home/.agents/tests/`, `home/.agents/hooks/tests/` |
 | RTK (github.com/rtk-ai/rtk) and the Impeccable engine, pinned and checksummed | `pkg/rtk/`, `pkg/impeccable-engine/` |
 

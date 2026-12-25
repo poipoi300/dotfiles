@@ -1,0 +1,10 @@
+[Unit]
+Description=Builds, tests and other jobs agents start with agent-job
+
+# Its parent, app-t3code.slice, is T3 Code's: that gives jobs the agents' low CPU share too.
+[Slice]
+# systemd-oomd (hardware module) ends the job that reclaims most when jobs stall on memory for this
+# long, instead of the whole desktop freezing until the kernel picks something.
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=50%
+ManagedOOMMemoryPressureDurationSec=10s
