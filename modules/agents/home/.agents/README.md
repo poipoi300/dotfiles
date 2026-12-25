@@ -328,8 +328,11 @@ Claude's RTK rewrite stays its own `rtk hook claude` hook. Native hook trust and
 lifecycle delivery still require acceptance in a fresh session. Shared script
 changes use the same path in both providers; do not maintain second provider copies.
 
-Codex runs these hooks only after they are trusted in its interactive TUI (hashes in
-`[hooks.state]` of `~/.codex/config.toml`); editing `hooks.json` requires trusting them again.
+Codex silently skips a hook until its hash is trusted (`[hooks.state]` of `~/.codex/config.toml`,
+keyed by the absolute path of `hooks.json`). `register.py sync` and `launch.py sync` record that
+trust for the hooks they generate, `register.py check` fails while Codex skips any, and a Claude
+session start restores records lost to a moved home (`hooks/codex_trust.py`). Hooks from plugins or
+repositories still need Codex's own approval.
 
 The Impeccable design hook runs the engine from `$IMPECCABLE_BIN`, the binary beside the skill
 (`skills/impeccable/scripts/bin/linux-<arch>/impeccable`), or `impeccable` on PATH, which the

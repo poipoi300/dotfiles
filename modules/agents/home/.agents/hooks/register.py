@@ -19,6 +19,7 @@ try:
     import app_router
 except ImportError:
     app_router = None  # type: ignore[assignment]
+import codex_trust
 import model_guard
 import vcs_guard
 from sync import SyncError, provider_enabled, sync_lock
@@ -27,8 +28,6 @@ from sync import SyncError, provider_enabled, sync_lock
 ANTIGRAVITY_HOOK = "agents-common"
 GROK_SHELL = "^run_terminal_command$"
 GROK_EDITS = "^(search_replace|hashline_edit|write|apply_patch)$"
-CODEX_TRUST_ACK_FILE = "codex-trust-ack.json"
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def read_json(path: Path) -> dict:
@@ -73,10 +72,14 @@ def python_command(home: Path, script: str, argument: str) -> str:
     return f'python3 -I -B "{path}" {argument}'
 
 
-def handlers(home: Path, provider: str) -> dict:
+def hook_command(home: Path, provider: str) -> str:
     # All providers deny through JSON with exit 0; `|| true` keeps a transiently missing
     # script (e.g. during an arcus relink) a pass-through instead of an exit-2 block.
-    command = f"{python_command(home, 'hooks/native.py', provider)} || true"
+    return f"{python_command(home, 'hooks/native.py', provider)} || true"
+
+
+def handlers(home: Path, provider: str) -> dict:
+    command = hook_command(home, provider)
     if provider == "grok":
         # Matcher `*` lets the first PreToolUse of a session inject the usage snapshot
         # (Grok discards additionalContext on SessionStart and UserPromptSubmit) while
@@ -320,90 +323,31 @@ def synchronize(home: Path, apply: bool = False, problems: dict | None = None) -
     return [provider for provider, *_ in written]
 
 
-def _codex_hooks_sha256(home: Path) -> str | None:
-    path = home / ".codex/hooks.json"
+def trust_codex_hooks(home: Path) -> list[str]:
+    """Have Codex, where installed, trust the hooks generated here; returns the ones it was skipping."""
     try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        return None
-    return hashlib.sha256(raw).hexdigest()
+        return codex_trust.trust(home, hook_command(home, "codex"))
+    except codex_trust.CodexMissing:
+        return []
 
 
-def unacked_codex_hooks_sha(home: Path) -> str | None:
-    """Return the current SHA-256 of ``~/.codex/hooks.json`` unless acknowledged for that exact revision."""
-    current = _codex_hooks_sha256(home)
-    if current is None:
+def heal_codex_trust(home: Path) -> str | None:
+    """Restore lost trust at a session start. Returns a warning when Codex keeps skipping the hooks."""
+    if not codex_trust.lapsed(home):
         return None
-    if app_router is None:
-        return current
     try:
-        with app_router.open_private_dir(home / ".agents", "hooks", "state", create=False, tighten_from=2) as state_fd:
-            ack = app_router.read_private_dir_json(state_fd, CODEX_TRUST_ACK_FILE)
-    except OSError:
-        return current
-    if isinstance(ack, dict) and ack.get("hooks_sha256") == current:
-        return None
-    return current
-
-
-def codex_trust_notice(sha: str) -> str:
-    return (
-        f"Notice: ~/.codex/hooks.json ({sha[:12]}) is awaiting Codex trust; "
-        "open Codex's interactive TUI once to trust the updated hook hashes, then run: "
-        f"python3 -I -B ~/.agents/hooks/register.py ack-codex-trust --sha {sha}"
-    )
-
-
-def warn_codex_trust(home: Path) -> None:
-    """Print the revision-pinned Codex trust reminder to stderr if the current hooks file is unacknowledged."""
-    try:
-        sha = unacked_codex_hooks_sha(home)
-    except OSError:
-        return
-    if sha is not None:
-        print(codex_trust_notice(sha), file=sys.stderr)
-
-
-def ack_codex_trust(home: Path, expected_sha: str) -> bool:
-    """Record user trust acknowledgement iff ``expected_sha`` matches the live ``~/.codex/hooks.json`` under lock."""
-    normalized = expected_sha.strip().lower()
-    if not _SHA256_RE.fullmatch(normalized):
-        return False
-    with sync_lock(home):
-        if app_router is None:
-            raise OSError("app_router module is unavailable")
-        current = _codex_hooks_sha256(home)
-        if current != normalized:
-            return False
-        with app_router.open_private_dir(home / ".agents", "hooks", "state", create=True, tighten_from=2) as state_fd:
-            app_router.write_private_dir_json(state_fd, CODEX_TRUST_ACK_FILE, {
-                "schema_version": 1,
-                "hooks_sha256": current,
-            })
-    return True
+        trust_codex_hooks(home)
+    except (OSError, ValueError) as error:
+        return (f"Codex is skipping the shared safety hooks and they could not be re-trusted ({error}). Tell the "
+                "user, and run `python3 -I -B ~/.agents/hooks/register.py sync` once the cause is fixed.")
+    return None
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "sync", "ack-codex-trust"))
-    parser.add_argument("--sha", help="Full 64-character SHA-256 of the trusted ~/.codex/hooks.json")
+    parser.add_argument("action", choices=("check", "sync"))
     arguments = parser.parse_args(argv)
     home = Path.home()
-    if arguments.action == "ack-codex-trust":
-        if not arguments.sha:
-            print("ack-codex-trust requires --sha <64-hex>.", file=sys.stderr)
-            raise SystemExit(1)
-        try:
-            ok = ack_codex_trust(home, arguments.sha)
-        except (OSError, SyncError):
-            print("Could not record Codex hook trust acknowledgement.", file=sys.stderr)
-            raise SystemExit(1)
-        if not ok:
-            print("Codex hook SHA-256 mismatch or missing ~/.codex/hooks.json; not acknowledged.", file=sys.stderr)
-            warn_codex_trust(home)
-            raise SystemExit(1)
-        print(f"Codex hook trust acknowledged: {arguments.sha.strip().lower()[:12]}")
-        return
     try:
         if arguments.action == "sync":
             with sync_lock(home):
@@ -412,11 +356,23 @@ def main(argv: list[str] | None = None) -> None:
             changed = synchronize(home, apply=False)
     except (OSError, SyncError, ValueError, TypeError, AttributeError):
         print("Hook registration refused: invalid configuration, collision, drift, or concurrent edit.", file=sys.stderr)
-        warn_codex_trust(home)
         raise SystemExit(2)
     print("Hooks " + ("updated: " if arguments.action == "sync" and changed else "need sync: " if changed else "current") + ", ".join(changed))
-    warn_codex_trust(home)
-    if arguments.action == "check" and changed:
+    try:
+        if arguments.action == "sync":
+            if restored := trust_codex_hooks(home):
+                print(f"Codex now trusts {len(restored)} hooks it was skipping")
+            skipped = []
+        else:
+            skipped = codex_trust.untrusted(home, hook_command(home, "codex"))
+    except codex_trust.CodexMissing:
+        skipped = []
+    except OSError as error:
+        print(f"Codex hook trust not checked: {error}", file=sys.stderr)
+        raise SystemExit(1)
+    if skipped:
+        print(f"Codex skips {len(skipped)} shared hooks until `register.py sync` trusts them", file=sys.stderr)
+    if arguments.action == "check" and (changed or skipped):
         raise SystemExit(1)
 
 

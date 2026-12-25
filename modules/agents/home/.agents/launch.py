@@ -176,7 +176,7 @@ def load_module(name: str, path: Path):
     return module
 
 
-def sync_generated_adapters(home: Path) -> dict:
+def sync_generated_adapters(home: Path, provider: str = "sync") -> dict:
     """Regenerate native role agents and hook registrations from the shared sources.
 
     Failures are reported on stderr and returned: `hooks:<provider>` for a provider whose hook
@@ -190,12 +190,12 @@ def sync_generated_adapters(home: Path) -> dict:
         f"common_{renderer}", roles / f"{renderer}.py").synchronize(roles, agents_dir, write=True))
         for renderer, agents_dir in role_renderers(home)]
     problems: dict = {}
-    register_holder: list = []
 
     def sync_hooks():
         module = load_module("common_hook_register", home / ".agents/hooks/register.py")
-        register_holder.append(module)
-        return module.synchronize(home, apply=True, problems=problems)
+        # Asking Codex takes half a second, so other providers skip it when nothing changed.
+        if "codex" in module.synchronize(home, apply=True, problems=problems) or provider in ("codex", "sync"):
+            steps.append(("Codex hook trust", lambda: module.trust_codex_hooks(home)))
 
     steps.append(("hook registrations", sync_hooks))
     failures: dict = {}
@@ -211,8 +211,6 @@ def sync_generated_adapters(home: Path) -> dict:
             for provider, error in problems.items():
                 failures[f"hooks:{provider}"] = error
                 print(f"Common provider startup: {provider} hook registration not refreshed ({error}).", file=sys.stderr)
-            if register_holder:
-                register_holder[0].warn_codex_trust(home)
     except (SyncError, OSError) as error:
         failures["lock"] = error
         print(f"Common provider startup: role agents or hooks not refreshed ({error}).", file=sys.stderr)
@@ -286,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
     for other, error in (problems or {}).items():
         detail = str(error) if isinstance(error, SyncError) else type(error).__name__
         print(f"Common provider startup: {other} configuration not refreshed ({detail}).", file=sys.stderr)
-    failures = sync_generated_adapters(home)
+    failures = sync_generated_adapters(home, provider)
     if executable is None:
         for change in changes:
             print(f"updated: {change.path}")

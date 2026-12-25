@@ -1,10 +1,9 @@
-"""Unit tests for the shared app router, cooperative rbw shell guardrail, provider wiring, and Codex trust ack."""
+"""Unit tests for the shared app router, cooperative rbw shell guardrail, and provider wiring."""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
-import hashlib
 from io import StringIO
 import json
 import os
@@ -684,53 +683,6 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")
 
-    def test_codex_trust_ack_lifecycle_and_refusal_notice(self):
-        codex_hooks = self.home / ".codex/hooks.json"
-        (self.home / ".claude").mkdir(parents=True)
-        with mock.patch.object(register.Path, "home", return_value=self.home):
-            out, err = StringIO(), StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
-                register.main(["sync"])
-            sha_a = hashlib.sha256(codex_hooks.read_bytes()).hexdigest()
-            self.assertIn(sha_a, err.getvalue())
-            self.assertEqual(register.unacked_codex_hooks_sha(self.home), sha_a)
-
-            # Matching ack clears the notice.
-            out, err = StringIO(), StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
-                register.main(["ack-codex-trust", "--sha", sha_a])
-            self.assertIsNone(register.unacked_codex_hooks_sha(self.home))
-
-            # Consecutive change without updated registrations (simulated crash/drift): refusal path still warns.
-            codex_hooks.write_text('{"hooks": {"Stop": []}}', encoding="utf-8")
-            sha_b = hashlib.sha256(codex_hooks.read_bytes()).hexdigest()
-            out, err = StringIO(), StringIO()
-            with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as exc:
-                register.main(["check"])
-            self.assertEqual(exc.exception.code, 2)
-            self.assertIn(sha_b, err.getvalue())
-
-            # Stale sha_a ack is rejected while file holds sha_b.
-            out, err = StringIO(), StringIO()
-            with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as exc:
-                register.main(["ack-codex-trust", "--sha", sha_a])
-            self.assertEqual(exc.exception.code, 1)
-            self.assertEqual(register.unacked_codex_hooks_sha(self.home), sha_b)
-
-            # Restoring sha_a bytes (rollback) automatically matches the existing ack again.
-            saved_a = register.json_text(register.generated({}, self.home, "codex"))
-            codex_hooks.write_bytes(saved_a)
-            self.assertEqual(hashlib.sha256(saved_a).hexdigest(), sha_a)
-            self.assertIsNone(register.unacked_codex_hooks_sha(self.home))
-
-            # Consecutive unacked update clears only when the matching sha_b is acknowledged.
-            codex_hooks.write_text('{"hooks": {"Stop": []}}', encoding="utf-8")
-            self.assertEqual(register.unacked_codex_hooks_sha(self.home), sha_b)
-            out, err = StringIO(), StringIO()
-            with redirect_stdout(out), redirect_stderr(err):
-                register.main(["ack-codex-trust", "--sha", sha_b])
-            self.assertIsNone(register.unacked_codex_hooks_sha(self.home))
-
     def test_unquoted_heredoc_literal_quotes_do_not_hide_rbw_substitution(self):
         # Single quotes and apostrophes are literal inside unquoted heredoc bodies.
         for command in (
@@ -825,12 +777,6 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         sessions.mkdir(parents=True)
         os.chmod(state, 0o700)
         os.chmod(sessions, 0o700)
-        codex_hooks = self.home / ".codex/hooks.json"
-        _write(codex_hooks, '{"hooks": {}}')
-        os.mkfifo(state / register.CODEX_TRUST_ACK_FILE, 0o600)
-        expected_sha = hashlib.sha256(codex_hooks.read_bytes()).hexdigest()
-        self.assertEqual(register.unacked_codex_hooks_sha(self.home), expected_sha)
-
         key = app_router._session_hash("claude", {"session_id": "s-fifo"})
         assert key is not None
         os.mkfifo(sessions / f"{key}.json", 0o600)

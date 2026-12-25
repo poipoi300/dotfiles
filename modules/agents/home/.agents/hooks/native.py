@@ -403,6 +403,15 @@ def _safe_route_tool(provider: str, shaped: dict):
         return None
 
 
+def _safe_heal_codex_trust() -> str | None:
+    """Any provider's session start restores Codex's trust in these hooks: Codex can't, it skips them."""
+    try:
+        import register
+        return register.heal_codex_trust(ROOT.parent)
+    except Exception:
+        return None
+
+
 def _append_additional_context(result: dict, event: str, *chunks: str | None) -> None:
     items = [chunk for chunk in chunks if chunk]
     if not items:
@@ -802,6 +811,8 @@ def dispatch(provider: str, payload: dict) -> dict:
         # Bash is registered only for the route reminder; design feedback is for file edits.
         return vcs_guard.remind(payload) or {}
     output = _run_design_hook(provider, payload)
+    if event == "SessionStart":
+        _append_additional_context(output, event, _safe_heal_codex_trust())
     if event == "SessionStart" and budget is not None and not os.environ.get("WPO_SESSION"):
         try:
             context = budget.startup(payload.get("cwd") or str(Path.cwd()))

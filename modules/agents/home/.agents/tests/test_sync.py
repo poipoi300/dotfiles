@@ -232,7 +232,7 @@ class SyncTests(unittest.TestCase):
         executable = str(Path(sys.executable).resolve())
         execv.assert_called_once_with(executable, [executable, "app-server", "--config", 'value with "quotes"'])
         apply.assert_called_once()
-        adapters.assert_called_once_with(self.home)
+        adapters.assert_called_once_with(self.home, "codex")
 
     def test_provider_is_found_on_path_but_never_the_wrapper_itself(self):
         launch = self.load_launch()
@@ -261,7 +261,7 @@ class SyncTests(unittest.TestCase):
              mock.patch.object(launch.os, "execv") as execv, mock.patch("sys.stdout", new_callable=StringIO):
             self.assertEqual(launch.main(["sync"]), 0)
         execv.assert_not_called()
-        adapters.assert_called_once_with(self.home)
+        adapters.assert_called_once_with(self.home, "sync")
         self.assertTrue((self.home / ".claude/skills/example").samefile(source))
         self.assertEqual(self.codex.read_bytes(), codex_before)  # no empty managed block is added
 
@@ -284,17 +284,12 @@ class SyncTests(unittest.TestCase):
              mock.patch("sys.stderr", new_callable=StringIO) as stderr:
             launch.sync_generated_adapters(self.home)
         self.assertEqual(stdout.getvalue(), "")
-        import hashlib
-        codex_sha = hashlib.sha256((self.home / ".codex/hooks.json").read_bytes()).hexdigest()
-        self.assertIn(f"ack-codex-trust --sha {codex_sha}", stderr.getvalue())
         roles = len(json.loads((MODULE.parent / "roles/catalog.json").read_text())["roles"])
         self.assertEqual(len(list((self.home / ".claude/agents").glob("*.md"))), roles)
         self.assertEqual(len(list((self.home / ".codex/agents").glob("*.toml"))), roles)
         codex_hooks = json.loads((self.home / ".codex/hooks.json").read_text())["hooks"]
         self.assertIn("SessionStart", codex_hooks)
         self.assertIn("UserPromptSubmit", codex_hooks)
-        reg = launch.load_module("test_reg", self.home / ".agents/hooks/register.py")
-        self.assertTrue(reg.ack_codex_trust(self.home, codex_sha))
         with mock.patch("sys.stdout", new_callable=StringIO) as stdout2, \
              mock.patch("sys.stderr", new_callable=StringIO) as stderr2:
             launch.sync_generated_adapters(self.home)
