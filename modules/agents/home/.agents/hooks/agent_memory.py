@@ -2,9 +2,9 @@
 
 `agent-job [--mem 12G] [--wait 30m] COMMAND...` runs one build, test, simulation or other job that
 can grow, in its own cgroup with a hard cap, once memory for it is free. Jobs run in
-`app-t3code-jobs.slice`, where systemd-oomd ends one before memory pressure freezes the machine (see
-the agents module's README). What runs, with which cap, is read from that slice, so there is no record
-that could go stale.
+`app-t3code-jobs.slice`, which holds them all to three quarters of memory; past that, systemd-oomd ends
+one. If the machine fills up all the same, the kernel ends a job first. What runs, with which cap, is
+read from that slice, so there is no record that could go stale.
 
 Agents set caps far above what a job takes: the median one peaks at an eighth of its cap. So the cap is
 only a limit, and an eighth of it is what a new job reserves, for its first minute; after that, free
@@ -46,7 +46,7 @@ POLL_SECONDS = 2.0
 NOTICE_SECONDS = 60.0
 EXIT_NO_ROOM = 75  # EX_TEMPFAIL
 EXIT_NO_CAP = 125  # as `timeout` and `env` do for their own failures
-OOM_SCORE_ADJ = 600  # the desktop and the agents run at 200 to 300
+OOM_SCORE_ADJ = 1000  # the highest: a job goes before even the largest game, at the desktop's 200 to 300
 
 
 @dataclass(frozen=True)
@@ -259,8 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     try:
         # If memory runs out all the same, the kernel should end a job, not the desktop or an agent.
-        score = Path("/proc/self/oom_score_adj")
-        score.write_text(str(max(OOM_SCORE_ADJ, int(score.read_text()))))
+        Path("/proc/self/oom_score_adj").write_text(str(OOM_SCORE_ADJ))
     except OSError:
         pass  # the cap holds without it
     become(command)
