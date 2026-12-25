@@ -1761,13 +1761,16 @@ def group_review_candidates(candidates: list[dict[str, object]]) -> list[list[di
     return titled_groups + list(unmatched_by_slug.values())
 
 
-# Where a message to an existing reviewer asks for another round: a sentence that opens with it, or a
-# message headed "Round 2" (but not "Round 2 note").
+# How a message to an existing reviewer asks for another round. "Verify" and "review" alone also occur
+# in ordinary notes ("one clarification: review the patch against 3d933e0"), so they count only with
+# the fixes, "again", or as the whole request.
 RECHECK_RE = re.compile(
     r"(?:^|[.!?:;\n]\s*|\s[-–—]\s*)(?:(?:please|now|then|so|and|(?:can|could)\s+you)\W+)*"
-    r"(?:re-?(?:review|check|verify)\b|verify\s+(?:the|my|our|these|those|that|they)\b|"
-    r"review(?:\s*(?:[.!?]|$)|\s+(?:it|this|again|the\s+(?:new|latest|diff|fix(?:es)?|changes?|branch|commit|patch))\b))"
-    r"|^\W*(?:(?:delta|final)\s+)?round\s*#?\s*[2-9]\b(?!\s+notes?\b)",
+    r"(?:re-?(?:review|check|verify)\b"
+    r"|(?:verify|review|check)\s+(?:(?:the|my|our|these|those|all|new|latest)\s+)*fix(?:es)?\b"
+    r"|review\s+(?:(?:it|this|everything)\s+)?again\b|review\s*(?:[.!?]\s*)?$)"
+    r"|\banother\s+(?:review|round|pass)\b"
+    r"|^\W*(?:(?:delta|final)\s+)?round\s*#?\s*[2-9]\s*(?:review\b|[:–—-]|$)",
     re.IGNORECASE,
 )
 

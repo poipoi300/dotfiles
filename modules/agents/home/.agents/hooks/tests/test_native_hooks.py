@@ -1610,6 +1610,11 @@ class ModelGuardTests(unittest.TestCase):
             "One added limit for your review, nothing else changes: run no cargo build while the game is open.",
             "Round 2 note: don't run cargo build while the game is open.",
             "Your re-review was cut off; pick it up where it stopped.",
+            "Round 2 was interrupted; please continue.",
+            "Quick note: verify the behavior on Python 3.14, not 3.12.",
+            "Heads up — verify that the config isn't modified on disk.",
+            "One clarification on scope: review the patch against 3d933e0, not HEAD~1.",
+            "Sorry, wrong path in the brief: review the changes in /path/to/worktree.",
             "A note on the candidate: at fac5533 its tests did not compile. The worktree now has them adapted.",
         ):
             self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {"threadId": adversary, "message": message}),
@@ -1619,7 +1624,8 @@ class ModelGuardTests(unittest.TestCase):
                         "I fixed R1-R3 in commit abc1234. Please re-review.",
                         "Pushed fixes in 954f48d — please re-check the diff.",
                         "Fixes are pushed in 954f48d. Can you verify the fixes?",
-                        "The builder pushed 954f48d for round 2. Please review."):
+                        "The builder pushed 954f48d for round 2. Please review.",
+                        "Done. Review it again, please.", "All fixed, so I need another round from you."):
             denied = self.decide("mcp__t3-code__t3_thread_send", {"threadId": adversary, "message": message})
             self.assertIn("fresh delegate_task", denied.get("permissionDecisionReason", ""), message)
 

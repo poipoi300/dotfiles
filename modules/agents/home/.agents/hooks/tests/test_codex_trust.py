@@ -37,19 +37,15 @@ def hooks():
     trusted, found = state(), []
     path = Path(os.path.realpath(home)) / "hooks.json"
     # A repository and a plugin that ship the very same hooks.
-    sources = [(path, "user", None), (Path("/repo/.codex/hooks.json"), "project", None), (path, "plugin", "p@market")]
-    for source_path, source, plugin in sources:
+    for source in (path, "/repo/.codex/hooks.json", "p@market"):
       for event, groups in json.loads(path.read_text())["hooks"].items():
         for g, group in enumerate(groups):
             for h, handler in enumerate(group["hooks"]):
                 snake = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
-                key = f"{plugin or source_path}:{snake}:{g}:{h}"
+                key = f"{source}:{snake}:{g}:{h}"
                 digest = "sha256:" + hashlib.sha256(json.dumps([group.get("matcher"), handler]).encode()).hexdigest()
                 saved = trusted.get(key, {}).get("trusted_hash")
-                found.append({"key": key, "command": handler["command"], "sourcePath": str(source_path), "currentHash": digest,
-                              "source": source, "pluginId": plugin, "handlerType": "command", "matcher": group.get("matcher"),
-                              "eventName": event[0].lower() + event[1:], "timeoutSec": handler.get("timeout", 600),
-                              "async": handler.get("async", False),
+                found.append({"key": key, "currentHash": digest,
                               "trustStatus": "trusted" if saved == digest else "modified" if saved else "untrusted"})
     return found
 for line in sys.stdin:
@@ -66,7 +62,9 @@ for line in sys.stdin:
         while True:
             print("{}", flush=True)
     if mode == "clingy":  # a child that keeps stdout open after this process is gone
-        subprocess.Popen(["sleep", "30"])
+        child = subprocess.Popen(["sleep", "30"])
+        with Path(__file__).with_name("children").open("a") as log:
+            log.write(f"{child.pid}\n")
     if request["method"] == "hooks/list":
         result = {"data": [{"hooks": [] if mode in ("off", "errors") else hooks(),
                             "errors": [{"message": "unclosed array"}] if mode == "errors" else []}]}
@@ -135,44 +133,49 @@ class CodexTrustTests(unittest.TestCase):
         path.parent.mkdir()
         path.write_text(json.dumps({"hooks": {"Interrupt": [{"hooks": [{"type": "command", "command": "other"}]}]}}))
         self.run_register("sync")
-        # Same command as ours, on another event; the fake adds copies from a repository and a plugin.
+        # Our command on another event, and a second copy of one of our hooks; the fake adds the whole
+        # file again as a repository's and as a plugin's.
         command = register.hook_command(self.home, "codex")
-        self.edit_hooks(lambda hooks: hooks["Interrupt"].append({"hooks": [{"type": "command", "command": command, "timeout": 5}]}))
+        self.edit_hooks(lambda hooks: (
+            hooks["Interrupt"].append({"hooks": [{"type": "command", "command": command, "timeout": 5}]}),
+            hooks["Stop"].append(hooks["Stop"][0])))
         (self.home / ".codex/config.toml").write_text("")
         codex_trust.trust(self.home, self.generated())
+        self.assertFalse(codex_trust.lapsed(self.home, self.generated()))  # or every session start would ask Codex again
         expected = sum(len(group["hooks"]) for groups in self.generated().values() for group in groups)
         self.assertEqual(len(self.records()), expected)
-        self.assertTrue(all(key.startswith(f"{path}:") and ":interrupt:" not in key for key in self.records()))
+        self.assertTrue(all(key.startswith(f"{path}:") and ":interrupt:" not in key and ":stop:1:" not in key for key in self.records()))
 
     def test_an_edited_generated_hook_is_reported_and_not_trusted(self):
         for edit in (lambda hooks: hooks["PreToolUse"][0].update(matcher="^Nothing$"),
                      lambda hooks: hooks["PreToolUse"][0]["hooks"][0].update({"async": True}),
+                     lambda hooks: hooks["PreToolUse"][0]["hooks"][0].update(statusMessage="Checking"),
                      lambda hooks: hooks["PreToolUse"][0]["hooks"][0].update(timeout=1)):
             (self.home / ".codex/hooks.json").unlink(missing_ok=True)
             (self.home / ".agents/hooks/state/registrations.json").unlink(missing_ok=True)
             self.run_register("sync")
             (self.home / ".codex/config.toml").write_text("")
             self.edit_hooks(edit)
-            with self.assertRaisesRegex(codex_trust.CodexTrustError, "did not load 1 of"):
+            with self.assertRaisesRegex(codex_trust.CodexTrustError, "1 generated hooks are edited"):
                 codex_trust.trust(self.home, self.generated())
             self.assertEqual((self.home / ".codex/config.toml").read_text(), "")
 
     def test_moved_home_is_healed_at_a_session_start(self):
         self.run_register("sync")
-        command = register.hook_command(self.home, "codex")
+        generated = self.generated()
         self.edit_hooks(lambda hooks: hooks.setdefault("Interrupt", []).append(
             {"hooks": [{"type": "command", "command": "untrusted by choice"}]}))
-        self.assertFalse(codex_trust.lapsed(self.home, command))
+        self.assertFalse(codex_trust.lapsed(self.home, generated))
         # Codex files records under the resolved folder, whatever link $HOME goes through.
         link = self.home.with_name("Linked")
         link.symlink_to(self.home)
-        self.assertFalse(codex_trust.lapsed(link, command))
+        self.assertFalse(codex_trust.lapsed(link, register.handlers(link, "codex")))
         config = self.home / ".codex/config.toml"
         config.write_text(config.read_text().replace(str(self.home), "/home/Old"))
-        self.assertTrue(codex_trust.lapsed(self.home, command))
+        self.assertTrue(codex_trust.lapsed(self.home, generated))
         with mock.patch.object(native, "ROOT", self.home / ".agents"), mock.patch.object(native, "budget", None):
             self.assertEqual(native.dispatch("claude", {"hook_event_name": "SessionStart"}), {})
-        self.assertFalse(codex_trust.lapsed(self.home, command))
+        self.assertFalse(codex_trust.lapsed(self.home, generated))
 
     def test_hooks_that_stay_off_are_reported_quickly_and_leave_nothing_behind(self):
         self.run_register("sync")
@@ -190,6 +193,19 @@ class CodexTrustTests(unittest.TestCase):
                     self.assertEqual(self.run_register("check")[0], 1)
                 self.assertLess(time.monotonic() - began, 6)
         self.assertEqual(subprocess.run(["pgrep", "-f", str(self.bin / "codex")], capture_output=True).stdout, b"")
+        children = (self.bin / "children").read_text().split()
+        self.assertTrue(children)
+        for child in children:
+            state = subprocess.run(["ps", "-o", "stat=", "-p", child], capture_output=True, text=True).stdout.strip()
+            self.assertIn(state[:1], ("", "Z"))  # gone, or dead and waiting for init to collect it
+
+    def test_a_codex_that_cannot_run_is_reported_and_blocks_no_start(self):
+        (self.bin / "codex").write_text("not a program")
+        code, output = self.run_register("sync")
+        self.assertEqual(code, 1)
+        self.assertIn("Codex skips the shared hooks", output)
+        self.assertEqual(self.run_register("check")[0], 1)
+        self.assertIn("could not be re-trusted", register.heal_codex_trust(self.home))
 
     def test_hooks_register_before_arcus_links_this_module(self):
         with mock.patch.object(register, "codex_trust", None):

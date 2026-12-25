@@ -51,7 +51,7 @@ def _append(state: Path, row: dict) -> None:
     if path.exists() and path.stat().st_size > MAX_LOG_BYTES:
         os.replace(path, path.with_suffix(".jsonl.1"))
     # One write to an append-only descriptor, so parallel sessions never interleave rows.
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         os.write(descriptor, json.dumps(row).encode() + b"\n")
     finally:

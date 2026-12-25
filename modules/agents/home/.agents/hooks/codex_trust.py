@@ -49,15 +49,12 @@ def _app_server(home: Path) -> Iterator[Call]:
     if not (home / ".codex/hooks.json").is_file():
         raise CodexMissing("Codex has no hooks here")
     environment = {**os.environ, "HOME": str(home), "CODEX_HOME": str(home / ".codex")}
-    process = subprocess.Popen([str(executable), "app-server"], cwd=home, env=environment, start_new_session=True,
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + TIMEOUT_SECONDS
     pending = b""
     sent = 0
 
     def send(message: dict) -> None:
         process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
-        process.stdin.flush()
 
     def next_line() -> bytes:
         nonlocal pending
@@ -87,55 +84,67 @@ def _app_server(home: Path) -> Iterator[Call]:
             return reply["result"]
 
     try:
-        call("initialize", {"clientInfo": {"name": "agents-hook-trust", "version": "1"}})
-        send({"method": "initialized"})
-        yield call
-    except (BrokenPipeError, ValueError, KeyError, TypeError, AttributeError) as error:
-        raise CodexTrustError(f"codex app-server gave an unusable reply ({type(error).__name__})") from error
-    finally:
-        # The group too: a child of Codex holding stdout open must neither linger nor block this.
+        process = subprocess.Popen([str(executable), "app-server"], cwd=home, env=environment, start_new_session=True,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.stdout.close()
-        try:
+            call("initialize", {"clientInfo": {"name": "agents-hook-trust", "version": "1"}})
+            send({"method": "initialized"})
+            yield call
+        finally:
+            # The group too: a child of Codex holding stdout open must neither linger nor block this.
+            os.killpg(process.pid, signal.SIGKILL)  # not reaped yet, so the group still exists
             process.stdin.close()
-        except BrokenPipeError:
-            pass
-        process.wait(timeout=5)
+            process.stdout.close()
+            process.wait(timeout=5)
+    except CodexTrustError:
+        raise
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:
+        # One kind of error, because callers must treat all of them as "not trusted" and carry on.
+        raise CodexTrustError(f"codex app-server failed ({type(error).__name__}: {error})") from error
 
 
-def _identity(event: str, matcher: str | None, handler: dict) -> tuple:
-    return (event[0].lower() + event[1:], matcher, handler["command"], handler["timeout"], handler.get("async", False))
+def _generated_keys(home: Path, generated: Handlers) -> tuple[set[str], int]:
+    """The keys Codex gives the generated hooks in hooks.json, and how many of them the file lacks.
+
+    A hook counts only if its whole entry is as generated, and once: an entry with any field edited or
+    added, or an extra copy, is somebody else's.
+    """
+    def entries(hooks: Handlers) -> Iterator[tuple[tuple, str]]:
+        for event, groups in hooks.items():
+            for position, group in enumerate(groups):
+                rest = {name: value for name, value in group.items() if name != "hooks"}
+                for index, handler in enumerate(group["hooks"]):
+                    # Codex keys a hook by the file in its resolved folder, the snake-case event, and its position.
+                    snake = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+                    yield (event, rest, handler), f"{path}:{snake}:{position}:{index}"
+
+    path = Path(os.path.realpath(home / ".codex")) / "hooks.json"
+    missing = [entry for entry, _ in entries(generated)]
+    keys = set()
+    try:
+        for entry, key in entries(json.loads(path.read_bytes())["hooks"]):
+            if entry in missing:
+                missing.remove(entry)
+                keys.add(key)
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise CodexTrustError(f"{path} is not usable ({type(error).__name__})") from error
+    return keys, len(missing)
 
 
 def _untrusted(call: Call, home: Path, generated: Handlers) -> dict[str, str]:
-    """`{key: current hash}` of the generated hooks Codex would skip.
-
-    An entry counts only if everything that decides what it does is as generated: one with the same
-    command but another matcher, or made asynchronous, is somebody's edit.
-    """
-    hooks_file = os.path.realpath(home / ".codex/hooks.json")
-    expected = {_identity(event, group.get("matcher"), handler)
-                for event, groups in generated.items() for group in groups for handler in group["hooks"]}
-    loaded, skipped = set(), {}
+    """`{key: current hash}` of the generated hooks Codex would skip."""
+    keys, missing = _generated_keys(home, generated)
+    if missing:
+        raise CodexTrustError(f"{missing} generated hooks are edited in or missing from hooks.json")
+    loaded = {}
     for entry in call("hooks/list", {"cwds": [str(home)]})["data"]:
         if entry.get("errors"):
             raise CodexTrustError(f"Codex could not load its hooks: {entry['errors'][0].get('message')}")
-        for hook in entry["hooks"]:
-            if (hook["source"], hook.get("pluginId"), hook["handlerType"]) != ("user", None, "command"):
-                continue
-            identity = (hook["eventName"], hook.get("matcher"), hook["command"], hook["timeoutSec"], hook.get("async", False))
-            if os.path.realpath(hook["sourcePath"]) != hooks_file or identity not in expected:
-                continue
-            loaded.add(identity)
-            if hook["trustStatus"] in ("untrusted", "modified"):
-                skipped[hook["key"]] = hook["currentHash"]
-    if missing := expected - loaded:
-        raise CodexTrustError(f"Codex did not load {len(missing)} of {len(expected)} shared hooks (hooks turned off in "
-                              "its config, or hooks.json edited)")
-    return skipped
+        loaded |= {hook["key"]: hook for hook in entry["hooks"] if hook["key"] in keys}
+    if len(loaded) < len(keys):
+        raise CodexTrustError(f"Codex did not load {len(keys) - len(loaded)} of {len(keys)} shared hooks (are hooks "
+                              "turned off in its config?)")
+    return {key: hook["currentHash"] for key, hook in loaded.items() if hook["trustStatus"] in ("untrusted", "modified")}
 
 
 def untrusted(home: Path, generated: Handlers) -> list[str]:
@@ -159,23 +168,18 @@ def trust(home: Path, generated: Handlers) -> list[str]:
     return sorted(pending)
 
 
-def lapsed(home: Path, command: str) -> bool:
-    """True when a hook in hooks.json that runs exactly `command` has no trust record.
+def lapsed(home: Path, generated: Handlers) -> bool:
+    """True when a generated hook in hooks.json has no trust record.
 
     Costs two small file reads, so it can run at every session start. It sees a renamed home or
     a lost record; a changed hook is trusted by the sync that changes it.
     """
-    # Codex keys the record by the resolved folder, the snake-case event, and the hook's position.
-    folder = Path(os.path.realpath(home / ".codex"))
     try:
-        keys = {f"{folder / 'hooks.json'}:{re.sub(r'(?<!^)(?=[A-Z])', '_', event).lower()}:{position}:{index}"
-                for event, groups in json.loads((folder / "hooks.json").read_bytes())["hooks"].items()
-                for position, group in enumerate(groups) for index, handler in enumerate(group["hooks"])
-                if handler.get("command") == command}
+        keys, _ = _generated_keys(home, generated)
+    except OSError:
+        return False  # Codex has no shared hooks here, or `register.py check` has to report them
+    try:
+        records = tomllib.loads((home / ".codex/config.toml").read_text(encoding="utf-8"))["hooks"]["state"]
+        return not all(records.get(key, {}).get("trusted_hash") for key in keys)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return False  # Codex has no shared hooks here
-    try:
-        records = tomllib.loads((folder / "config.toml").read_text(encoding="utf-8"))["hooks"]["state"]
-    except (OSError, ValueError, KeyError, TypeError):
-        records = {}
-    return not keys <= set(records)
+        return bool(keys)

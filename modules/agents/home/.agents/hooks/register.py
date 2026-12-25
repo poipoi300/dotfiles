@@ -339,12 +339,12 @@ def trust_codex_hooks(home: Path) -> list[str]:
 
 def heal_codex_trust(home: Path) -> str | None:
     """Restore lost trust at a session start. Returns a warning when Codex keeps skipping the hooks."""
-    command = hook_command(home, "codex")
-    if codex_trust is None or not codex_trust.lapsed(home, command):
+    generated = handlers(home, "codex")
+    if codex_trust is None or not codex_trust.lapsed(home, generated):
         return None
     try:
         with sync_lock(home):  # sessions often start together, and sync.py writes the same config
-            if codex_trust.lapsed(home, command):
+            if codex_trust.lapsed(home, generated):
                 trust_codex_hooks(home)
     except (OSError, ValueError, SyncError) as error:
         return (f"Codex is skipping the shared safety hooks and they could not be re-trusted ({error}). Tell the "

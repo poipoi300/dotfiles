@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
@@ -62,6 +63,13 @@ class DenialTests(unittest.TestCase):
         for broken in (None, types.SimpleNamespace(report=lambda *_: {}["missing"])):
             with patch.object(native, "denials", broken):
                 self.assertEqual(native._safe_report_denial("claude", {}, deny("No.")), deny("No."))
+
+    def test_a_log_that_nobody_reads_from_does_not_hold_up_the_denial(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(self.state / denials.LOG_FILE)
+        signal.alarm(5)  # opening a pipe without a reader blocks for good
+        self.addCleanup(signal.alarm, 0)
+        self.assertIn("No.", json.dumps(denials.report("claude", {"tool_name": "Agent"}, deny("No."), self.state)))
 
     def test_a_truncated_line_is_skipped(self):
         denials.report("claude", {"tool_name": "Agent"}, deny("No."), self.state)
