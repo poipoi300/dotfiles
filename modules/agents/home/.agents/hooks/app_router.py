@@ -1356,7 +1356,9 @@ def route_prompt(provider: str, payload: dict, root: Path) -> str:
     if not manifests:
         return ""
     prompt = payload.get("prompt") if isinstance(payload.get("prompt"), str) else payload.get("last_user_input")
-    prompt_text = prompt if isinstance(prompt, str) else ""
+    # T3 Code puts its own instructions, which name its browser tools, before every Antigravity prompt.
+    prompt_text = re.sub(r"<t3_code_instructions>.*?(?:</t3_code_instructions>|\Z)", "", prompt if isinstance(prompt, str) else "",
+                         flags=re.DOTALL)
     cwd = _resolve_cwd(payload)
     decision = select_candidates(manifests, prompt_text, cwd)
     expanded = _expand_requires(manifests, decision.full_targets)

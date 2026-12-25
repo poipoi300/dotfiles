@@ -175,6 +175,13 @@ class RouterSkillTests(unittest.TestCase):
                 self.assertNotIn("Synthetic vector procedure.", full)
                 self.assertEqual(submit("Try mesh-cli again"), "")
 
+    def test_instructions_t3_code_puts_before_a_prompt_do_not_route(self):
+        wrapped = "<t3_code_instructions>\n{}\n</t3_code_instructions>\n\n<user_request>\n{}\n</user_request>"
+        for number, (instructions, request, routed) in enumerate((("mesh-cli", "Review this diff.", False),
+                                                                  ("Be brief.", "mesh-cli", True))):
+            payload = {"last_user_input": wrapped.format(instructions, request), "session_id": f"wrapped-{number}"}
+            self.assertEqual(bool(app_router.route_prompt("antigravity", payload, self.root)), routed, request)
+
     def test_tool_activation_and_prompt_share_session_state(self):
         payload = {"session_id": "tool-first", "tool_name": "Bash", "tool_input": {"command": "mesh-cli --help"}}
         routed = app_router.route_tool("codex", payload, self.root)
