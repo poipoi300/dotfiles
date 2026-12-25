@@ -84,7 +84,8 @@ calls across Claude, Codex, Grok, and Antigravity:
 - **Review-round & builder-turn caps:** blocks review/adversary delegates and
   native reviewer continuations past **5 rounds** per loop/lane
   (`AGENTS_MAX_REVIEW_ROUNDS` overrides) and blocks builder follow-ups past
-  **6 completed runs/turns** (`AGENTS_MAX_BUILDER_RUNS` overrides). For approved
+  **6 completed runs/turns** (`AGENTS_MAX_BUILDER_RUNS` overrides; automatic
+  wake-ups don't count). For approved
   review extensions use the caller metadata in `agent-roles`. For approved
   builder extensions use `[extend-builder: <reason>]` in the builder message.
 

@@ -11,7 +11,7 @@ Enforces model-agnostic checks without hardcoding model version slugs:
 8. Require an explicit `[ultra: <reason>]` opt-in when delegating to an ultra-tier model
    (blended token rate >= 3x the provider's standard tier in live local rate metadata).
 9. Enforce review-round caps (default 5 per loop/lane) and delegated builder follow-up turn caps
-   (default 6 completed runs via `t3_thread_send`) unless explicitly opted in with
+   (default 6 completed runs, automatic wake-ups excluded) unless explicitly opted in with
    `[extend-review: <reason>]` / `[extend-builder: <reason>]`.
 """
 
@@ -249,6 +249,14 @@ REVIEW_SEND_MSG_RE = re.compile(
     r"round\s*[2-9]\s+delta\s+verification\b|"
     r"act\s+as\s+(?:the\s+)?review\s+sub-?agent\b)|"
     r"\breview\s+only\.\s*do\s+not\s+edit\b)",
+    re.IGNORECASE,
+)
+# "Review round 1 came back CHANGES. Fix the findings" hands a builder its results. It needs both the
+# result near the start and the request to fix: review requests often quote one or the other.
+REVIEW_RESULT_RE = re.compile(r"\b(?:(?:is|are|came)\s+back|(?:is|are)\s+resolved)\b", re.IGNORECASE)
+REVIEW_RESULT_HEAD_CHARS = 300
+FIX_REQUEST_RE = re.compile(
+    r"(?<!not )(?<!never )(?<!n['’]t )\bfix\s+(?:the|these|those|them|all|both|each|every|findings|R\d+)\b",
     re.IGNORECASE,
 )
 ISSUE_NUM_RE = re.compile(r"#(\d+)\b")
@@ -528,9 +536,9 @@ def _check_claude_fork(payload: dict) -> dict | None:
         return None
     if isinstance(tool_input.get("resume"), str) and tool_input["resume"].strip():
         return None
+    # Without a type, Claude Code starts a fresh general-purpose agent, not a fork.
     subagent_type = tool_input.get("subagent_type")
-    is_fork = not isinstance(subagent_type, str) or not subagent_type.strip() or subagent_type.strip().lower() == "fork"
-    if not is_fork:
+    if not isinstance(subagent_type, str) or subagent_type.strip().lower() != "fork":
         return None
     ctx = _latest_claude_context_tokens(payload.get("transcript_path"))
     if ctx is not None and ctx > FORK_CONTEXT_LIMIT:
@@ -1030,8 +1038,17 @@ def _review_extension_approved(tool: str, unit: dict) -> bool:
     return _has_leading_extension_opt_in(unit, "extend-review", keys)
 
 
+# True for a run `r` that no agent asked for: the provider or T3 woke the thread because a background
+# command or delegated task finished, or the server restarted.
+WAKEUP_RUN_SQL = (
+    "EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m "
+    "WHERE m.message_id = json_extract(r.payload_json, '$.userMessageId') "
+    "AND json_extract(m.payload_json, '$.creationSource') IN ('provider', 'server'))"
+)
+
+
 def _statev2_completed_run_count(thread_id: str, home: Path) -> int:
-    """Count completed runs for one thread in T3's read-only statev2 projection."""
+    """Count the completed runs another agent asked of one thread in T3's read-only statev2 projection."""
     db_path = home / ".t3/userdata/statev2.sqlite"
     if not db_path.is_file():
         return 0
@@ -1039,8 +1056,8 @@ def _statev2_completed_run_count(thread_id: str, home: Path) -> int:
         conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.5)
         try:
             row = conn.execute(
-                "SELECT COUNT(*) FROM orchestration_v2_projection_runs "
-                "WHERE thread_id = ? AND status = 'completed'",
+                "SELECT COUNT(*) FROM orchestration_v2_projection_runs r "
+                f"WHERE r.thread_id = ? AND r.status = 'completed' AND NOT {WAKEUP_RUN_SQL}",
                 (thread_id,),
             ).fetchone()
         finally:
@@ -1879,6 +1896,13 @@ def group_review_candidates(candidates: list[dict[str, object]]) -> list[list[di
     return titled_groups + list(unmatched_by_slug.values())
 
 
+def _requests_review(message: str) -> bool:
+    """True when a message asks its reader to review, not when it reports a review and asks for fixes."""
+    if not REVIEW_SEND_MSG_RE.search(message):
+        return False
+    return not (REVIEW_RESULT_RE.search(message[:REVIEW_RESULT_HEAD_CHARS]) and FIX_REQUEST_RE.search(message))
+
+
 def _check_thread_send(payload: dict, home: Path | None = None) -> dict | None:
     if payload.get("tool_name") not in THREAD_SEND_TOOLS:
         return None
@@ -1905,7 +1929,7 @@ def _check_thread_send(payload: dict, home: Path | None = None) -> dict | None:
         else "builder"
     )
     is_review_thread = is_child and role in ("review", "adversary")
-    if is_review_thread or (is_child and msg and REVIEW_SEND_MSG_RE.search(msg)):
+    if is_review_thread or (is_child and _requests_review(msg)):
         return _deny(
             "Every new delegate review or re-check must be a fresh delegate_task (with brief, ledger, and diff), "
             "never t3_thread_send. Launch a new delegate_task instead."
@@ -3291,7 +3315,7 @@ def _check_native_continuation(
     if not matches:
         inferred = classify_thread_role(target, summary, body=body) if (target or summary) else "builder"
         if inferred not in ("review", "adversary"):
-            if body and REVIEW_SEND_MSG_RE.search(_strip_leading_directives(body)):
+            if _requests_review(_strip_leading_directives(body)):
                 inferred = _review_lane(target, summary, body)
             else:
                 return None

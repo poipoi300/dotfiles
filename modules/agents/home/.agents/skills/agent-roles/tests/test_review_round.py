@@ -60,7 +60,12 @@ def _init_statev2(home: Path) -> Path:
         )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runs "
-            "(run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT)"
+            "(run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT, "
+            "payload_json TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS orchestration_v2_projection_messages "
+            "(message_id TEXT PRIMARY KEY, payload_json TEXT)"
         )
         conn.commit()
     finally:
@@ -92,7 +97,7 @@ def _append_statev2_thread(
         )
         completed_at = ts if status not in ("running", "starting", "preparing", "queued") else None
         conn.execute(
-            "INSERT OR REPLACE INTO orchestration_v2_projection_runs VALUES (?, ?, 1, ?, ?, ?)",
+            "INSERT OR REPLACE INTO orchestration_v2_projection_runs VALUES (?, ?, 1, ?, ?, ?, '{}')",
             (f"run:{thread_id}", thread_id, status, ts, completed_at),
         )
         conn.commit()

@@ -263,11 +263,12 @@ config. `hooks/model_guard.py` guards subagent, delegate, and thread calls (`Age
 `t3_thread_send`, `t3_thread_configure`): it default-denies delegated/subagent children from
 spawning nested subagents unless explicitly authorized, denies `t3_thread_send` for reviews,
 re-reviews, or recycling delegated threads onto new tasks, enforces review-round caps (5 per
-loop/lane) and delegated builder follow-up turn caps (6 completed runs via `t3_thread_send`)
+loop/lane) and delegated builder follow-up turn caps (6 completed runs, automatic
+wake-ups excluded)
 without `[extend-review: <reason>]` / `[extend-builder: <reason>]`, blocks Claude `effort="max"` /
 `"ultrathink"` without `[max-effort: <reason>]`, enforces active builder concurrency caps (4 for
 compiled workspaces, 6 otherwise) and host RAM/disk/`/dev/shm` headroom before launching builders,
-denies Claude parent-transcript forks (`Agent`/`Task` with omitted or `"fork"` `subagent_type`)
+denies Claude parent-transcript forks (`Agent`/`Task` with `"fork"` `subagent_type`)
 above 150k tokens, denies Antigravity `invoke_subagent` calls inheriting a non-Gemini `3p` model,
 and requires `[ultra: <short reason>]` for rate-derived ultra-tier models (`>= 3x` provider
 standard rate). Agents aren't told about routes: `hooks/vcs_guard.py` denies a commit on the default

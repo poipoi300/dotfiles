@@ -173,7 +173,11 @@ class ResourceWatchTests(unittest.TestCase):
         )
         conn.execute(
             "CREATE TABLE orchestration_v2_projection_runs "
-            "(run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT)"
+            "(run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT, "
+            "payload_json TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, payload_json TEXT)"
         )
         for idx, (tid, title, wt, parent_id, status, updated_at, requested_at) in enumerate(rows):
             payload: dict[str, object] = {"lineage": {"relationshipToParent": "subagent", "parentThreadId": parent_id}}
@@ -188,13 +192,18 @@ class ResourceWatchTests(unittest.TestCase):
                 (tid, title, updated_at, archived_at, None, json.dumps(payload)),
             )
             conn.execute(
-                "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?)",
-                (f"run-{idx}", tid, 1, status, requested_at, completed_at),
+                "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (f"run-{idx}", tid, 1, status, requested_at, completed_at, "{}"),
             )
-        for ridx, (tid, ordinal, status, req_at, comp_at) in enumerate(extra_runs):
+        for ridx, (tid, ordinal, status, req_at, comp_at, *source) in enumerate(extra_runs):
             conn.execute(
-                "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?)",
-                (f"extra-{ridx}", tid, ordinal, status, req_at, comp_at),
+                "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?)",
+                (f"message-{ridx}", json.dumps({"creationSource": source[0] if source else "mcp"})),
+            )
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (f"extra-{ridx}", tid, ordinal, status, req_at, comp_at,
+                 json.dumps({"userMessageId": f"message-{ridx}"})),
             )
         conn.commit()
         conn.close()
@@ -426,6 +435,9 @@ class ResourceWatchTests(unittest.TestCase):
             *[("thread:delegated-task:cmd%3Adelegate-task%3Asurvey-codec", i, "completed", ts, ts) for i in range(2, 7)],
             ("thread:delegated-task:cmd%3Adelegate-task%3Apr89-review-r5", 2, "failed", ts, ts),
             ("thread:delegated-task:cmd%3Adelegate-task%3Aworker-ok", 2, "completed", ts, ts),
+            # Background-command wake-ups are not follow-ups.
+            *[("thread:delegated-task:cmd%3Adelegate-task%3Aworker-ok", i, "completed", ts, ts, source)
+              for i, source in enumerate(["provider", "server"] * 5, start=3)],
         ]
         self._seed_statev2(rows, extra_runs=extra, settled_ids=settled)
         now_ts = resource_watch._parse_iso_ts("2026-11-28T12:30:00Z")

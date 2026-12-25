@@ -311,7 +311,7 @@ def loop_anomalies(
                 "  json_extract(t.payload_json, '$.delegation.role'),"
                 "  json_extract(t.payload_json, '$.lineage.role')"
                 "), "
-                "r.ordinal, r.status, r.requested_at, r.completed_at "
+                f"r.ordinal, r.status, r.requested_at, r.completed_at, {model_guard.WAKEUP_RUN_SQL} "
                 "FROM orchestration_v2_projection_threads t "
                 "JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id "
                 "WHERE t.archived_at IS NULL AND t.deleted_at IS NULL "
@@ -327,7 +327,7 @@ def loop_anomalies(
     now = time.time() if now_ts is None else now_ts
     lookback_s = max(0.0, lookback_hours * 3600.0)
     threads: dict[str, dict[str, object]] = {}
-    for tid, title, updated_at, wt, parent_id, settled_at, payload_role, _ordinal, status, req_at, comp_at in rows:
+    for tid, title, updated_at, wt, parent_id, settled_at, payload_role, _ordinal, status, req_at, comp_at, wakeup in rows:
         if not isinstance(tid, str):
             continue
         if parent_thread and parent_id != parent_thread:
@@ -351,7 +351,7 @@ def loop_anomalies(
             threads[tid] = entry
         elif row_ts is not None and (not isinstance(entry["latest_ts"], float) or row_ts > entry["latest_ts"]):
             entry["latest_ts"] = row_ts
-        if status == "completed":
+        if status == "completed" and not wakeup:
             entry["completed_runs"] = int(entry["completed_runs"]) + 1
 
     role_store = model_guard._load_delegate_roles(home, now_ts=now)

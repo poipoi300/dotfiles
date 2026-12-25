@@ -78,7 +78,10 @@ class ModelGuardTests(unittest.TestCase):
             return native.dispatch("claude", payload).get("hookSpecificOutput", {})
 
     def _seed_statev2(self, threads: list[tuple], *, extra_runs: list[tuple] = ()) -> None:
-        """Create a T3 statev2.sqlite projection matching live thread/run columns."""
+        """Create a T3 statev2.sqlite projection matching live thread/run/message columns.
+
+        An extra run's optional sixth value is the `creationSource` of the message that started it.
+        """
         db = self.home / ".t3/userdata/statev2.sqlite"
         db.parent.mkdir(parents=True, exist_ok=True)
         db.unlink(missing_ok=True)
@@ -90,7 +93,11 @@ class ModelGuardTests(unittest.TestCase):
             )
             conn.execute(
                 "CREATE TABLE orchestration_v2_projection_runs "
-                "(run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT)"
+                "(run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT, requested_at TEXT, completed_at TEXT, "
+                "payload_json TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, payload_json TEXT)"
             )
             for idx, row in enumerate(threads):
                 tid, title, wt, rel, status = row[:5]
@@ -113,13 +120,18 @@ class ModelGuardTests(unittest.TestCase):
                 )
                 completed_at = "2026-11-26T00:00:00Z" if status not in ("running", "starting", "preparing", "queued") else None
                 conn.execute(
-                    "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?)",
-                    (f"run:{idx}", tid, 1, status, updated_at, completed_at),
+                    "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (f"run:{idx}", tid, 1, status, updated_at, completed_at, "{}"),
                 )
-            for ridx, (tid, ordinal, status, req_at, comp_at) in enumerate(extra_runs):
+            for ridx, (tid, ordinal, status, req_at, comp_at, *source) in enumerate(extra_runs):
                 conn.execute(
-                    "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?)",
-                    (f"extra:{ridx}", tid, ordinal, status, req_at, comp_at),
+                    "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?)",
+                    (f"message:{ridx}", json.dumps({"creationSource": source[0] if source else "mcp"})),
+                )
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (f"extra:{ridx}", tid, ordinal, status, req_at, comp_at,
+                     json.dumps({"userMessageId": f"message:{ridx}"})),
                 )
             conn.commit()
         finally:
@@ -155,14 +167,14 @@ class ModelGuardTests(unittest.TestCase):
             "type": "assistant",
             "message": {"usage": {"input_tokens": 500, "cache_read_input_tokens": 180_000, "cache_creation_input_tokens": 1000}},
         }) + "\n", encoding="utf-8")
-        # Omitted subagent_type or explicit "fork" over 150k -> denied.
-        for inp in ({"prompt": "do work"}, {"prompt": "do work", "subagent_type": "fork"}):
-            out = self.decide("Agent", inp, transcript_path=str(transcript))
-            self.assertEqual(out["permissionDecision"], "deny")
-            self.assertIn("150k", out["permissionDecisionReason"])
-        # Explicit non-fork subagent_type over 150k -> allowed.
-        self.assertEqual(self.decide("Agent", {"prompt": "do work", "subagent_type": "Explore"},
-                                     transcript_path=str(transcript)), {})
+        fork = {"prompt": "do work", "subagent_type": "fork"}
+        out = self.decide("Agent", fork, transcript_path=str(transcript))
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("150k", out["permissionDecisionReason"])
+        # Over 150k, a fresh agent is allowed: a named type, or no type (Claude Code then starts general-purpose).
+        for fresh in ({"prompt": "do work", "subagent_type": "Explore"}, {"prompt": "do work"},
+                      {"prompt": "do work", "subagent_type": " "}):
+            self.assertEqual(self.decide("Agent", fresh, transcript_path=str(transcript)), {}, fresh)
         # Large >128 KiB tool_result at transcript tail does not hide an earlier >150k assistant usage entry.
         assistant_line = json.dumps({
             "type": "assistant",
@@ -170,14 +182,14 @@ class ModelGuardTests(unittest.TestCase):
         })
         huge_tail = json.dumps({"type": "user", "content": "x" * 200_000})
         transcript.write_text(assistant_line + "\n" + huge_tail + "\n", encoding="utf-8")
-        out = self.decide("Agent", {"prompt": "do work"}, transcript_path=str(transcript))
+        out = self.decide("Agent", fork, transcript_path=str(transcript))
         self.assertEqual(out["permissionDecision"], "deny")
         # Under 150k -> fork allowed.
         transcript.write_text(json.dumps({
             "type": "assistant",
             "message": {"usage": {"input_tokens": 500, "cache_read_input_tokens": 80_000, "cache_creation_input_tokens": 0}},
         }) + "\n", encoding="utf-8")
-        self.assertEqual(self.decide("Agent", {"prompt": "do work"}, transcript_path=str(transcript)), {})
+        self.assertEqual(self.decide("Agent", fork, transcript_path=str(transcript)), {})
 
     def test_mid_session_budget_refreshes_on_stale_delegation_only(self):
         startup = unittest.mock.Mock(return_value="[Budget fresh]")
@@ -572,6 +584,13 @@ class ModelGuardTests(unittest.TestCase):
             "Review only. Do not edit, commit, or push. Audit commit abc123.",
             "Please re-review this branch after the fix.",
             "Review PR #148 and report blockers.",
+            "Review round 2 of #148. Do not fix the findings, only report them.",
+            "Review round 2 of #148: check whether the builder fixed the findings.",
+            "Independent review of #148. Please don't apply the patch.",
+            "Independent review of commit abc123. Apply the coding skill. Report findings, do not edit.",
+            "Review round 2 of #148. Address each ledger item R1-R5 with resolved or open. Do not edit.",
+            "Review round 3 of #148. The builder was told: Fix the four items below. Verify that they did.",
+            "Review round 2 of #148: round 1 came back CHANGES. Do not fix the findings, only recheck them.",
         ):
             out_rev_msg = self.decide("mcp__t3-code__t3_thread_send", {
                 "threadId": "thread:delegated-task:worker-148-v1",
@@ -605,6 +624,13 @@ class ModelGuardTests(unittest.TestCase):
             ("thread:delegated-task:worker-148-v1", "Fix R1-R5 findings from round 1 review on #148 and commit locally."),
             ("thread:delegated-task:worker-148-v1", "Round 1 review found 2 issues — fix both and re-run tests."),
             ("thread:delegated-task:worker-148-v1", "Review the failing test output below and fix it."),
+            ("thread:delegated-task:worker-148-v1",
+             "Review round 1 of branch `canvas` is back with VERDICT: CHANGES. Please fix them on the same branch."),
+            ("thread:delegated-task:worker-148-v1",
+             "Review round 1 of your commit came back CHANGES-REQUESTED. Fix the findings below."),
+            ("thread:delegated-task:worker-148-v1",
+             "Review round 2 (Sol) on 954f48d. R2 and R3 are resolved. Fix the four items below."),
+            ("thread:delegated-task:worker-148-v1", "Review round 1 came back CHANGES - now fix findings R1-R3."),
             ("thread:delegated-task:fix-page-preview", "Fix the seek budget test failure on #102."),
         ):
             self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {
@@ -1715,6 +1741,7 @@ class ModelGuardTests(unittest.TestCase):
             [
                 ("thread:delegated-task:cmd%3Adelegate-task%3Aworker-ok", "Implement #40", "/tmp/w40", "subagent", "completed"),
                 ("thread:delegated-task:cmd%3Adelegate-task%3Aworker-bloated", "Implement #42", "/tmp/w42", "subagent", "completed"),
+                ("thread:delegated-task:cmd%3Adelegate-task%3Aworker-wakeups", "Implement #43", "/tmp/w43", "subagent", "completed"),
                 ("thread:delegated-task:cmd%3Adelegate-task%3Afix-42-adversary-findings", "Fix #42 adversary findings", "/tmp/w42f", "subagent", "completed"),
                 ("thread:delegated-task:cmd%3Adelegate-task%3Aresearch-codec", "Research codec options", None, "subagent", "completed"),
                 ("thread:delegated-task:cmd%3Adelegate-task%3Aorch-w1-42-adversary-r2", "Adversary #42 R2", None, "subagent", "completed"),
@@ -1725,6 +1752,8 @@ class ModelGuardTests(unittest.TestCase):
                   for i in range(2, 6)],   # 5 completed runs total (< cap 6)
                 *[("thread:delegated-task:cmd%3Adelegate-task%3Aworker-bloated", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z")
                   for i in range(2, 7)],   # 6 completed runs total (>= cap 6)
+                *[("thread:delegated-task:cmd%3Adelegate-task%3Aworker-wakeups", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z", source)
+                  for i, source in enumerate(["provider", "server"] * 6, start=2)],  # 1 brief + 12 wake-ups
                 *[("thread:delegated-task:cmd%3Adelegate-task%3Aresearch-codec", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z")
                   for i in range(2, 7)],   # 6 completed runs on a research delegate (not a builder!)
                 *[("top-level-10", i, "completed", "2026-11-28T00:00:00Z", "2026-11-28T00:05:00Z")
@@ -1735,6 +1764,11 @@ class ModelGuardTests(unittest.TestCase):
         self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {
             "threadId": "thread:delegated-task:cmd%3Adelegate-task%3Aworker-ok",
             "message": "Fix R4 findings on #40.",
+        }), {})
+        # The harness waking a builder for its own background command is not a follow-up -> allowed.
+        self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {
+            "threadId": "thread:delegated-task:cmd%3Adelegate-task%3Aworker-wakeups",
+            "message": "Fix round 1 for #43.",
         }), {})
         # R6: First-run builder fixing adversary findings & 6-run research delegate -> ALLOWED!
         self.assertEqual(self.decide("mcp__t3-code__t3_thread_send", {
