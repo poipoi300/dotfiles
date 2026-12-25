@@ -75,15 +75,19 @@ thread reported that the user hasn't answered yet.
 ## Fixing what you find broken
 
 When you find or strongly suspect a bug in something the user owns (forks,
-scripts, dotfiles, projects), including beside the current task, write a
-failing test, fix it, verify it passes, commit and deliver it (`vcs` skill) as
-its own change, and report the fix and verification (if untestable, e.g. live
-service/UI, give manual evidence in the commit, PR, or reply). On an active
-feature branch or PR where an unrelated fix would clutter the diff, open an
-issue (`project-management` skill) instead. Outside version control, fix and
-test with no commit. In unowned repos, report the bug, evidence, and proposed
-fix without editing. Flag other noticed issues (style, dead code, edge cases)
-as issues (`project-management`, or reply without a tracker) unless simple (`coding`).
+scripts, dotfiles, projects) that the task didn't cause and isn't about, fix it
+now only if it blocks the task. Otherwise file an issue with the evidence
+(`project-management` skill), go back to the task, and give it one line in the
+final report. Don't stop to ask the user about it. Without a tracker, that line
+carries the evidence.
+
+When you do fix one, write a failing test, fix it, verify it passes, commit and
+deliver it (`vcs` skill) as its own change, and report the fix and verification
+(if untestable, e.g. live service/UI, give manual evidence in the commit, PR, or
+reply). Outside version control, fix and test with no commit. In unowned repos,
+report the bug, evidence, and proposed fix without editing. Flag other noticed
+issues (style, dead code, edge cases) as issues (`project-management`, or reply
+without a tracker) unless simple (`coding`).
 
 ## Complain upward
 

@@ -17,10 +17,8 @@ lives in issues.
   issue in the repository that owns it. That includes deferred scope,
   follow-ups, review findings declined as out of scope, and missing
   infrastructure.
-  - A bug in something the user owns follows the global "Fixing what you
-    find broken" rule.
-  - File an issue for such a bug only when that rule leaves it unfixed:
-    blocked, waiting on the user, or a separate change.
+  - A bug in something the user owns gets an issue with its evidence, unless
+    the global "Fixing what you find broken" rule says to fix it now.
 - **In code:** when a code site needs a pointer to known future work, the
   comment states the constraint and links the issue
   (`See owner/repo#123.`). There is never a TODO marker, linked or not:
