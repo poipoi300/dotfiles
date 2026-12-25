@@ -78,15 +78,6 @@ def antigravity(name: str, args: dict, event: str = "PreToolUse", **extra) -> di
 
 
 class GrokTests(unittest.TestCase):
-    def test_delegated_child_cannot_fork_with_wrapped_transfer_input(self):
-        tool = "t3-code__t3_thread_transfer"
-        payload = grok(tool, {"tool_name": tool, "tool_input": {"action": "fork"}}, last_user_input=(
-            '[T3 Code: the agent in T3 thread "parent-1" sent this message, not the user.]\n\n'
-            "Check the hook tests."
-        ))
-        denied = native.dispatch("grok", payload)
-        self.assertEqual(denied.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
-
     def test_shell_calls_reach_the_route_guard_as_bash(self):
         payload = grok("run_terminal_command", {"command": "git push origin main", "description": "push"})
         with patch.object(native.vcs_guard, "guard", return_value=DENY) as guard:
@@ -449,26 +440,7 @@ class AntigravityTests(unittest.TestCase):
                 # Immediately after refresh, PreInvocation is quiet again.
                 self.assertEqual(native.dispatch("antigravity", pre_inv), {})
 
-    def test_antigravity_council_child_cannot_spawn_subagents_but_parent_can(self):
-        child_input = (
-            "<t3_code_instructions>As a subagent or child, do the work yourself. Start no subagents.</t3_code_instructions>\n"
-            "<user_request>\n"
-            '[T3 Code: the agent in T3 thread "parent-1" sent this message, not the user.]\n\n'
-            "You are an independent Panel Council reviewer. Do NOT delegate to any subagent.\n"
-            "</user_request>"
-        )
-        parent_input = (
-            "<t3_code_instructions>As a subagent or child, do the work yourself. Start no subagents.</t3_code_instructions>\n"
-            "<user_request>\nBuild the service and run a council review.\n</user_request>"
-        )
-        child_call = {**antigravity("invoke_subagent", {"Model": "flash", "Prompt": "check db"}), "lastUserInput": child_input}
-        denied = native.dispatch("antigravity", child_call)
-        self.assertEqual(denied["decision"], "deny")
-        self.assertIn("must not spawn subagents", denied["reason"])
-
-        parent_call = {**antigravity("invoke_subagent", {"Model": "flash", "Prompt": "check db"}), "lastUserInput": parent_input}
-        self.assertEqual(native.dispatch("antigravity", parent_call), {})
-
+    def test_antigravity_effort_and_review_send_guards_and_direct_t3_aliases(self):
         # Antigravity delegate_task with Claude effort=max and t3_thread_send to a review thread are both denied.
         max_call = antigravity("mcp_t3-code_delegate_task", {
             "task": "build feature", "toolSummary": "Build feature",
@@ -975,7 +947,7 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual([group["matcher"] for group in entry["PreToolUse"]], [
             "run_command", "invoke_subagent", "send_message", "mcp_t3-code_delegate_task",
             "mcp_t3-code_t3_thread_launch", "mcp_t3-code_create_threads",
-            "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_t3_thread_transfer",
+            "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_configure",
             "mcp_t3-code_tool_call", "mcp_t3-code_preview_open", "mcp_t3-code_preview_navigate",
             "mcp_t3-code_pull_request_create", "mcp_t3-code_pull_request_update",
         ])

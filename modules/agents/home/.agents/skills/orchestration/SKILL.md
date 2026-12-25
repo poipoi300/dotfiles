@@ -8,7 +8,7 @@ description: Use when delegating multiple implementation tasks, working through 
 Run multi-issue and multi-PR batches with high throughput, small diffs, low
 rework, and bounded host load. The orchestrator owns decomposition, concurrency,
 merge order, review loops, slow gates, and cleanup. Builders own one scoped
-change and do not spawn subagents.
+change.
 
 This skill composes with:
 
@@ -75,12 +75,10 @@ calls across Claude, Codex, Grok, and Antigravity:
 - **Claude effort:** blocks `effort="max"` and `"ultrathink"` unless explicitly
   requested with `[max-effort: <reason>]`. Use `xhigh` for hard architecture or
   tricky bugs, and `high` for routine implementation.
-- **No nested subagents:** delegated children are default-denied from spawning
-  subagents unless the parent brief explicitly grants permission
-  (`"you may delegate ..."`).
-- **No `t3_thread_send` recycling:** blocks sending reviews/re-reviews,
-  `freshContext: true` recycling, or assigning a different `#issue` to an
-  existing delegated child thread.
+- **No `t3_thread_send` recycling:** blocks asking an existing delegated child
+  thread for a new review or re-check, `freshContext: true` recycling, or
+  assigning it a different `#issue`. Notes to a working reviewer and "continue"
+  after an interruption go through.
 - **Review-round & builder-turn caps:** blocks review/adversary delegates and
   native reviewer continuations past **5 rounds** per loop/lane
   (`AGENTS_MAX_REVIEW_ROUNDS` overrides) and blocks builder follow-ups past
@@ -110,8 +108,8 @@ Before launching the first wave:
 Give each builder its own isolated worktree (`isolation: "worktree"` locally;
 remote linked-worker rules are in `AGENTS.md`), an explicit
 provider/model/effort, exact scope and out-of-scope boundaries, expected tests,
-and a reminder to work directly without spawning subagents or running its own
-review loop.
+and a reminder not to run its own review loop. Handle every `Friction:` line in
+a builder's or reviewer's report (`AGENTS.md` "Complain upward").
 
 Quote the user's requirements for that slice verbatim in the brief, marked as the
 user's words and separate from your own plan: a paraphrase drops the constraints

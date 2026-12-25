@@ -22,6 +22,7 @@ NATIVE_TOOLS = {
     "Read": ["read_file"], "Glob": ["read_file"], "Grep": ["read_file"],
     "Edit": ["edit_file"], "MultiEdit": ["edit_file"], "Write": ["write_file"],
     "Bash": ["run_command", "manage_task"], "WebSearch": ["search_web"], "WebFetch": ["search_web"],
+    "Agent": ["invoke_subagent"],
 }
 
 

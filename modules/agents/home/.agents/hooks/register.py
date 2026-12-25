@@ -99,7 +99,6 @@ def handlers(home: Path, provider: str) -> dict:
                                             "mcp_t3-code_create_threads",
                                             "mcp_t3-code_t3_thread_send",
                                             "mcp_t3-code_t3_thread_configure",
-                                            "mcp_t3-code_t3_thread_transfer",
                                             *(app_router.ANTIGRAVITY_BROWSER_TOOL_MAP.keys() if app_router is not None else ()),
                                             *vcs_guard.ANTIGRAVITY_PR_TOOLS)],
                 "PostToolUse": [{"matcher": tool, "hooks": [dict(handler)]}

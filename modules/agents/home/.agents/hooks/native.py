@@ -41,6 +41,11 @@ except Exception:
     app_router = None
 
 try:
+    import denials
+except ImportError:
+    denials = None  # a new file is missing until arcus links it; the guards must run meanwhile
+
+try:
     import budget  # usage/budget.py ships in the private module; the hooks work without it
 except ImportError:
     budget = None
@@ -58,7 +63,6 @@ GROK_TOOLS = {
     "t3-code__create_threads": "mcp__t3-code__create_threads",
     "t3-code__t3_thread_send": "mcp__t3-code__t3_thread_send",
     "t3-code__t3_thread_configure": "mcp__t3-code__t3_thread_configure",
-    "t3-code__t3_thread_transfer": "mcp__t3-code__t3_thread_transfer",
 }
 GROK_EVENTS = {
     "pre_tool_use": "PreToolUse",
@@ -78,7 +82,6 @@ ANTIGRAVITY_TOOLS = {
     "mcp_t3-code_create_threads": "mcp__t3-code__create_threads",
     "mcp_t3-code_t3_thread_send": "mcp__t3-code__t3_thread_send",
     "mcp_t3-code_t3_thread_configure": "mcp__t3-code__t3_thread_configure",
-    "mcp_t3-code_t3_thread_transfer": "mcp__t3-code__t3_thread_transfer",
     **(app_router.ANTIGRAVITY_BROWSER_TOOL_MAP if app_router is not None else {}),
 }
 GROK_TRUNCATED = ("This shell command is too large for the hook to read whole, so it was not run. "
@@ -834,6 +837,8 @@ def main() -> None:
         if not isinstance(payload, dict):
             raise TypeError("Hook payload must be an object")
         output = dispatch(arguments.provider, payload)
+        if denials is not None:
+            output = denials.report(arguments.provider, payload, output, ROOT / "hooks" / "state")
     except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.TimeoutExpired):
         # Never echo payloads, provider logs, exception strings, or credentials.
         output = {"systemMessage": "Shared native hook unavailable; usage is unknown and automatic design feedback may be missing."}

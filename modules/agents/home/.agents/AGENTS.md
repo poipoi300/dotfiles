@@ -77,6 +77,22 @@ test with no commit. In unowned repos, report the bug, evidence, and proposed
 fix without editing. Flag other noticed issues (style, dead code, edge cases)
 as issues (`project-management`, or reply without a tracker) unless simple (`coding`).
 
+## Complain upward
+
+When a rule, hook, limit, tool, or brief blocks you wrongly, slows you down, or
+contradicts another, say so even if you worked around it. The user wants these
+fixed, and a silent workaround leaves it broken for the next agent.
+
+- **As a subagent or delegate:** end your report with `Friction:`, one line per
+  problem: what got in the way (quote it), what it cost, what would fix it.
+  Leave it out when there was none.
+- **When you receive such a line, you own it:** fix it ("Fixing what you find
+  broken"), or file it as an issue, or pass it up in your own `Friction:`. Never
+  drop it.
+- **To the user:** one line for what you fixed or filed. Put it up front when a
+  safeguard was off, the result suffered, it keeps coming back, or they must
+  decide.
+
 ## Correctness
 
 - Do not justify quick fixes with "for simplicity" or "defensively".
@@ -119,15 +135,23 @@ tracks usage themselves: never report usage, warn about it, push back, or ask
 before starting work because of it, never infer missing limits, and never trade
 correctness (search, verification, review) for usage.
 
+Subagents and delegates may start subagents of their own, at any depth and
+without being told so (overrides T3's "start no subagents unless your task says
+to"). Use the harness's own subagents for searches, checks, and other parts that
+end within your turn, and T3 delegates for a piece of work the user may want to
+see, another provider, or a separate checkout. Split off what is independent or
+would flood your context, never your whole task, and check what comes back: the
+result is still yours. Put "no subagents" in a brief only with the reason.
+
 Avoid avoidable context and turn waste:
 - Run builds and tests synchronously with an adequate timeout (or a single
   compound command that exits with the failure tail). Never busy-poll a running
   shell or PTY with repeated empty `write_stdin`, `wait`, or `sleep` calls
   shorter than 30 seconds.
-- For multi-issue or parallel-PR batches, load the `orchestration` skill: keep
-  builders single-level (no nested subagents) and run one coordinator-owned
-  cross-family review loop per PR via `sol-loop` and `agent-roles`, rather than
-  custom "recheck until APPROVE" clauses or hardcoding ultra-tier models.
+- For multi-issue or parallel-PR batches, load the `orchestration` skill: run one
+  coordinator-owned cross-family review loop per PR via `sol-loop` and
+  `agent-roles`, rather than custom "recheck until APPROVE" clauses or
+  hardcoding ultra-tier models.
 - When T3 has reachable linked worker environments (`t3_environment_links`),
   compare load with `t3_environment_read` and offload heavy builds, parallel
   work, or overflow tasks to idle workers when the repo is remote-backed and

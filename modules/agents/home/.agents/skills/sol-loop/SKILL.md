@@ -19,7 +19,7 @@ Severities and the reply format are in `~/.agents/roles/reviewer.md`.
 Be careful of scope creep and don't be scared to push back. One general
 reviewer only. full-send may add `ml-reviewer` alongside, and a UI change also
 gets the visual-consistency check from `agent-roles`. Reviewers must not start
-subagents or reviewers.
+reviewers of their own.
 
 ## 1. Scope
 
@@ -78,7 +78,7 @@ Use this brief for each fresh review. Resolve `~` and pass the absolute
 path of `~/.agents/roles/reviewer.md` for severities and format:
 
 ```
-Review only. Do not edit, commit, push, comment on PRs, or start subagents.
+Review only. Do not edit, commit, push, or comment on PRs.
 Repo: <abs path> Base: <sha> Intent: <intent> Out of scope: <scope> Checks: <results>
 User's artifact requirements, verbatim: <quote>
 See: git diff <base> [-- <paths>]; git status --short (read untracked).

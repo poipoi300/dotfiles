@@ -18,8 +18,7 @@ other seats cover the rest.
   (`git -C <repo> worktree add --detach <path> <candidate_snapshot>`; the base is
   `base_sha`). Run the setup commands you were given there before anything else,
   and remove the worktree when you finish
-  (`git -C <repo> worktree remove --force <path>`). Do not fix anything and do
-  not delegate.
+  (`git -C <repo> worktree remove --force <path>`). Do not fix anything.
 - "Nothing in scope" is a valid answer: `"in_scope": false` and no entries. Do
   not manufacture findings, and do not report what is absent or irrelevant.
 - Severity follows `~/.agents/roles/reviewer.md`: `blocker` when the intended
@@ -139,7 +138,7 @@ the real file. Builtins and external APIs keep their names, except where the
 project defines the same name: renaming goes by name, so a project method `get`
 also renames `.get` on a dict. Read `change.diff` and `tree/` in the directory you
 were given. Do not open anything outside that directory; that would defeat the
-seat. Do not fix anything and do not delegate.
+seat, also when a subagent does it for you. Do not fix anything.
 Describe what each changed function actually does, then list hypotheses. Look
 for unreachable branches, unused results, and missing cases. Look for paths
 that handle the same case differently, where one validates or releases and

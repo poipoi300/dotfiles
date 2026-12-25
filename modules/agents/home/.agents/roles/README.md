@@ -20,8 +20,8 @@ explicit user settings and unavailable-provider errors. Use T3-managed
 worktree isolation when required; never make a checkout in the task prompt.
 Fresh reviews receive the raw scope and evidence without the author's framing.
 Every T3 `delegate_task` re-review is a fresh task; native reviewers follow
-agent-roles "Review loops". A worker must not delegate again unless its task
-explicitly asks it to.
+agent-roles "Review loops". A worker may use subagents for parts of its task and
+stays responsible for what they return.
 
 In Codex, the generated custom agents in `~/.codex/agents` read the same briefs;
 spawn them by name when authorized by the current task. If delegation is unavailable or prohibited, perform permitted work

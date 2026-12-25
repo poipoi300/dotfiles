@@ -887,7 +887,7 @@ class RoleAdapterTests(unittest.TestCase):
     def test_antigravity_adapters_are_subagents_with_mapped_tools(self):
         reviewer = next(role for role in self.catalog if role["name"] == "reviewer")
         metadata, body = self.header(self.antigravity.render_adapter(reviewer, self.roles))
-        self.assertEqual(metadata["tools"], ["read_file", "run_command", "manage_task"])
+        self.assertEqual(metadata["tools"], ["read_file", "run_command", "manage_task", "invoke_subagent"])
         self.assertIs(metadata["subagent"], True)
         self.assertIs(metadata["mainAgent"], False)
         self.assertTrue(body.strip().startswith("# reviewer\n"))

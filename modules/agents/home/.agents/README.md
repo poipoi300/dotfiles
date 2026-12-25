@@ -260,9 +260,8 @@ prints it, for debugging). The user's own repository can opt into pull requests 
 `git config agents.route pr`; only that repository's own config selects `pr`, never the global
 config. `hooks/model_guard.py` guards subagent, delegate, and thread calls (`Agent`, `Task`,
 `spawn_agent`, `invoke_subagent`, `delegate_task`, `t3_thread_launch`, `create_threads`,
-`t3_thread_send`, `t3_thread_configure`): it default-denies delegated/subagent children from
-spawning nested subagents unless explicitly authorized, denies `t3_thread_send` for reviews,
-re-reviews, or recycling delegated threads onto new tasks, enforces review-round caps (5 per
+`t3_thread_send`, `t3_thread_configure`): it denies `t3_thread_send` that asks a delegated thread
+for a new review or re-check or recycles it onto a new task, enforces review-round caps (5 per
 loop/lane) and delegated builder follow-up turn caps (6 completed runs, automatic
 wake-ups excluded)
 without `[extend-review: <reason>]` / `[extend-builder: <reason>]`, blocks Claude `effort="max"` /

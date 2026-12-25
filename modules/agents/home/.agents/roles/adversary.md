@@ -12,7 +12,7 @@ Execution rules:
 - No command expected to take more than about five minutes. For anything longer, put the exact command under "Could not run".
 - AGENTS.md "GUI testing" applies: never open windows in the user's session or play sound on their devices.
 - Never touch production services, real accounts, or shared remote state. Use local instances, fixtures, or stubs.
-- Do not fix anything and do not delegate.
+- Do not fix anything.
 
 Rerun each finding's command once before reporting it. Drop one that does not reproduce, or report it as flaky with both outputs.
 

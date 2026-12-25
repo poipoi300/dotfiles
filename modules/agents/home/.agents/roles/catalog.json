@@ -8,7 +8,7 @@
       "claude": {
         "model": "inherit",
         "effort": "high",
-        "tools": "Bash, Read, Grep, Glob",
+        "tools": "Bash, Read, Grep, Glob, Agent",
         "maxTurns": 40
       }
     },
@@ -93,7 +93,7 @@
       "claude": {
         "model": "inherit",
         "effort": "high",
-        "tools": "Bash, Read, Grep, Glob",
+        "tools": "Bash, Read, Grep, Glob, Agent",
         "skills": [
           "ml-design",
           "coding"
@@ -107,7 +107,7 @@
       "brief": "reviewer.md",
       "claude": {
         "model": "inherit",
-        "tools": "Read, Grep, Glob, Bash",
+        "tools": "Read, Grep, Glob, Bash, Agent",
         "skills": [
           "coding"
         ]

@@ -1,16 +1,15 @@
 """Factor-derived efficiency guards for subagent, delegate, and thread launches.
 
 Enforces model-agnostic checks without hardcoding model version slugs:
-1. Default-deny delegated child/subagent sessions from spawning nested subagents unless explicitly authorized.
-2. Block review/council delegation prompts that leak a numeric target score / pass threshold.
-3. Block `t3_thread_send` for reviews/re-reviews or recycling delegated threads onto new tasks.
-4. Block Claude `effort="max"` / `"ultrathink"` unless explicitly opted in with `[max-effort: <reason>]`.
-5. Enforce active worktree/builder concurrency caps and host RAM/disk/`/dev/shm` headroom before launching builders.
-6. Block Claude native transcript forks when the parent context exceeds 150k tokens.
-7. Block Antigravity subagents from inheriting a non-Gemini third-party (`3p`) pool model.
-8. Require an explicit `[ultra: <reason>]` opt-in when delegating to an ultra-tier model
+1. Block review/council delegation prompts that leak a numeric target score / pass threshold.
+2. Block `t3_thread_send` that asks a delegated thread for a new review, or recycles it onto a new task.
+3. Block Claude `effort="max"` / `"ultrathink"` unless explicitly opted in with `[max-effort: <reason>]`.
+4. Enforce active worktree/builder concurrency caps and host RAM/disk/`/dev/shm` headroom before launching builders.
+5. Block Claude native transcript forks when the parent context exceeds 150k tokens.
+6. Block Antigravity subagents from inheriting a non-Gemini third-party (`3p`) pool model.
+7. Require an explicit `[ultra: <reason>]` opt-in when delegating to an ultra-tier model
    (blended token rate >= 3x the provider's standard tier in live local rate metadata).
-9. Enforce review-round caps (default 5 per loop/lane) and delegated builder follow-up turn caps
+8. Enforce review-round caps (default 5 per loop/lane) and delegated builder follow-up turn caps
    (default 6 completed runs, automatic wake-ups excluded) unless explicitly opted in with
    `[extend-review: <reason>]` / `[extend-builder: <reason>]`.
 """
@@ -56,7 +55,6 @@ ACTIVE_RUN_MAX_IDLE_SECONDS = 12 * 3600
 REVIEW_LOOKBACK_SECONDS = 72 * 3600
 COMPILED_MARKERS = ("Cargo.toml", "CMakeLists.txt", "meson.build", "go.mod", "build.zig")
 TRANSCRIPT_TAIL_BYTES = 131_072
-TRANSCRIPT_HEAD_MAX_BYTES = 1024 * 1024
 TRANSCRIPT_MAX_TAIL_BYTES = 4 * 1024 * 1024
 NATIVE_HISTORY_RETENTION_SECONDS = 7 * 86400
 NATIVE_HISTORY_VERSION = 4
@@ -76,24 +74,6 @@ CLAUDE_MODEL_RE = re.compile(r"\b(?:claude|opus|sonnet|haiku|fable)\b", re.IGNOR
 CLAUDE_PROVIDER_RE = re.compile(r"claude|anthropic", re.IGNORECASE)
 CLAUDE_FORBIDDEN_EFFORTS = {"max", "ultrathink"}
 CLAUDE_MODEL_EFFORT_SUFFIX_RE = re.compile(r"-(max|ultrathink)$", re.IGNORECASE)
-SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-T3_CHILD_PREFIX = re.compile(
-    r'\[T3 Code:\s*the agent in T3 thread "[^"]+" sent this message,\s*not the user\.\]',
-    re.IGNORECASE,
-)
-CHILD_EXPLICIT_NO_DELEGATE_RE = re.compile(
-    r"\b(?:(?:do\s+not|don't|must\s+not|mustn't|never|cannot|can't|not\s+allowed\s+to)\s+"
-    r"(?:delegate|spawn\s+subagents|start\s+subagents|launch\s+subagents|use\s+subagents)|"
-    r"start\s+no\s+subagents|no\s+subagents)\b",
-    re.IGNORECASE,
-)
-CHILD_ALLOW_DELEGATE_RE = re.compile(
-    r"(?<!not\s)(?<!never\s)(?<!n't\s)\b(?:"
-    r"(?:you\s+may|authorized\s+to|explicitly\s+allowed\s+to|permitted\s+to)\s+"
-    r"(?:delegate|spawn\s+subagents|start\s+subagents|launch\s+subagents)\b|"
-    r"use\s+`?(?:mcp__t3-code__)?delegate_task\b)",
-    re.IGNORECASE,
-)
 REVIEW_DELEGATION_RE = re.compile(
     r"\b(?:council|reviewer|adversary|rubric|independent\s+review|panel\s+council|code\s+council|"
     r"review\s+sub-?agent|adversarial\s+audit|read-only\s+audit)\b",
@@ -195,7 +175,7 @@ HISTORICAL_ROUND_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 ROUND_NOUN_FOLLOW_RE = re.compile(
-    r"^\s*(?:findings?|fixes?|items?|repros?|breaks?|issues?|clusters?|gaps?|code|"
+    r"^\s*(?:findings?|fix(?:es)?|items?|repros?|breaks?|issues?|clusters?|gaps?|code|"
     r"regressions?|ledger|review\s+found|brief|comments?|feedback|notes?)\b",
     re.IGNORECASE,
 )
@@ -303,11 +283,11 @@ SPECIALTY_SUFFIX = re.compile(
 MATCHER = (
     r"^(Agent|Task|SendMessage|spawn_agent|followup_task|send_input|invoke_subagent|send_message|"
     r"mcp__t3[-_]code(?:[-_]direct)?__(?:delegate_task|t3_thread_launch|create_threads|"
-    r"t3_thread_send|t3_thread_configure|t3_thread_transfer))$"
+    r"t3_thread_send|t3_thread_configure))$"
 )
 _T3_TOOL_ALIAS_RE = re.compile(
     r"^(?:mcp__t3[-_]code(?:[-_]direct)?__|mcp_t3[-_]code(?:[-_]direct)?_|t3[-_]code(?:[-_]direct)?__)"
-    r"(delegate_task|t3_thread_launch|create_threads|t3_thread_send|t3_thread_configure|t3_thread_transfer)$"
+    r"(delegate_task|t3_thread_launch|create_threads|t3_thread_send|t3_thread_configure)$"
 )
 REVIEW_EXTENSION_TEXT_KEYS = ("task", "prompt", "brief", "message", "content", "input")
 REVIEW_EXTENSION_METADATA = {
@@ -348,10 +328,6 @@ THREAD_SEND_TOOLS = {
 THREAD_CONFIGURE_TOOLS = {
     "mcp__t3-code__t3_thread_configure",
     "mcp__t3_code__t3_thread_configure",
-}
-THREAD_TRANSFER_TOOLS = {
-    "mcp__t3-code__t3_thread_transfer",
-    "mcp__t3_code__t3_thread_transfer",
 }
 T3_LAUNCH_TOOLS = {
     "mcp__t3-code__delegate_task",
@@ -620,113 +596,6 @@ def _extract_prompt_texts(value: object) -> list[str]:
         for item in value:
             texts.extend(_extract_prompt_texts(item))
     return texts
-
-
-def _strip_t3_boilerplate(text: str) -> str:
-    return re.sub(r"<t3_code_instructions>.*?</t3_code_instructions>", "", text, flags=re.S | re.I)
-
-
-def _child_task_body(payload: dict, home: Path | None = None) -> tuple[str | None, str]:
-    """Return `(kind, task_text)`: kind is "native" for a native subagent, "t3" for a session whose
-    first message another T3 agent sent, and None for a session the user started."""
-    # Claude Code marks a subagent's calls with agent_id but passes the main session's transcript,
-    # whose brief (and any delegation grant in it) belongs to the parent, not to the subagent.
-    if payload.get("agent_id"):
-        return "native", ""
-    is_native_sub = bool(payload.get("subagentType"))  # Grok
-    tpath_raw = payload.get("transcript_path")
-    tpath = Path(tpath_raw) if isinstance(tpath_raw, str) and tpath_raw.strip() else None
-    if tpath is not None and "/subagents/" in tpath.as_posix():
-        is_native_sub = True
-
-    # Antigravity passes lastUserInput directly in PreToolUse payloads.
-    last_in = payload.get("last_user_input")
-    if isinstance(last_in, str) and last_in.strip():
-        cleaned = _strip_t3_boilerplate(last_in)
-        match = T3_CHILD_PREFIX.search(cleaned)
-        if match:
-            return "native" if is_native_sub else "t3", cleaned[match.end():]
-        if is_native_sub:
-            return "native", cleaned
-
-    # Inspect head of transcript file (preferring sibling transcript_full.jsonl for Antigravity).
-    candidates: list[Path] = []
-    if tpath is not None:
-        if tpath.name == "transcript.jsonl":
-            full = tpath.with_name("transcript_full.jsonl")
-            if full.is_file():
-                candidates.append(full)
-        if tpath.is_file():
-            candidates.append(tpath)
-    else:
-        # Grok delegated sessions store their first user prompt in ~/.grok/sessions/*/<session_id>/chat_history.jsonl.
-        sid = payload.get("session_id") or payload.get("sessionId")
-        if isinstance(sid, str) and SAFE_SESSION_ID.fullmatch(sid):
-            grok_sessions = (Path.home() if home is None else home) / ".grok" / "sessions"
-            if grok_sessions.is_dir():
-                for chat_path in grok_sessions.glob(f"*/{sid}/chat_history.jsonl"):
-                    if chat_path.is_file():
-                        candidates.append(chat_path)
-                        break
-
-    for path in candidates:
-        user_chunks: list[str] = []
-        bytes_read = 0
-        try:
-            with path.open("rb") as stream:
-                for raw_line in stream:
-                    bytes_read += len(raw_line)
-                    try:
-                        entry = json.loads(raw_line.decode("utf-8", errors="replace"))
-                    except ValueError:
-                        if bytes_read >= TRANSCRIPT_HEAD_MAX_BYTES:
-                            break
-                        continue
-                    if not isinstance(entry, dict):
-                        continue
-                    etype = entry.get("type")
-                    found_chunks: list[str] = []
-                    if etype == "user" or entry.get("role") == "user":
-                        msg = entry.get("message") if isinstance(entry.get("message"), dict) else entry
-                        content = msg.get("content")
-                        if isinstance(content, str):
-                            found_chunks.append(content)
-                        elif isinstance(content, list):
-                            found_chunks.extend(
-                                str(part.get("text") or "") for part in content if isinstance(part, dict) and part.get("text")
-                            )
-                    elif etype == "USER_INPUT":
-                        content = entry.get("content")
-                        if isinstance(content, str):
-                            found_chunks.append(content)
-                    elif etype == "response_item":
-                        pl = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
-                        if pl.get("role") == "user":
-                            content = pl.get("content")
-                            if isinstance(content, str):
-                                found_chunks.append(content)
-                            elif isinstance(content, list):
-                                found_chunks.extend(
-                                    str(part.get("text") or "") for part in content if isinstance(part, dict) and part.get("text")
-                                )
-                    elif etype == "session_meta":
-                        pl = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
-                        if isinstance(pl.get("source"), dict) and "subagent" in pl["source"]:
-                            is_native_sub = True
-                    for chunk in found_chunks:
-                        cleaned = _strip_t3_boilerplate(chunk)
-                        match = T3_CHILD_PREFIX.search(cleaned)
-                        if match:
-                            return "native" if is_native_sub else "t3", cleaned[match.end():]
-                        user_chunks.append(cleaned)
-                    if (is_native_sub and user_chunks) or bytes_read >= TRANSCRIPT_HEAD_MAX_BYTES:
-                        break
-        except OSError:
-            continue
-        if is_native_sub and user_chunks:
-            return "native", "\n".join(user_chunks)
-
-    return "native" if is_native_sub else None, ""
 
 
 def _unwrap_input(payload: dict) -> dict:
@@ -1896,6 +1765,14 @@ def group_review_candidates(candidates: list[dict[str, object]]) -> list[list[di
     return titled_groups + list(unmatched_by_slug.values())
 
 
+# How a message to an existing reviewer opens when it asks for another round.
+RECHECK_HEAD_RE = re.compile(
+    r"^\W*(?:(?:please|now|then)\W+)*(?:re-?(?:review|check|verify)|verify\s+(?:the|my|our|these|that)\b|"
+    r"(?:delta\s+|final\s+)?round\s*#?\s*[2-9])",
+    re.IGNORECASE,
+)
+
+
 def _requests_review(message: str) -> bool:
     """True when a message asks its reader to review, not when it reports a review and asks for fixes."""
     if not REVIEW_SEND_MSG_RE.search(message):
@@ -1928,11 +1805,12 @@ def _check_thread_send(payload: dict, home: Path | None = None) -> dict | None:
         if is_child
         else "builder"
     )
-    is_review_thread = is_child and role in ("review", "adversary")
-    if is_review_thread or (is_child and _requests_review(msg)):
+    is_reviewer = is_child and role in ("review", "adversary")
+    if is_child and (_requests_review(msg) or (is_reviewer and RECHECK_HEAD_RE.search(msg))):
         return _deny(
             "Every new delegate review or re-check must be a fresh delegate_task (with brief, ledger, and diff), "
-            "never t3_thread_send. Launch a new delegate_task instead."
+            "never t3_thread_send. Launch a new delegate_task instead. Notes and 'continue' messages to a "
+            "reviewer that has not finished are fine."
         )
 
     if is_child:
@@ -2408,101 +2286,6 @@ def _check_concurrency_and_resources(payload: dict, home: Path | None = None) ->
             "Wait for an active builder to finish and clean its build directory before launching another."
         )
     return None
-
-
-T3_FORK_DEPTH = 16  # forks of forks followed back to the original thread before giving up
-
-
-def _is_top_level_t3_thread(payload: dict, home: Path | None) -> bool:
-    """True when T3's statev2 projection lists the current thread as one the user works in: a
-    thread with no parent, or a fork whose chain of forks starts at one. A delegate_task child
-    (relationship "subagent", or a `thread:delegated-task:` id), a fork of one, an unknown or
-    ambiguous thread, and an unreadable projection are not.
-
-    The thread comes from the payload's session id, which T3 records as the thread's native id,
-    and otherwise from T3CODE_THREAD_ID (a shared provider process such as Codex's app-server has
-    no per-thread variable, and a stray inherited one would name the wrong thread).
-    """
-    db_path = (Path.home() if home is None else home) / ".t3/userdata/statev2.sqlite"
-    if not db_path.is_file():
-        return False
-    session_id = payload.get("session_id") or payload.get("sessionId")
-    try:
-        conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True, timeout=0.5)
-        try:
-            thread_id = None
-            if isinstance(session_id, str) and session_id.strip():
-                has_table = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
-                    "AND name = 'orchestration_v2_projection_provider_threads'"
-                ).fetchone()
-                rows = conn.execute(
-                    "SELECT DISTINCT thread_id FROM orchestration_v2_projection_provider_threads "
-                    "WHERE json_extract(payload_json, '$.nativeThreadRef.nativeId') = ?",
-                    (session_id.strip(),),
-                ).fetchall() if has_table else []
-                if len(rows) > 1:
-                    return False
-                if rows and isinstance(rows[0][0], str):
-                    thread_id = rows[0][0]
-            thread_id = thread_id or _current_parent_thread(payload)
-            seen: set[str] = set()
-            while thread_id and thread_id not in seen and len(seen) < T3_FORK_DEPTH:
-                seen.add(thread_id)
-                if thread_id.startswith("thread:delegated-task:"):
-                    return False
-                row = conn.execute(
-                    "SELECT json_extract(payload_json, '$.lineage.relationshipToParent'), "
-                    "json_extract(payload_json, '$.lineage.parentThreadId') "
-                    "FROM orchestration_v2_projection_threads WHERE thread_id = ? LIMIT 1",
-                    (thread_id,),
-                ).fetchone()
-                if row is None:
-                    return False
-                relationship, parent_id = row
-                if relationship is None and parent_id is None:
-                    return True
-                if relationship != "fork" or not isinstance(parent_id, str):
-                    return False
-                thread_id = parent_id
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return False
-    return False
-
-
-def _check_child_no_delegation(payload: dict, home: Path | None = None) -> dict | None:
-    tool = payload.get("tool_name")
-    if tool in THREAD_TRANSFER_TOOLS:
-        raw = payload.get("tool_input")
-        transfer = raw if isinstance(raw, dict) and "action" in raw else _unwrap_input(payload)
-        if transfer.get("action") != "fork":
-            return None
-    elif tool not in DELEGATION_TOOLS:
-        return None
-    kind, body = _child_task_body(payload, home=home)
-    if kind is None:
-        return None
-    # An explicit grant wins: a coordinator's brief also states its own delegates' limits
-    # ("builders: no subagents"), which would otherwise read as a prohibition aimed at it.
-    if body and CHILD_ALLOW_DELEGATE_RE.search(body):
-        return None
-    if body and CHILD_EXPLICIT_NO_DELEGATE_RE.search(body):
-        return _deny(
-            "This delegated child/council reviewer session must not spawn subagents or child tasks. "
-            "Complete the work directly yourself."
-        )
-    if kind == "t3" and _is_top_level_t3_thread(payload, home):
-        # Another agent opened this thread (t3_thread_launch, create_threads) but T3 records no
-        # parent: like any top-level thread it may use subagents unless its brief forbids them,
-        # as a coordinator's builder briefs do.
-        return None
-    return _deny(
-        "Delegated child and subagent sessions must do the work themselves and must not spawn subagents "
-        "unless the parent task explicitly authorizes delegation (e.g. 'you may delegate ...'). "
-        "Complete this task directly yourself."
-    )
 
 
 def _check_review_target_leak(payload: dict) -> dict | None:
@@ -3516,13 +3299,10 @@ def guard(payload: dict, home: Path | None = None) -> dict | None:
     tool = canonical_tool_name(raw_tool)
     if tool != raw_tool:
         payload = {**payload, "tool_name": tool}
-    if tool in THREAD_TRANSFER_TOOLS:
-        return _check_child_no_delegation(payload, home=home)
     if tool not in TOOLS:
         return None
     denied = (
-        _check_child_no_delegation(payload, home=home)
-        or _check_thread_send(payload, home=home)
+        _check_thread_send(payload, home=home)
         or _check_review_target_leak(payload)
         or _check_review_round_cap(payload, home=home)
         or _check_claude_max_effort(payload, home=home)

@@ -82,8 +82,8 @@ delegation rules, user-selected providers/models, and any restriction on agents.
   could not be formed. A direct assessment can still help, but does not count as
   multiple reviews. Do not silently replace an unavailable requested provider.
 
-Reviewers are read-only on the user's checkout and must not delegate (hooks
-enforce this for child reviewers). Run them concurrently where supported and
+Reviewers are read-only on the user's checkout. A seat may use subagents to
+read or run things under its own limits, but reaches its own findings. Run them concurrently where supported and
 affordable, otherwise sequentially. Give each a fresh task with the same
 candidate and raw evidence plus its own brief. Use the coordinator-side
 launch metadata in `agent-roles`. The caller tracks the budget, deadline, and

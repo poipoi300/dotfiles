@@ -57,7 +57,7 @@ Follow `AGENTS.md` for live model routing and explicit delegate model selection;
 
 ## 5. Inline Builder Kickoff (Builders Only)
 
-Paste these lines into **builder** subagent/delegate briefs (never into reviewer, adversary, or blind-seat briefs, which follow `agent-roles`). Pass **only** this builder's artifact requirements verbatim—exclude coordinator delegation instructions and secrets, and reference source files instead of quoting literal delegation-grant phrases (such as `use delegate_task` or `you may delegate`) inside the instruction body:
+Paste these lines into **builder** subagent/delegate briefs (never into reviewer, adversary, or blind-seat briefs, which follow `agent-roles`). Pass **only** this builder's artifact requirements verbatim—exclude coordinator delegation instructions and secrets:
 
 ```text
 Builder rules (poi-mode):
@@ -66,7 +66,6 @@ Builder rules (poi-mode):
 - Reuse existing primitives and registries; never hardcode duplicate lists or disabled placeholders.
 - Never ask the human a question; decide reversible choices cleanly and note them; stop only on hard blockers.
 - Verify with real execution/tests before reporting back; never claim unproven work.
-- Do not spawn subagents.
 ```
 
 ## 6. Red Flags & Rationalizations
