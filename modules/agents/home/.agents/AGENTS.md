@@ -9,6 +9,14 @@ RTK is active through a shell hook (not in Antigravity) and sometimes rewrites
 command output. If a command's output looks wrong or incomplete, read
 `~/.agents/RTK.md`.
 
+## Deliver first
+
+Get the requested behavior working end to end before anything else, and show it.
+While iterating, run only the tests for the code you touched; run the full suite
+once, at the end. Done means the request works and its checks pass. While a job
+runs, do other useful work or end the turn with a wake-up armed; never sleep in
+a loop.
+
 ## Language and communication
 
 Reply in English, even when the user writes about French content. Preserve the
@@ -150,8 +158,7 @@ result is still yours. Put "no subagents" in a brief only with the reason.
 Avoid avoidable context and turn waste:
 - Run builds and tests synchronously with an adequate timeout (or a single
   compound command that exits with the failure tail). Never busy-poll a running
-  shell or PTY with repeated empty `write_stdin`, `wait`, or `sleep` calls
-  shorter than 30 seconds.
+  shell or PTY with repeated empty `write_stdin`, `wait`, or `sleep` calls.
 - For multi-issue or parallel-PR batches, load the `orchestration` skill: run one
   coordinator-owned cross-family review loop per PR via `sol-loop` and
   `agent-roles`, rather than custom "recheck until APPROVE" clauses or
