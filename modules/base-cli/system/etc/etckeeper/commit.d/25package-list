@@ -1,0 +1,3 @@
+#!/bin/sh
+# Keep the installed packages and their versions beside the /etc history (30git-add adds it).
+pacman -Q > /etc/.packages.new && mv /etc/.packages.new /etc/.packages
