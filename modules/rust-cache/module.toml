@@ -1,0 +1,6 @@
+description = "Shared compiler cache and bounded Cargo build directories"
+category    = "dev"
+
+[units]
+user = ["sccache.service", "rust-cache-gc.timer"]
+now  = true

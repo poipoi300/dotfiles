@@ -67,11 +67,11 @@ editing for Rust repositories.
   rlibs and forcing heavy upstream crates to recompile. Pick one `-p` scope
   for fast inner-loop tests and run `--workspace` once before committing.
 - **Machine-wide caches are automatic and bounded — avoid manual overrides or routine cleans:**
-  the user's dotfiles `dev` module owns global compiler caching (`sccache`),
-  fast linking, Cargo's centralized per-workspace `build-dir`, bounded
-  `nextest` run recording, and automatic LRU garbage collection
-  (`rust-cache-gc`). Change machine-wide build settings there through the
-  `system-changes` skill rather than inside individual repositories.
+  the shared `rust-cache` module owns compiler caching (`sccache`), fast
+  linking with mold, Cargo's centralized per-workspace `build-dir`, and
+  automatic LRU garbage collection (`rust-cache-gc`). The desktop `dev`
+  module owns bounded `nextest` run recording. Change machine-wide build
+  settings through the `system-changes` skill.
   - **Do not set `CARGO_TARGET_DIR` or `CARGO_BUILD_BUILD_DIR` in env vars,
     scripts, or shell commands:** `sccache` hashes `CARGO_*` environment
     variables, so distinct per-checkout or ad-hoc values break cross-worktree
