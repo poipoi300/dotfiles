@@ -89,11 +89,12 @@ contain no `__` and no trailing `_`, or Grok skips their tools. Antigravity expa
 values are dropped because the server inherits them, and any other reference is rejected. Never
 enter secret values into a committed registry. Auth/OAuth stores stay native to each client.
 
-The registry is local (`mcp.json`, kept out of git); `mcp.example.json` shows the shape. The author's covers `comfyui`, `rea`, `context7` and `blender`. ComfyUI runs with `--compact`,
+The registry is local (`mcp.json`, kept out of git); `mcp.example.json` shows the shape. The author's covers `context7`. `comfyui`, `rea` and `blender` are
+registered in T3 Code (Settings > Tools) instead, which starts each on first use; from this registry every agent
+session would start its own copies, and CLI sessions outside T3 Code go without them. ComfyUI runs with `--compact`,
 which exposes only `list_tools`/`describe_tool`/`call_tool` to keep idle context small.
-REA 6.9.0 (needs Node >= 26.12.1) runs Claude-only in `hot-cold` catalog mode: 5 tools at startup,
-the rest loaded through `discover_tools`. Codex ignores MCP `tools/list_changed`, so it keeps
-the full catalog; Antigravity and Grok keep it too. Per-provider environment uses the optional
+REA 6.9.0 (needs Node >= 26.12.1) runs with its full catalog, since one T3 Code entry serves every
+provider and Codex ignores MCP `tools/list_changed`. Per-provider environment uses the optional
 `providerEnv` field (keys `claude`, `codex`, `antigravity`, `grok`), merged over `env` for that
 provider only. `npx` and `uvx` are
 launched directly. Context7's redundant Claude plugin is disabled by the
