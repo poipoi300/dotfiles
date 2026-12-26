@@ -73,6 +73,7 @@ _REPLAYS = {"merge", "cherry-pick", "rebase", "am", "revert", "pull"}
 # Flags that leave an in-progress replay or print help instead of replaying anything.
 _INERT = {"--abort", "--quit", "--show-current-patch", "--edit-todo", "-h", "--help"}
 _GIT_MUTATION = re.compile(r"\b(?:push|commit|merge|cherry-pick|rebase|am|revert|pull)\b")
+_GIT_DISCARD = re.compile(r"\b(?:reset|checkout|switch|restore|clean)\b")
 _INHERIT = object()
 _COMMIT_VALUES = {"-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message",
                   "--fixup", "--squash", "--author", "--date", "-t", "--template", "--cleanup",
@@ -290,6 +291,11 @@ def _may_match(command: str) -> bool:
     if "git" in command and _GIT_MUTATION.search(command):
         return True
     return "gh" in command and "pr" in command and ("create" in command or "reopen" in command)
+
+
+def may_discard(command: str) -> bool:
+    """Whether ``discard_guard`` has to read ``command``; checked here so it loads only then."""
+    return "git" in command and _GIT_DISCARD.search(command) is not None
 
 
 def _consider(cwd: Path | None, argv: list[str], cache: dict[str, object], moved: bool = False,

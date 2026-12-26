@@ -325,6 +325,22 @@ the command through RTK.
 Threat model: the guard steers well-meaning agents away from the wrong integration route. It is
 not a security boundary against a deliberately crafted command (an option value that looks like a
 flag, shell variable state, an overridden `GH_HOST`), and it is not a Git or gh parser.
+
+`hooks/discard_guard.py` protects uncommitted work in a main checkout (not a linked worktree). It
+denies `git reset --hard`, `git checkout` of paths (`checkout -- <paths>`, `checkout .`) and
+`checkout -f`, `git switch --discard-changes` (or `-f`), `git restore` of the working tree and
+`git clean -f`, and only when the command would really lose something there: tracked changes,
+judged per path and by what the command overwrites (a restore from the index keeps staged ones,
+bringing back a deleted file loses nothing), or, for `clean`, the untracked files its own dry run
+lists. A clean tree and dry runs are always allowed, ignored files never count (`clean -x` and
+`-X` delete them unhindered), and so are linked worktrees and checkouts under `/tmp`, `~/.cache`,
+`~/.local/state`, `~/.t3` and `$TMPDIR`. A `git stash` or `git commit` earlier in the same script
+lets the later discards in that checkout through. The reason names a few of the files and says to
+stash or commit them. It reads commands with `vcs_guard`'s parser and follows `cd` and `git -C`
+the same way, and like that guard it is not a security boundary: it allows what it cannot parse or
+follow (subshells, `$(...)`, variables, `bash -c`, wrappers such as `timeout` or `sudo`, git
+aliases) and any git call past its two-second budget. It does not look at `rm`, `git stash drop`,
+`reset --merge`/`--keep`, `checkout-index` or `read-tree`.
 Claude's RTK rewrite stays its own `rtk hook claude` hook. Check lifecycle
 delivery in a fresh session after changing it. Shared script
 changes use the same path in both providers; do not maintain second provider copies.

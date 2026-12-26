@@ -455,6 +455,20 @@ def _deny_reply(provider: str, reason: str) -> dict:
                                    "permissionDecisionReason": reason}}
 
 
+def _discard_guard(shaped: dict) -> dict | None:
+    tool_input = shaped.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str) or not vcs_guard.may_discard(command):
+        return None
+    # Lazy import keeps other shell calls free of its startup cost; fail open if unlinked (arcus links
+    # a new file only after the pull that brings it) or broken.
+    try:
+        import discard_guard
+    except Exception:
+        return None
+    return discard_guard.guard(shaped)
+
+
 def _safe_rbw_guard(shaped: dict) -> str | None:
     if app_router is None:
         return None
@@ -727,6 +741,7 @@ def dispatch_grok(payload: dict) -> dict:
             denied = vcs_guard.guard(shaped)
         except Exception:
             denied = None
+        denied = denied or _discard_guard(shaped)
         if denied:
             return denied
         rbw_denied = _safe_rbw_guard(shaped)
@@ -777,6 +792,7 @@ def dispatch_antigravity(payload: dict) -> dict:
                 denied = vcs_guard.guard(shaped)
             except Exception:
                 denied = None
+        denied = denied or _discard_guard(shaped)
         if denied:
             reason = denied["hookSpecificOutput"].get("permissionDecisionReason", "Denied by ~/.agents hooks.")
             return _deny_reply("antigravity", reason)
@@ -878,11 +894,12 @@ def dispatch(provider: str, payload: dict) -> dict:
         denied = model_guard.guard(payload)
         if denied:
             return denied
-        # The route guard runs for both providers. A deny wins; Codex still rewrites what it allows.
+        # The git guards run for both providers. A deny wins; Codex still rewrites what it allows.
         try:
             denied = vcs_guard.guard(payload, session_dir=session_directory(provider))
         except Exception:
             denied = None
+        denied = denied or _discard_guard(payload)
         if denied:
             return denied
         rbw_denied = _safe_rbw_guard(payload)

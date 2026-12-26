@@ -14,6 +14,7 @@ CORE_HOOK_FILES = (
     "_receipt_store.py",
     "native.py",
     "behavior.py",
+    "discard_guard.py",
     "model_guard.py",
     "receipt_guard.py",
     "rust_cache_guard.py",

@@ -9,7 +9,7 @@ deployed as `~/.agents` and ported from the Windows setup.
 | Generic skills, one folder each | `home/.agents/skills/` |
 | MCP registry sync, skill links (`sync.py`), provider wrappers (`launch.py`, `bin/agent-*`, `bin/agy`), Skydive memory lifecycle (`skydive_memory.py`, `bin/agent-skydive`, `bin/skydive-memory`) | `home/.agents/` |
 | Ten role briefs and the Claude, Codex, Antigravity and Grok adapter generators | `home/.agents/roles/` |
-| Native hooks (route, model, and test-receipt guards, RTK rewrite for Codex and Grok, Impeccable design feedback, registration) | `home/.agents/hooks/` |
+| Native hooks (route, uncommitted-work, model, and test-receipt guards, RTK rewrite for Codex and Grok, Impeccable design feedback, registration) | `home/.agents/hooks/` |
 | Memory for agent jobs: `agent-job` (a hard cap, and a wait while memory is short, `hooks/agent_memory.py`) and the slice its jobs run in, which holds them to 75% of memory, with systemd-oomd (enabled by `hardware`) ending a job past that | `home/.local/bin/`, `home/.config/systemd/user/` |
 | Tests | `home/.agents/tests/`, `home/.agents/hooks/tests/` |
 | RTK (github.com/rtk-ai/rtk) and the Impeccable engine, pinned and checksummed | `pkg/rtk/`, `pkg/impeccable-engine/` |
@@ -41,7 +41,7 @@ and `grok` from the `ai` module. `ripgrep` and `git` are expected from the base 
    five instruction links.
 2. Merge the native settings by hand (they are not deployed): Claude's `settings.json` (hooks
    run `python3 -I -B "$HOME/.agents/hooks/native.py" claude`; Claude's Bash
-   `PreToolUse` runs RTK's `rtk hook claude` plus this adapter's route and test-receipt guards,
+   `PreToolUse` runs RTK's `rtk hook claude` plus this adapter's git and test-receipt guards,
    and `PostToolUse`/`PostToolUseFailure` on `Bash` maintain test receipts; statusLine needs
    the private `usage/budget.py`), Codex's `config.toml` and `hooks.json`. Do not run
    `rtk init -g`: it would rewrite those files.
@@ -113,7 +113,9 @@ state, `config.json`, `projects/`, or `skills`).
   globally (for example `{"context7": false}` to stop the marketplace `context7` plugin from
   duplicating the shared registry server). Unmanaged plugins and `[plugins].paths` are untouched,
   and native edits to managed entries are refused as drift.
-- Hooks: Claude, Codex, Antigravity, and Grok get the route guard, the model guard (rate-derived
+- Hooks: Claude, Codex, Antigravity, and Grok get the route guard, the uncommitted-work guard
+  (no `git reset --hard`, working-tree `checkout`/`restore` or `clean -f` that would lose changes
+  in a main checkout), the model guard (rate-derived
   ultra-tier opt-in, Antigravity `3p` inheritance block, and Claude `>150k` transcript fork
   block), and the test-receipt guard (see `coding/SKILL.md`, Test receipts). The route guard also
   runs on T3 `pull_request_create` and `pull_request_update`, and Grok also gets the RTK rewrite and the route reminder after a PR
