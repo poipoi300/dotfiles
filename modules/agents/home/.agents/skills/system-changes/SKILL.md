@@ -40,6 +40,11 @@ the host file `~/.local/state/arcus/host.toml` adds machine-local ones. Read
    Long builds: run detached (`systemd-run --user --unit=... sh -c 'arcus apply -y ...'`) so a
    session restart can't kill them. Don't edit modules while an apply runs: arcus refuses root
    steps that changed since its plan.
+   Never run a real `apply`, `on`, `off`, `rollback` or `clean` to test a module, not even with a
+   scratch `HOME`: the system half lives in `/var/lib/arcus`, so arcus removes every module the
+   scratch config doesn't list (this once took ~900 packages, the kernel included). Test with
+   `arcus plan`, a script in the module's `test/`, or a container. `/etc` as it was before each
+   pacman transaction is in `sudo git -C /etc log -p` (etckeeper).
 3. `arcus doctor`: nothing undeclared. Then commit in small commits.
    If an apply is refused partway (a deployed file edited since deployment), every module after
    that one in the stack stays undeployed until it succeeds: `arcus history` shows `(failed)`;
