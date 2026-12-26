@@ -23,6 +23,9 @@ from typing import Any
 
 GRACEFUL_TERM_TIMEOUT_SECONDS = 15.0
 KILL_WAIT_TIMEOUT_SECONDS = 5.0
+# Killing arcus mid-restack removes home files, this script included. A restack on slow
+# disks takes minutes, so this limit only ends a hung run.
+ARCUS_WRITE_TIMEOUT_SECONDS = 1800.0
 
 
 def _find_arcus(home: Path) -> str | None:
@@ -182,13 +185,23 @@ def _pull_dotfiles(arcus_dir: Path) -> None:
         print(f"t3-agents-sync: git pull skipped ({msg})", file=sys.stderr)
 
 
+def _plan(arcus_bin: str) -> tuple[int, str, str, bool]:
+    return _run_with_graceful_timeout([arcus_bin, "apply", "-n", "-json"], timeout=60)
+
+
 def _apply_user_only_plan(arcus_bin: str) -> bool:
     """Apply pending user-only arcus steps safely. Returns False only on apply/plan failure."""
     try:
-        rc, out, err, timed_out = _run_with_graceful_timeout(
-            [arcus_bin, "apply", "-n", "-json"],
-            timeout=60,
-        )
+        rc, out, err, timed_out = _plan(arcus_bin)
+        if not timed_out and rc != 0 and "arcus doctor -fix" in err + out:
+            print("t3-agents-sync: repairing an interrupted arcus run", file=sys.stderr)
+            # doctor exits non-zero while unrelated findings remain, so the new plan decides.
+            _, fix_out, fix_err, _ = _run_with_graceful_timeout(
+                [arcus_bin, "doctor", "-fix"], timeout=ARCUS_WRITE_TIMEOUT_SECONDS
+            )
+            rc, out, err, timed_out = _plan(arcus_bin)
+            if timed_out or rc != 0:
+                print("\n".join((fix_out + fix_err).strip().splitlines()[-20:]), file=sys.stderr)
     except OSError as exc:
         print(f"t3-agents-sync: arcus plan failed ({exc}); skipping arcus apply", file=sys.stderr)
         return False
@@ -236,14 +249,17 @@ def _apply_user_only_plan(arcus_bin: str) -> bool:
     try:
         apply_rc, apply_out, apply_err, apply_timed_out = _run_with_graceful_timeout(
             [arcus_bin, "apply", "-non-interactive", "-plan-hash", plan_hash.strip()],
-            timeout=120,
+            timeout=ARCUS_WRITE_TIMEOUT_SECONDS,
         )
     except OSError as exc:
         print(f"t3-agents-sync: arcus apply failed ({exc})", file=sys.stderr)
         return False
 
     if apply_timed_out:
-        print("t3-agents-sync: arcus apply timed out after 120s (sent SIGTERM)", file=sys.stderr)
+        print(
+            f"t3-agents-sync: arcus apply timed out after {ARCUS_WRITE_TIMEOUT_SECONDS:.0f}s (sent SIGTERM)",
+            file=sys.stderr,
+        )
         return False
     if apply_rc != 0:
         detail = (apply_err or apply_out).strip().splitlines()

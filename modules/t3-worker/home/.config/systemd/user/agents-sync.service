@@ -2,9 +2,12 @@
 Description=Sync shared ~/.agents skills, roles, and hooks from dotfiles
 After=network-online.target
 Wants=network-online.target
-ConditionPathExists=%h/.local/bin/t3-agents-sync
 
 [Service]
 Type=oneshot
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.local/bin/t3-agents-sync
+# The job must never reach root, and arcus doctor would use sudo for system repairs.
+NoNewPrivileges=true
+# An interrupted restack can remove the deployed script, so run a copy arcus does not manage.
+ExecStartPre=-/usr/bin/install -D -m755 %h/.local/bin/t3-agents-sync %h/.local/state/t3-agents-sync/run
+ExecStart=%h/.local/state/t3-agents-sync/run

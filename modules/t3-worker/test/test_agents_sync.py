@@ -86,6 +86,64 @@ class AgentsSyncTests(unittest.TestCase):
         )
         self.assertEqual(calls[-1], [sys.executable, "-I", "-B", str(self.home / ".agents/launch.py"), "sync"])
 
+    def test_slow_apply_is_not_killed_mid_restack(self) -> None:
+        plan = {
+            "plan_hash": "deadbeef1234",
+            "requires_interactive": False,
+            "steps": [{"stage": 9, "root": False, "op": "restack", "module": "agents"}],
+        }
+        restack_seconds = 600
+        finished: list[bool] = []
+
+        def fake_run(cmd, *, timeout, **kwargs):
+            if cmd[1:3] == ["apply", "-n"]:
+                return (0, json.dumps(plan), "", False)
+            if cmd[1:2] == ["apply"]:
+                finished.append(timeout > restack_seconds)
+                return (0, "", "", not finished[-1])
+            return (0, "", "", False)
+
+        with patch.object(t3_agents_sync, "_find_arcus", return_value="/usr/local/bin/arcus"), \
+             patch.object(t3_agents_sync, "_run_with_graceful_timeout", side_effect=fake_run):
+            rc = t3_agents_sync.run_sync(self.home)
+
+        self.assertEqual(finished, [True])
+        self.assertEqual(rc, 0)
+
+    def test_interrupted_restack_is_repaired_then_applied(self) -> None:
+        interrupted = "arcus: a restack of the home files was interrupted; run 'arcus doctor -fix' first"
+        plan = {
+            "plan_hash": "deadbeef1234",
+            "requires_interactive": False,
+            "steps": [{"stage": 9, "root": False, "op": "restack", "module": "agents"}],
+        }
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd[1:]))
+            if cmd[1:3] == ["apply", "-n"]:
+                repaired = ["doctor", "-fix"] in calls
+                return (0, json.dumps(plan), "", False) if repaired else (1, "", interrupted, False)
+            if cmd[1:] == ["doctor", "-fix"]:
+                self.assertGreater(kwargs["timeout"], 600)
+                return (1, "", "arcus: 6 problem(s) need attention", False)
+            return (0, "", "", False)
+
+        with patch.object(t3_agents_sync, "_find_arcus", return_value="/usr/local/bin/arcus"), \
+             patch.object(t3_agents_sync, "_run_with_graceful_timeout", side_effect=fake_run), \
+             redirect_stderr(io.StringIO()):
+            rc = t3_agents_sync.run_sync(self.home)
+
+        self.assertEqual(rc, 0)
+        self.assertIn(["apply", "-non-interactive", "-plan-hash", "deadbeef1234"], calls)
+
+    def test_unit_survives_a_removed_script_and_cannot_reach_root(self) -> None:
+        unit = SCRIPT_PATH.parents[2] / ".config" / "systemd" / "user" / "agents-sync.service"
+        lines = unit.read_text(encoding="utf-8").splitlines()
+        self.assertIn("ExecStart=%h/.local/state/t3-agents-sync/run", lines)
+        self.assertIn("NoNewPrivileges=true", lines)
+        self.assertFalse([line for line in lines if line.startswith("Condition")])
+
     def test_root_step_is_skipped_without_failing_sync(self) -> None:
         calls: list[list[str]] = []
         plan = {
