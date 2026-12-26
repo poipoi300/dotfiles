@@ -43,8 +43,10 @@ the host file `~/.local/state/arcus/host.toml` adds machine-local ones. Read
    Never run a real `apply`, `on`, `off`, `rollback` or `clean` to test a module, not even with a
    scratch `HOME`: the system half lives in `/var/lib/arcus`, so arcus removes every module the
    scratch config doesn't list (this once took ~900 packages, the kernel included). Test with
-   `arcus plan`, a script in the module's `test/`, or a container. `/etc` as it was before each
-   pacman transaction is in `sudo git -C /etc log -p` (etckeeper).
+   `arcus plan`, a script in the module's `test/`, or a container.
+   To recover a lost `/etc` edit, use `sudo git -C /etc log -p -- <file>`; the package list is
+   `.packages` in the same repository. etckeeper commits daily and before pacman transactions that
+   touch `/etc`, not before arcus's own file changes (those keep a copy in `.arcus/`).
 3. `arcus doctor`: nothing undeclared. Then commit in small commits.
    If an apply is refused partway (a deployed file edited since deployment), every module after
    that one in the stack stays undeployed until it succeeds: `arcus history` shows `(failed)`;

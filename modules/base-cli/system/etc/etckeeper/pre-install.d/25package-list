@@ -1,0 +1,5 @@
+#!/bin/sh
+# Keep the installed packages and their versions beside the /etc history. This runs before
+# 50uncommitted-changes, so a changed list alone is enough to make a commit.
+list=$(mktemp) && pacman -Q > "$list" && install -m 644 "$list" /etc/.packages
+rm -f "$list"

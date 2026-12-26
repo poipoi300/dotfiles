@@ -9,7 +9,7 @@ pacman = ["base", "base-devel", "sudo", "git", "github-cli", "less", "unzip", "7
           "fd", "dust", "tealdeer", "magic-wormhole",   # tealdeer: tldr; magic-wormhole: send a file with a short code
           "git-delta",          # git's pager (.gitconfig)
           "etckeeper",          # /etc history: commits before and after each pacman transaction that touches it
-          "inetutils"]          # hostname, which etckeeper init needs where /etc/hostname is missing
+          "inetutils"]          # hostname, which etckeeper needs where /etc/hostname is missing
 aur    = ["yay"]   # until every AUR package is adopted by aurlock (modules/aurlock/README.md)
 
 [units]
