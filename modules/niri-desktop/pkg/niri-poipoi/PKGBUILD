@@ -1,4 +1,4 @@
-# niri with two additions on top of Arch's extra/niri recipe:
+# niri with two additions and one fix on top of Arch's extra/niri recipe:
 # - hide-cursor / show-cursor IPC actions (hide-cursor.patch), used by midscroll's overlay
 #   (autoscroll module) to hide the pointer during autoscroll.
 # - virtual outputs from upstream PR #3800 (https://github.com/niri-wm/niri/pull/3800,
@@ -6,12 +6,17 @@
 #   main after v26.04 and conflicts with the v26.04 tag, so this builds the PR's head commit from
 #   niri-wm/niri's own archive, pinned by commit and checksum. When the PR merges and a release
 #   carries it, go back to the release tarball.
+# - smithay-unshared-no-fences.patch: stops the memory growth on NVIDIA (about 50 MB an hour here).
+#   niri pins Smithay by git commit, so prepare() points Cargo at a patched copy of that commit.
+#   Drop it, and the Smithay source, once https://github.com/Smithay/smithay/issues/2239 is fixed in
+#   the commit niri pins; _smithay_commit must match the rev in niri's Cargo.toml until then.
 # `check()` is left out: the test suite runs single-threaded for a long time.
 pkgname=niri-poipoi
 _pkgname=niri
 _commit=7fd585dd44ed67644977dd9561bb6e8b3837f8f7  # PR #3800 head: v26.04 + 138 main commits + PR
+_smithay_commit=22571baa20d34d71092942dbb520c4e3fbbd6263
 pkgver=26.04.r139.g7fd585d
-pkgrel=1
+pkgrel=2
 pkgdesc="A scrollable-tiling Wayland compositor (with hide-cursor actions and virtual outputs)"
 arch=(x86_64)
 url="https://github.com/niri-wm/niri"
@@ -34,13 +39,27 @@ optdepends=(
 provides=("niri=26.04" wayland-compositor)
 conflicts=(niri)
 source=("$_pkgname-$_commit.tar.gz::$url/archive/$_commit.tar.gz"
-        hide-cursor.patch)
+        "smithay-$_smithay_commit.tar.gz::https://github.com/Smithay/smithay/archive/$_smithay_commit.tar.gz"
+        hide-cursor.patch
+        smithay-unshared-no-fences.patch)
 sha512sums=('4e543ec0a0017c0c64c6b20c3d46debc02c8bfa58c01cbd72fbf4cf422ad04503588d5f31264acf0ea0f5cf1c12759f1c8bdc975d6c7605d59e3c1ec85125d30'
-            '5fb3263f39ac9b3d2328737e803dd7489b067ff650ca6b2d0b2c53588d602a700efcb0b8b888f7ff86c22955177447c02205eb763b83b4fd143341c14a679d63')
+            '101cd0cb374ca61c273254768d3669a050a78cbaee890ddb53b314f116524c5e75ad9a9ec68928d467d9406c9457da4eceb120aced7795f963433b123e597c95'
+            '5fb3263f39ac9b3d2328737e803dd7489b067ff650ca6b2d0b2c53588d602a700efcb0b8b888f7ff86c22955177447c02205eb763b83b4fd143341c14a679d63'
+            '1e79a87fc540dbceb2ca61b7383e039a11aef1e8d9ba9f7282d8939e3b25ea28df4ea90845e48cf9f6b7d1babe18b346d5c1058f739f9c8370e4eae3c2a0079a')
 
 prepare() {
   cd $_pkgname-$_commit
   patch -p1 < "$srcdir/hide-cursor.patch"
+  patch -d "../smithay-$_smithay_commit" -p1 < "$srcdir/smithay-unshared-no-fences.patch"
+  # Fail if niri moved to another Smithay commit than the one patched here.
+  grep -q "^rev = \"$_smithay_commit\"" Cargo.toml
+  cat >> Cargo.toml <<END
+
+[patch."https://github.com/Smithay/smithay.git"]
+smithay = { path = "../smithay-$_smithay_commit" }
+smithay-drm-extras = { path = "../smithay-$_smithay_commit/smithay-drm-extras" }
+END
+  sed -i '/^source = "git+https:\/\/github.com\/Smithay\/smithay.git/d' Cargo.lock
   cargo fetch --locked --target "$(rustc --print host-tuple)"
 }
 

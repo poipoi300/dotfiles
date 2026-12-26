@@ -1,0 +1,59 @@
+gles: create texture fences only when the EGL context is shared
+
+GlesRenderer makes a glFenceSync for every texture it uploads or draws. Only another context that
+shares the texture can need it: one context's commands already run in order. NVIDIA's driver keeps
+about 15 bytes of every fence after glDeleteSync, so niri grew by about 50 MB an hour (5 GB in four
+days). Same approach as the code in https://github.com/Smithay/smithay/pull/2264 (closed, not
+rejected). Reports: https://github.com/Smithay/smithay/issues/2239 and
+https://github.com/niri-wm/niri/issues/4729.
+
+diff -ru a/src/backend/renderer/gles/mod.rs src/backend/renderer/gles/mod.rs
+--- a/src/backend/renderer/gles/mod.rs	2026-09-13 02:28:44.000000000 -0400
++++ b/src/backend/renderer/gles/mod.rs	2026-12-26 04:20:41.766348660 -0500
+@@ -988,7 +988,7 @@
+                 self.gl.PixelStorei(ffi::UNPACK_ROW_LENGTH, 0);
+                 self.gl.BindTexture(ffi::TEXTURE_2D, 0);
+ 
+-                if self.capabilities.contains(&Capability::Fencing) {
++                if self.egl.is_shared() && self.capabilities.contains(&Capability::Fencing) {
+                     sync_lock.update_write(&self.gl);
+                 } else if self.egl.is_shared() {
+                     self.gl.Finish();
+@@ -1082,7 +1082,7 @@
+             }
+ 
+             let mut sync = RwLock::<TextureSync>::default();
+-            if self.capabilities.contains(&Capability::Fencing) {
++            if self.egl.is_shared() && self.capabilities.contains(&Capability::Fencing) {
+                 sync.get_mut().unwrap().update_write(&self.gl);
+             } else if self.egl.is_shared() {
+                 unsafe {
+@@ -1159,7 +1159,7 @@
+             self.gl.PixelStorei(ffi::UNPACK_SKIP_ROWS, 0);
+             self.gl.BindTexture(ffi::TEXTURE_2D, 0);
+ 
+-            if self.capabilities.contains(&Capability::Fencing) {
++            if self.egl.is_shared() && self.capabilities.contains(&Capability::Fencing) {
+                 sync_lock.update_write(&self.gl);
+             } else if self.egl.is_shared() {
+                 self.gl.Finish();
+@@ -2552,7 +2552,9 @@
+         }
+ 
+         if let GlesTargetInternal::Texture { sync_lock, .. } = &mut self.target.0 {
+-            sync_lock.update_write(&self.renderer.gl);
++            if self.renderer.egl.is_shared() && self.renderer.capabilities.contains(&Capability::Fencing) {
++                sync_lock.update_write(&self.renderer.gl);
++            }
+         }
+ 
+         // delayed destruction until the next frame rendering.
+@@ -3080,7 +3082,7 @@
+             gl.DisableVertexAttribArray(program.attrib_vert_position as u32);
+             drop(scope);
+ 
+-            if self.renderer.capabilities.contains(&Capability::Fencing) {
++            if self.renderer.egl.is_shared() && self.renderer.capabilities.contains(&Capability::Fencing) {
+                 sync_lock.update_read(gl);
+             } else if self.renderer.egl.is_shared() {
+                 gl.Finish();
