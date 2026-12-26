@@ -3,7 +3,8 @@
 A main checkout (not a linked worktree) holds the user's own edits and those of other sessions,
 and ``git reset --hard``, ``checkout``/``restore`` of the working tree, ``checkout -f``,
 ``switch --discard-changes`` and ``clean -f`` drop them for good. PreToolUse denies one only when
-it would really lose something there, and the reason says how to keep it: stash or commit.
+it would really lose something there, and the reason says how to keep it: stash or commit. An
+``add``, ``commit`` or ``stash`` earlier in the same script excuses only what it takes.
 Linked worktrees and throwaway clones are not restricted. Ignored files never count.
 
 Threat model, as ``vcs_guard``, whose shell parsing this reuses: it steers well-meaning agents and
@@ -14,9 +15,9 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-import glob
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import time
 
@@ -37,8 +38,9 @@ _DRY_RUN = ("-n", "--dry-run", "--no-dry-run")
 _CLEAN_OPTIONS = _HELP | {*_FORCE, *_DRY_RUN, "-d", "-x", "-X", "-i", "--interactive", "-q", "--quiet",
                           "-e", "--exclude"}
 _UNMERGED = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
-# Restoring a deleted file loses no content.
-_ONLY_DELETED = {" D", "D "}
+_INTENT_TO_ADD = " A"
+_STAGES_NOTHING = _HELP | {"-n", "--dry-run", "-p", "--patch", "-i", "--interactive", "-e", "--edit",
+                           "-N", "--intent-to-add"}
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,18 @@ class Discard:
     paths: tuple[str, ...] = ()
     force: bool = False
     flags: tuple[str, ...] = ()
+    source: bool = False  # ``restore --source``
+
+
+@dataclass(frozen=True)
+class Save:
+    """What an earlier ``git add``, ``commit`` or ``stash`` of the script takes."""
+
+    kind: str
+    directory: Path
+    paths: tuple[str, ...] = ()  # none named: every path
+    untracked: bool = False  # ``add`` without ``-u``; ``stash`` with ``-u`` or ``-a``
+    index_only: bool = False  # ``commit`` without ``-a`` or paths; ``stash -S``
 
 
 def throwaway_roots() -> tuple[Path, ...]:
@@ -88,7 +102,7 @@ def _guard(payload: dict) -> dict | None:
     if script is None:
         return None
     deadline = time.monotonic() + BUDGET_SECONDS
-    saving: list[Path] = []  # where an earlier command of the script stashes or commits
+    saves: list[Save] = []
     for cwd, argv in script:
         words = _unwrap(argv)
         if words is None:
@@ -99,44 +113,91 @@ def _guard(payload: dict) -> dict | None:
         if not isinstance(found, tuple):
             continue
         directory, subcommand, rest = found
-        if _saves(subcommand, rest, words, cwd):
-            saving.append(directory)
+        if subcommand in ("add", "commit", "stash"):
+            if subcommand == "stash" and rest[:1] in (["pop"], ["apply"]):
+                saves = [save for save in saves if save.kind != "stash"]
+            saves.extend(_saves(subcommand, rest, words, directory, cwd))
             continue
         discard = _parse(subcommand, rest)
         if discard is None:
             continue
         root = _main_checkout(directory, deadline)
-        if root is None or any(_main_checkout(saved, deadline) == root for saved in saving):
+        if root is None:
             continue
         if discard.scope == "checkout":
             discard = _resolve_checkout(discard, directory, deadline)
             if discard is None:
                 continue
-        decision = _decide(discard, subcommand, directory, root, deadline)
-        if decision:
-            return decision
+        lost = _unsaved(_lost(discard, directory, root, deadline), saves, discard, root, deadline)
+        if lost:
+            return _deny(lost, subcommand, root)
     return None
 
 
 def _unwrap(argv: list[str]) -> list[str] | None:
-    """``argv`` without the words in front of the command; None when those hide a directory change.
+    """``argv`` without the words in front of the command.
 
-    ``vcs_guard`` follows a ``cd`` only as a command of its own, so after ``do cd x`` the directory
-    of the later commands is unknown.
+    ``[]`` when the command's repository is unknown (``env GIT_DIR=x git``). None when the folder of
+    the later commands is too: after ``export GIT_DIR=x``, or ``do cd x``, since ``vcs_guard``
+    follows a ``cd`` only as a command of its own.
     """
+    if argv[:1] == ["export"] and vcs_guard._env_assigns_git_location(argv[1:]):
+        return None
     words = argv
     while words and words[0] in _PREFIXES:
+        if vcs_guard._env_assigns_git_location(words[1:]):
+            return []
         words = vcs_guard._normalize(words[1:])
     if words is not argv and words[:1] in (["cd"], ["pushd"], ["popd"]):
         return None
     return words
 
 
-def _saves(subcommand: str, rest: list[str], words: list[str], cwd: Path) -> bool:
-    """True for a stash or commit, after which the script's discards are taken to be safe."""
-    if subcommand == "stash":
-        return not _HELP & set(rest) and (not rest or rest[0] in ("push", "save") or rest[0].startswith("-"))
-    return subcommand == "commit" and isinstance(vcs_guard.parse_commit(words, cwd), vcs_guard.Commit)
+def _saves(subcommand: str, rest: list[str], words: list[str], directory: Path, cwd: Path) -> list[Save]:
+    """What a ``git add``, ``commit`` or ``stash`` takes. A pathspec that cannot be read counts as
+    every path."""
+    if subcommand == "add":
+        options, before, after = _options(rest, long_values=("--chmod", "--pathspec-from-file"))
+        names = {name for name, _ in options}
+        update = bool(names & {"-u", "--update"})
+        operands = (*before, *(after or ()))
+        if names & _STAGES_NOTHING or not (operands or update or names & {"-A", "--all", "--pathspec-from-file"}):
+            return []
+        return [Save("add", directory, _known(operands, names), untracked=not update)]
+    if subcommand == "commit":
+        if not isinstance(vcs_guard.parse_commit(words, cwd), vcs_guard.Commit):
+            return []
+        long_values = [name for name in vcs_guard._COMMIT_VALUES if name.startswith("--")]
+        options, before, after = _options(rest, "mFCct", long_values)
+        names = {name for name, _ in options}
+        if names & {"-p", "--patch", "--interactive"}:
+            return []
+        operands = (*before, *(after or ()))
+        if operands and names & {"-i", "--include"}:
+            return [Save("add", directory, _known(operands, names), untracked=True),
+                    Save("commit", directory, index_only=True)]
+        index_only = not (operands or names & {"-a", "--all", "--pathspec-from-file"})
+        return [Save("commit", directory, _known(operands, names), index_only=index_only)]
+    if rest[:1] in (["push"], ["save"]):
+        args = rest[1:]
+    elif not rest or rest[0].startswith("-"):
+        args = rest
+    else:
+        return []
+    options, before, after = _options(args, "m", ("--message", "--pathspec-from-file"))
+    names = {name for name, _ in options}
+    if names & (_HELP | {"-p", "--patch"}):
+        return []
+    # ``stash save`` takes a message where ``push`` takes paths.
+    operands = () if rest[:1] == ["save"] else (*before, *(after or ()))
+    return [Save("stash", directory, _known(operands, names),
+                 untracked=bool(names & {"-u", "--include-untracked", "-a", "--all"}),
+                 index_only=bool(names & {"-S", "--staged"}))]
+
+
+def _known(operands: tuple[str, ...], names: set[str]) -> tuple[str, ...]:
+    unknown = "--pathspec-from-file" in names or any("$" in operand for operand in operands)
+    return () if unknown else operands
 
 
 def _options(args: list[str], short_values: str = "",
@@ -182,7 +243,7 @@ def _parse(subcommand: str, rest: list[str]) -> Discard | None:
         worktree = bool(names & {"-W", "--worktree"})
         if not paths or names & _NOT_A_DISCARD or (staged and not worktree):
             return None
-        return Discard("head" if staged else "worktree", paths)
+        return Discard("head" if staged else "worktree", paths, source=bool(names & {"-s", "--source"}))
     if subcommand == "clean":
         return _parse_clean(rest)
     return None
@@ -256,49 +317,109 @@ def _main_checkout(directory: Path, deadline: float) -> str | None:
     return top
 
 
-def _pathspecs(paths: Iterable[str], directory: Path) -> list[str]:
-    """The paths as the shell would hand them to git."""
-    expanded: list[str] = []
-    for path in map(os.path.expanduser, paths):
-        matches = glob.glob(path, root_dir=directory) if any(mark in path for mark in "*?[") else []
-        expanded.extend(matches or [path])
-    return expanded
-
-
-def _lost(discard: Discard, directory: Path, deadline: float) -> list[tuple[str, str]]:
-    """``(status, path)`` of everything the command would destroy."""
-    paths = _pathspecs(discard.paths, directory)
-    if discard.scope == "clean":
-        listed = _git(directory, deadline, "clean", *discard.flags, "-n", "--", *paths)
-        prefix = "Would remove "
-        return [("??", line.removeprefix(prefix)) for line in listed.stdout.splitlines()
-                if listed.returncode == 0 and line.startswith(prefix)]
-    status = _git(directory, deadline, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames",
-                  "--ignore-submodules=all", "--", *paths)
-    if status.returncode != 0:
+def _status(directory: Path, deadline: float, untracked: str, paths: Iterable[str]) -> list[tuple[str, str]]:
+    """``(status, path from the top)`` of the entries the pathspecs match."""
+    found = _git(directory, deadline, "status", "--porcelain=v1", "-z", f"--untracked-files={untracked}",
+                 "--no-renames", "--ignore-submodules=all", "--", *map(os.path.expanduser, paths))
+    if found.returncode != 0:
         return []
-    entries = [(record[:2], record[3:]) for record in status.stdout.split("\0") if record]
+    return [(record[:2], record[3:]) for record in found.stdout.split("\0") if record]
+
+
+def _lost(discard: Discard, directory: Path, root: str, deadline: float) -> list[tuple[str, str]]:
+    """``(status, path from the top)`` of everything the command would destroy."""
+    if discard.scope == "clean":
+        return _cleaned(discard, directory, root, deadline)
+    entries = _status(directory, deadline, "no", discard.paths)
+
+    def removed_but_there(state: str, path: str) -> bool:
+        """``git rm --cached``: the file on disk, edits and all, is what a commit's version overwrites."""
+        return state == "D " and os.path.lexists(os.path.join(root, path))
+
     if discard.scope == "worktree":
-        return [(state, path) for state, path in entries if state[1] not in " D" and state not in _UNMERGED]
-    # Checking a commit's version out over a conflicted path resolves it.
-    skipped = _ONLY_DELETED | (_UNMERGED if discard.scope == "head" else set())
-    return [(state, path) for state, path in entries if state not in skipped]
+        return [(state, path) for state, path in entries
+                if (state[1] not in " D" and state not in _UNMERGED)
+                or (discard.source and removed_but_there(state, path))]
+    # Checking a commit's version out over a conflicted path resolves it. Bringing back a file that
+    # is gone from disk loses nothing.
+    skipped = {" D"} | (_UNMERGED if discard.scope == "head" else set())
+    return [(state, path) for state, path in entries
+            if state not in skipped and (state != "D " or removed_but_there(state, path))]
 
 
-def _decide(discard: Discard, subcommand: str, directory: Path, root: str, deadline: float) -> dict | None:
-    lost = _lost(discard, directory, deadline)
-    if not lost:
-        return None
+def _cleaned(discard: Discard, directory: Path, root: str, deadline: float) -> list[tuple[str, str]]:
+    """The untracked files ``git clean`` would delete, as its own dry run names them."""
+    paths = [os.path.expanduser(path) for path in discard.paths]
+    listed = _git(directory, deadline, "clean", *discard.flags, "-n", "--", *paths)
+    prefix = "Would remove "
+    entries = {line.removeprefix(prefix) for line in listed.stdout.splitlines() if line.startswith(prefix)}
+    if listed.returncode != 0 or not entries:
+        return []
+    # The dry run also names directories that hold no file: nothing to lose, and nothing to stash.
+    found = _git(directory, deadline, "ls-files", "-z", "--others", "--exclude-standard", "--", *paths)
+    folders = tuple(entry for entry in entries if entry.endswith("/"))
+    files = [name for name in found.stdout.split("\0") if name and (name in entries or name.startswith(folders))]
+    # git quotes a name with unusual characters, which then matches nothing: take those as printed.
+    files += [entry for entry in entries if entry.startswith('"')]
+    below = os.path.relpath(os.path.realpath(directory), root)
+    return [("??", os.path.normpath(os.path.join(below, name)) + ("/" if name.endswith("/") else ""))
+            for name in sorted(files)]
+
+
+def _unsaved(lost: list[tuple[str, str]], saves: list[Save], discard: Discard, root: str,
+             deadline: float) -> list[tuple[str, str]]:
+    """``lost`` less what the script's earlier commands take."""
+    staged: set[str] = set()
+    for save in saves:
+        if not lost or _main_checkout(save.directory, deadline) != root:
+            continue
+        named = {path for _, path in _status(save.directory, deadline, "all", save.paths)} if save.paths else None
+        within = [(state, path) for state, path in lost if named is None or path in named]
+        if save.kind == "add":
+            staged.update(path for state, path in within if save.untracked or state != "??")
+            continue
+        taken = {(state, path) for state, path in within if _takes(save, state, path, path in staged)}
+        lost = [entry for entry in lost if entry not in taken]
+    # ``clean`` leaves what the index holds.
+    if discard.scope == "clean":
+        return [(state, path) for state, path in lost if path not in staged]
+    return lost
+
+
+def _takes(save: Save, state: str, path: str, added: bool) -> bool:
+    """Whether a commit or stash that names ``path`` keeps its changes."""
+    staged_alone = state[1] == " " and state != "??"
+    if save.kind == "commit":
+        if save.index_only:
+            return added or staged_alone
+        return added or state != "??"
+    # ``stash`` skips nested repositories, and fails on a conflicted or intent-to-add file.
+    if path.endswith("/") or (not added and (state in _UNMERGED or state == _INTENT_TO_ADD)):
+        return False
+    if save.index_only:
+        return added or staged_alone
+    # A path removed from the index is one ``stash push -- <path>`` finds only with ``-u``.
+    if state == "??" or (state == "D " and save.paths):
+        return added or save.untracked
+    return True
+
+
+def _deny(lost: list[tuple[str, str]], subcommand: str, root: str) -> dict:
     names = ", ".join(path if path.isprintable() else repr(path) for _, path in lost[:SHOWN_FILES])
     if len(lost) > SHOWN_FILES:
         names += f" and {len(lost) - SHOWN_FILES} more"
-    # ``clean`` lists paths from the folder it runs in; ``status`` from the top.
-    where, untracked = (directory, "-u ") if discard.scope == "clean" else (root, "")
+    states = {state for state, _ in lost}
+    untracked = "-u " if "??" in states else ""
+    # A path removed from the index is one only a whole stash is sure to take.
+    paths = "" if "D " in states else " -- <paths>"
     reason = (f"discard: this git {subcommand} would throw away uncommitted work in the main checkout {root}: "
               f"{names}. It may be the user's or another session's. Keep it recoverable, then rerun: "
-              f'git -C {where} stash push {untracked}-m "<why>" -- <paths>, or commit it first. '
+              f'git -C {shlex.quote(root)} stash push {untracked}-m "<why>"{paths}, or commit it first. '
               "Linked worktrees and throwaway clones are not restricted.")
-    if any(state in _UNMERGED for state, _ in lost):
-        reason += (" git stash refuses unresolved conflicts: git add those files first, or back out with "
-                   "git merge --abort (or rebase --abort), which keeps unrelated changes.")
+    if states & (_UNMERGED | {_INTENT_TO_ADD}):
+        reason += " git stash refuses conflicted and intent-to-add files: git add those first."
+    if states & _UNMERGED:
+        reason += " Or back out with git merge --abort (or rebase --abort), which keeps unrelated changes."
+    if any(path.endswith("/") for _, path in lost):
+        reason += " git stash leaves nested repositories: move them aside, or clean without the second -f."
     return vcs_guard._deny(reason)

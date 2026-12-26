@@ -456,17 +456,19 @@ def _deny_reply(provider: str, reason: str) -> dict:
 
 
 def _discard_guard(shaped: dict) -> dict | None:
+    if shaped.get("tool_name") != "Bash":
+        return None
     tool_input = shaped.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
-    if not isinstance(command, str) or not vcs_guard.may_discard(command):
-        return None
-    # Lazy import keeps other shell calls free of its startup cost; fail open if unlinked (arcus links
-    # a new file only after the pull that brings it) or broken.
     try:
+        if not isinstance(command, str) or not vcs_guard.may_discard(command):
+            return None
+        # Lazy import keeps other shell calls free of its startup cost; fail open if unlinked (arcus
+        # links a new file only after the pull that brings it) or broken.
         import discard_guard
+        return discard_guard.guard(shaped)
     except Exception:
         return None
-    return discard_guard.guard(shaped)
 
 
 def _safe_rbw_guard(shaped: dict) -> str | None:

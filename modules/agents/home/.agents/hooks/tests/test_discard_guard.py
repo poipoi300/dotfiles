@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -68,6 +69,17 @@ class Fixture(test_fix_route.RepoFixture):
 
     def assert_allow(self, command, cwd=None):
         self.assertIsNone(self.decide(command, cwd), command)
+
+    def follow_advice(self, command, *paths, cwd=None):
+        """The denied command goes through after the denial's own stash command, in one line."""
+        reason = self.assert_deny(command, cwd)
+        advice = re.search(r'git -C .+? stash push (?:-u )?-m "<why>"(?: -- <paths>)?', reason)[0]
+        stash = advice.replace("<why>", "keep").replace("<paths>", " ".join(paths))
+        self.assert_allow(f"{stash} && {command}", cwd)
+        # And the advised stash really works.
+        done = subprocess.run(stash, shell=True, check=False, capture_output=True, text=True, cwd=cwd or self.main)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_allow(command, cwd)
 
 
 DISCARDS = (
@@ -286,6 +298,141 @@ class DiscardTests(Fixture, unittest.TestCase):
             self.assertIsNone(discard_guard.guard(payload))
 
 
+class CoverageTests(Fixture, unittest.TestCase):
+    def test_clean_ignores_directories_that_hold_no_file(self):
+        (self.main / "empty/nested/deeper").mkdir(parents=True)
+        (self.main / "sub/hollow").mkdir()
+        for command in ("git clean -fd", "git clean -fdx", "git clean -fd empty", "git clean -f empty/"):
+            self.assert_allow(command)
+        self.write("fresh/deep.txt", "n\n")
+        reason = self.assert_deny("git clean -fd")
+        self.assertIn("fresh/deep.txt", reason)
+        self.assertNotIn("empty", reason)
+        self.follow_advice("git clean -fd", "fresh")
+        self.assertTrue((self.main / "empty/nested/deeper").is_dir())
+
+    def test_clean_counts_the_files_its_exclusions_leave_to_it(self):
+        self.write("mixed/keep.txt", "k\n")
+        self.write("mixed/drop.txt", "d\n")
+        reason = self.assert_deny("git clean -fd -e keep.txt")
+        self.assertIn("mixed/drop.txt", reason)
+        self.assertNotIn("keep.txt", reason)
+        self.assert_allow("git clean -fd -e keep.txt -e drop.txt")
+
+    def test_clean_of_a_nested_repository_offers_what_stash_cannot(self):
+        self.git("init", "-q", str(self.main / "nest"))
+        self.write("nest/x", "x\n")
+        reason = self.assert_deny("git clean -ffd")
+        self.assertIn("second -f", reason)
+        self.assert_allow("git clean -fd")
+        self.assert_deny("git stash -u && git clean -ffd")
+
+    def test_a_stash_excuses_only_what_it_takes(self):
+        self.dirty()
+        self.write("b.txt", "B\n")
+        self.write("new.txt", "n\n")
+        for command in ("git stash && git clean -f", "git stash push -m why && git clean -f",
+                        "git stash push -u -- a.txt && git clean -f", "git stash push -- a.txt && git reset --hard",
+                        "git stash push -m why -- a.txt && git checkout -- b.txt", "git stash push -S && git reset --hard",
+                        "git stash -p && git reset --hard", "git stash && git stash pop && git reset --hard",
+                        "git stash push -- nothing-here && git reset --hard"):
+            self.assert_deny(command)
+        reason = self.assert_deny("git stash push -- a.txt && git reset --hard")
+        self.assertIn("b.txt", reason)
+        self.assertNotIn("a.txt", reason)
+        for command in ("git stash -u && git clean -f", "git stash push -a -m why && git clean -f",
+                        "git stash push -u -- new.txt && git clean -f", "git stash push -- a.txt b.txt && git reset --hard",
+                        "git stash push -m why a.txt b.txt && git checkout .", "git stash -q && git reset --hard",
+                        "git stash save why && git reset --hard", "git stash push -- '*.txt' && git reset --hard",
+                        'git stash push -- "$FILES" && git reset --hard', "git add new.txt && git clean -f",
+                        "git add -A && git stash && git reset --hard"):
+            self.assert_allow(command)
+
+    def test_a_commit_excuses_only_what_it_records(self):
+        self.dirty()
+        self.write("b.txt", "B\n")
+        self.write("new.txt", "n\n")
+        for command in ("git commit -m w && git reset --hard", "git commit -m w && git checkout .",
+                        "git commit -m w -- a.txt && git reset --hard", "git commit -am w && git clean -f",
+                        "git add a.txt && git commit -m w && git reset --hard",
+                        "git add -u && git commit -m w && git clean -f", "git add -n . && git commit -m w && git clean -f",
+                        "git add -A && git reset --hard"):
+            self.assert_deny(command)
+        for command in ("git commit -am w && git reset --hard HEAD~1", "git commit -a -m w && git checkout .",
+                        "git commit -m w -- a.txt b.txt && git reset --hard", "git commit -m w a.txt && git checkout a.txt",
+                        "git add a.txt && git commit -m w && git checkout a.txt",
+                        "git add -A && git commit -m w && git clean -fd", "git add . && git commit -m w && git reset --hard",
+                        "git add new.txt && git commit -m w && git clean -f",
+                        "git commit -i b.txt -m w && git checkout b.txt"):
+            self.assert_allow(command)
+        self.git("-C", str(self.main), "add", "a.txt", "b.txt")
+        self.assert_allow("git commit -m w && git reset --hard HEAD~1")
+
+    def test_the_advice_works_when_paths_have_spaces(self):
+        spaced = self.root / "my repo"
+        self.git("init", "-q", "-b", "main", str(spaced))
+        self.write("a.txt", "a\n", spaced)
+        self.git("-C", str(spaced), "add", "-A")
+        self.git("-C", str(spaced), "commit", "-qm", "seed")
+        self.dirty(spaced)
+        self.follow_advice("git reset --hard", "a.txt", cwd=spaced)
+
+    def test_quoted_patterns_reach_subfolders_as_git_matches_them(self):
+        self.write("sub/c.txt", "changed\n")
+        for command in ("git checkout -- '*.txt'", "git restore '*.txt'", "git checkout '*.txt'"):
+            self.assert_deny(command)
+        self.assert_allow("git checkout -- '*.md'")
+
+    def test_a_file_removed_from_the_index_but_still_there_is_not_lost_yet(self):
+        self.dirty()
+        self.git("-C", str(self.main), "rm", "-q", "--cached", "a.txt")
+        for command in ("git checkout -- .", "git restore .", "git restore --staged ."):
+            self.assert_allow(command)
+        for command in ("git checkout -f", "git restore --source=HEAD a.txt", "git restore -s HEAD .",
+                        "git checkout HEAD -- a.txt", "git restore -SW a.txt"):
+            self.assert_deny(command)
+        # ``stash push -- a.txt`` does not find the path, so the advice names none.
+        self.assertNotIn("<paths>", self.assert_deny("git reset --hard"))
+        self.assert_deny("git stash push -- a.txt && git reset --hard")
+        self.follow_advice("git reset --hard")
+
+    def test_untracking_an_ignored_file_can_still_be_stashed(self):
+        self.write("local.log", "base\n")
+        self.git("-C", str(self.main), "add", "-f", "local.log")
+        self.git("-C", str(self.main), "commit", "-qm", "tracked")
+        self.write("local.log", "edited\n")
+        self.git("-C", str(self.main), "rm", "-q", "--cached", "local.log")
+        self.follow_advice("git reset --hard")
+        self.git("-C", str(self.main), "stash", "pop", "-q")
+        self.assertEqual((self.main / "local.log").read_text(encoding="utf-8"), "edited\n")
+
+    def test_clean_names_files_from_the_top_whatever_folder_it_runs_in(self):
+        self.write("sub/fresh/deep.txt", "n\n")
+        self.write("new.txt", "n\n")
+        self.assertIn("sub/fresh/deep.txt", self.assert_deny("git clean -fd", self.main / "sub"))
+        self.assertIn("new.txt", self.assert_deny("git clean -f ../new.txt", self.main / "sub"))
+        self.follow_advice("git clean -fd", "sub/fresh", cwd=self.main / "sub")
+
+    def test_clean_counts_a_name_git_quotes(self):
+        self.write('we"ird.txt', "n\n")
+        self.assertIn("ird.txt", self.assert_deny("git clean -f"))
+
+    def test_an_intent_to_add_file_says_how_to_stash_it(self):
+        self.write("new.txt", "n\n")
+        self.git("-C", str(self.main), "add", "-N", "new.txt")
+        self.assertIn("git add", self.assert_deny("git reset --hard"))
+        self.assert_deny("git stash && git reset --hard")
+        self.assert_allow("git add new.txt && git stash && git reset --hard")
+
+    def test_a_repository_named_by_the_environment_is_unknown(self):
+        self.dirty()
+        for command in ("GIT_DIR=/elsewhere git reset --hard", "env GIT_DIR=/elsewhere git reset --hard",
+                        "env FOO=1 GIT_WORK_TREE=/elsewhere git checkout .", "rtk env GIT_DIR=/x git reset --hard",
+                        "export GIT_DIR=/elsewhere && git reset --hard"):
+            self.assert_allow(command)
+        self.assert_deny("env GIT_DIR=/elsewhere git status; git reset --hard")
+
+
 class ProviderTests(Fixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -331,6 +478,22 @@ class ProviderTests(Fixture, unittest.TestCase):
                 decision = native.dispatch(provider, payload)
                 self.assertNotEqual(decision.get("decision"), "deny", provider)
                 self.assertNotEqual(decision.get("hookSpecificOutput", {}).get("permissionDecision"), "deny", provider)
+
+    def test_a_failing_discard_guard_affects_nothing_else(self):
+        for target in (patch.object(discard_guard, "guard", side_effect=RuntimeError("boom")),
+                       patch.object(native.vcs_guard, "may_discard", side_effect=RuntimeError("boom"))):
+            with target:
+                for provider in ("claude", "codex", "grok", "antigravity"):
+                    for payload in self.payloads(provider, "git reset --hard", self.main):
+                        with patch.object(native, "_receipt_guard_pre", return_value=None) as later:
+                            decision = native.dispatch(provider, payload)
+                        self.assertNotEqual(decision.get("decision"), "deny")
+                        later.assert_called_once()
+
+    def test_only_shell_calls_reach_the_discard_guard(self):
+        with patch.object(discard_guard, "guard") as guard:
+            self.assertIsNone(native._discard_guard({"tool_name": "Edit", "tool_input": {"command": "git reset --hard"}}))
+        guard.assert_not_called()
 
     def test_the_hooks_run_without_the_discard_guard(self):
         # arcus links a new file after the pull that updates native.py.
