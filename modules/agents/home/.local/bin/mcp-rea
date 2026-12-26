@@ -1,0 +1,16 @@
+#!/bin/sh
+# REA MCP server, run from a persistent npm install. `npx` added 3 to 5 seconds and an npm
+# process to every start; on a loaded machine T3 Code gave up waiting and the agent went
+# without REA. Installs the pinned version on first use.
+set -eu
+version=6.9.0
+root="${XDG_DATA_HOME:-$HOME/.local/share}/rea-agents"
+bin="$root/$version/node_modules/.bin/rea"
+if [ ! -x "$bin" ]; then
+    mkdir -p "$root"
+    # Install aside and rename, so sessions starting together never see half an install.
+    tmp=$(mktemp -d "$root/.install.XXXXXX")
+    npm install --silent --no-audit --no-fund --prefix "$tmp" "rea-agents@$version" >&2
+    mv -T "$tmp" "$root/$version" 2>/dev/null || rm -rf "$tmp"
+fi
+exec "$bin" mcp "$@"
