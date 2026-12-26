@@ -1,4 +1,4 @@
-"""Unit tests for modules/dev/home/.local/bin/rust-cache-gc."""
+"""Unit tests for modules/rust-cache/home/.local/bin/rust-cache-gc."""
 
 from __future__ import annotations
 

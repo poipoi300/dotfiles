@@ -1,6 +1,6 @@
 description = "Headless T3 Code compute worker: ~/.agents sync, OAuth keep-warm, and worker environment"
 category    = "server"
-requires    = ["server-base"]
+requires    = ["server-base", "rust-cache"]
 dirs        = [".local/bin", "src"]
 
 [units]

@@ -6,7 +6,7 @@ Headless T3 Code compute worker module for Ubuntu/Debian VMs hosted on TrueNAS S
 
 - `environment.d/995-t3-worker.conf` + `t3code.service.d/20-t3-worker-path.conf`: exposes `~/.agents/bin`, `~/.local/bin`, `~/.local/node/bin`, `~/.local/go/bin`, `~/.cargo/bin`, and `~/.bun/bin` to systemd user services (sorted after Ubuntu's `99-environment.conf` and `990-snapd.conf`).
 - `t3code.service.d/10-homelab-secrets.conf`: loads static profile secrets from `~/.config/homelab-secrets/secrets.env` (`EnvironmentFile=-...`) into `t3code.service` when present.
-- `.cargo/config.toml` + `.config/sccache/config`: `sccache` + `mold` linker + unpacked split-debuginfo matching the workstation.
+- The [rust-cache module](../rust-cache/) shares the desktop Cargo configuration, mold linker, 40 GiB sccache service and 15-minute build cache cleanup timer. Install it when builds are idle so a Cargo-started server can exit before the service takes over.
 - `.config/uv/{uv.toml,.python-version}` + `.config/rtk/config.toml`: managed Python preference (3.15 default) and RTK settings.
 - `agents-sync.service` + `agents-sync.timer` (`~/.local/bin/t3-agents-sync`): periodic user-space pull of `~/.config/arcus`, plan-hash-pinned user-only `arcus apply` (skipping any `root: true` steps without `sudo`), and `python3 -I -B ~/.agents/launch.py sync`.
 - `provider-auth-keepwarm.service` + `provider-auth-keepwarm.timer`: twice-weekly zero-token OAuth keep-warm (`~/.local/bin/t3-provider-keepwarm`) so per-host CLI OAuth logins (`claude`, `codex`, `grok`, `agy`) stay inside their rolling refresh windows.
