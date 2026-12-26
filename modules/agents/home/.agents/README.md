@@ -271,7 +271,7 @@ expected to need is free (`hooks/agent_memory.py`), with disk and `/dev/shm` hea
 denies Claude parent-transcript forks (`Agent`/`Task` with `"fork"` `subagent_type`)
 above 150k tokens, denies Antigravity `invoke_subagent` calls inheriting a non-Gemini `3p` model,
 and requires `[ultra: <short reason>]` for rate-derived ultra-tier models (`>= 3x` provider
-standard rate). Agents aren't told about routes: `hooks/vcs_guard.py` denies a commit on the default
+standard rate, unless no cheaper model benchmarks as well). Agents aren't told about routes: `hooks/vcs_guard.py` denies a commit on the default
 branch of a fork, someone else's repository, or a `pr` repository, and a push or pull request that
 misses the route. In a `pr` repository it also denies a merge, cherry-pick, rebase, `am`, revert
 or pull on the default branch (mid-operation too) unless it only fast-forwards from origin's

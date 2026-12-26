@@ -8,7 +8,8 @@ Enforces model-agnostic checks without hardcoding model version slugs:
 5. Block Claude native transcript forks when the parent context exceeds 150k tokens.
 6. Block Antigravity subagents from inheriting a non-Gemini third-party (`3p`) pool model.
 7. Require an explicit `[ultra: <reason>]` opt-in when delegating to an ultra-tier model
-   (blended token rate >= 3x the provider's standard tier in live local rate metadata).
+   (blended token rate >= 3x the provider's standard tier in live local rate metadata) while a
+   cheaper model benchmarks at least as well. On the cost/quality frontier it needs no opt-in.
 8. Enforce review-round caps (default 5 per loop/lane) and delegated builder follow-up turn caps
    (default 6 completed runs, automatic wake-ups excluded) unless explicitly opted in with
    `[extend-review: <reason>]` / `[extend-builder: <reason>]`.

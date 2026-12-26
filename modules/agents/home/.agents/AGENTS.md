@@ -142,8 +142,9 @@ reliable fast or standard tier.
 Modulate paid model choice and effort using the quota snapshot's weekly pace
 (`>1x` under pace: scale up toward stronger models or higher effort; `<1x` over
 pace: scale down effort or tier and shift delegates to providers with headroom).
-Reserve ultra-tier models (≥3× standard token cost) for high-stakes judgment or
-stuck problems rather than bulk implementation or routine reviews.
+Reserve ultra-tier models (≥3× standard token cost while a cheaper model
+benchmarks at least as well) for high-stakes judgment or stuck problems rather
+than bulk implementation or routine reviews.
 Refresh with `python3 -I -B ~/.agents/usage/budget.py --refresh` before large
 delegations. Keep model IDs, pricing, and deployment paths out of this file, and
 do not use legacy proxy shell-out routing for native T3 delegation. The user
