@@ -111,6 +111,50 @@ class CookieCopyTests(unittest.TestCase):
                 self.assertNotIn(value.encode(), written, host)
         self.assertEqual(oct(dest.stat().st_mode & 0o777), oct(0o600))
 
+    def _copy_containers(self, rows, domains):
+        source, dest = self.root / "source.sqlite", self.root / "cookies.sqlite"
+        db = _cookie_db(source, {})
+        db.executemany("INSERT INTO moz_cookies (originAttributes, name, value, host, path, lastAccessed) "
+                       "VALUES (?, ?, ?, ?, '/', ?)", rows)
+        db.commit()
+        db.close()
+        zen.copy_cookies(source, dest, domains)
+        copy = sqlite3.connect(dest)
+        try:
+            return copy.execute("SELECT host, name, value, originAttributes FROM moz_cookies ORDER BY host, name").fetchall()
+        finally:
+            copy.close()
+
+    def test_cookies_of_the_last_used_container_work_outside_containers(self):
+        rows = self._copy_containers(
+            [("", "sid", "stale", "example.test", 10),
+             ("", "extra", "stale-only", "example.test", 11),
+             ("^userContextId=1", "sid", "current", "example.test", 30),
+             ("^userContextId=1&partitionKey=%28https%2Cexample.test%29", "part", "p", "example.test", 20),
+             ("^userContextId=2", "sid", "other-account", "example.test", 25),
+             ("", "sid", "plain", "other.test", 5)], ["example.test", "other.test"])
+        self.assertEqual(rows, [("example.test", "part", "p", "^partitionKey=%28https%2Cexample.test%29"),
+                                ("example.test", "sid", "current", ""), ("other.test", "sid", "plain", "")])
+
+    def test_overlapping_domains_do_not_mix_containers(self):
+        data = [("^userContextId=1", "a", "one", "example.test", 50),
+                ("^userContextId=1", "sid", "one", "app.example.test", 10),
+                ("^userContextId=2", "sid", "two", "app.example.test", 40)]
+        rows = self._copy_containers(data, ["app.example.test", "example.test", "example.test"])
+        self.assertEqual({row[2] for row in rows}, {"one"})
+        self.assertEqual(len(rows), 2)
+
+    def test_embedded_use_on_other_sites_does_not_pick_the_container(self):
+        rows = self._copy_containers(
+            [("^userContextId=1", "sid", "login", "example.test", 50),
+             ("^partitionKey=%28https%2Cnews.test%29", "embed", "e", "example.test", 99)], ["example.test"])
+        self.assertEqual(rows, [("example.test", "sid", "login", "")])
+
+    def test_a_tie_prefers_pages_outside_containers(self):
+        rows = self._copy_containers([("^userContextId=1", "sid", "one", "example.test", 5),
+                                      ("", "sid", "plain", "example.test", 5)], ["example.test"])
+        self.assertEqual(rows, [("example.test", "sid", "plain", "")])
+
     def test_no_domains_copies_no_cookies(self):
         source = self.root / "source.sqlite"
         _cookie_db(source).close()

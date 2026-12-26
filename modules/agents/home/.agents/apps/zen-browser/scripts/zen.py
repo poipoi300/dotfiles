@@ -163,6 +163,38 @@ def _snapshot(source: Path, scratch: Path) -> bool:
     return stamps() == before
 
 
+def _one_container(rows: list[tuple], columns: list[str], domains: list[str]) -> list[tuple]:
+    """For each domain, keep the container it was last used in, as if it were no container.
+
+    A new profile opens pages outside any container, where cookies saved in one are not sent.
+    Containers are never mixed: they can hold different accounts on the same site.
+    """
+    host, origin, used = (columns.index(name) for name in ("host", "originAttributes", "lastAccessed"))
+
+    def split(row: tuple) -> tuple[str, str]:
+        parts = [part for part in str(row[origin] or "").removeprefix("^").split("&") if part]
+        container = next((part for part in parts if part.startswith("userContextId=")), "")
+        rest = "&".join(part for part in parts if part != container)
+        return container, f"^{rest}" if rest else ""
+
+    kept: dict[int, tuple] = {}
+    # A domain under another requested one follows it, so overlapping requests can't mix containers.
+    roots = [domain for domain in dict.fromkeys(domains)
+             if not any(other != domain and host_in_domains(domain, [other]) for other in domains)]
+    for domain in roots:
+        matches = [(index, row, *split(row)) for index, row in enumerate(rows) if host_in_domains(row[host], [domain])]
+        if not matches:
+            continue
+        # Partitioned cookies are often set by embeds on other sites, so they say little about the
+        # sign-in. A tie goes to the pages outside any container ("" sorts first).
+        direct = [match for match in matches if "partitionKey=" not in match[3]] or matches
+        latest = min(direct, key=lambda match: (-(match[1][used] or 0), match[2]))[2]
+        for index, row, container, rest in matches:
+            if container == latest:
+                kept[index] = (*row[:origin], rest, *row[origin + 1:])
+    return [kept[index] for index in sorted(kept)]
+
+
 def copy_cookies(source: Path, dest: Path, domains: list[str]) -> int:
     """Copy the cookies of ``domains`` from a profile's cookies.sqlite into a new database.
 
@@ -201,11 +233,12 @@ def copy_cookies(source: Path, dest: Path, domains: list[str]) -> int:
                 "AND name NOT LIKE 'sqlite_%' ORDER BY type = 'index', rowid"
             ).fetchall()
             columns = [row[1] for row in memory.execute("PRAGMA table_info(moz_cookies)")]
-            if "host" not in columns:
+            if not {"host", "originAttributes", "lastAccessed"} <= set(columns):
                 raise unreadable
             version = int(memory.execute("PRAGMA user_version").fetchone()[0])
             host = columns.index("host")
             rows = [row for row in memory.execute("SELECT * FROM moz_cookies") if host_in_domains(row[host], domains)]
+            rows = _one_container(rows, columns, domains)
         except sqlite3.Error:
             raise unreadable from None
     finally:

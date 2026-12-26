@@ -17,6 +17,7 @@ binaries = ["zen-bin"]
 - **Cleanup:** `stop` (which waits until the profile is deleted), 30 idle minutes, 4 hours in all, a signal or a crash of the supervisor all kill Zen and delete the profile. If the supervisor is killed with SIGKILL, Zen dies with it and the next `start` deletes the leftover profile.
 - **Extensions:** Zen's system policy (`browser` module) installs the user's extensions from addons.mozilla.org into every new profile, about 150 MB, over the first seconds. They start signed out.
 - **Cookies:** `start --domain example.com` copies the user's cookies for that domain and its subdomains from Zen's default profile (or `--source-profile`). Without `--domain` the browser starts signed out of everything.
+  - Cookies saved in a Zen container work too: for each domain, `start` copies only the container it was last used in, or the pages outside containers. To use another account, the user opens the site in its container first.
   - Copying all cookies isn't offered (`poipoi300/dotfiles#54`).
   - Pass the site's registrable domain. Only common shared suffixes (`co.uk`, `github.io`, ...) are refused: no public suffix list ships here.
   - A running Zen keeps its cookie database locked, so `start` copies it with its journal into the new profile, checks it, keeps the named domains' rows, and deletes the copy. A supervisor killed with SIGKILL during that copy leaves it for the next `start` to delete.
