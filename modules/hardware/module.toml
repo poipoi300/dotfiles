@@ -4,7 +4,8 @@ category    = "system"
 [packages]
 pacman = ["openrgb", "coolercontrol", "lm_sensors", "nvtop", "cpu-x", "smartmontools",
           "gsmartcontrol", "kdiskmark", "cameractrls", "v4l-utils", "nut", "gdu", "ipmitool",
-          "qmk"]   # keyboard firmware: build and flash; ships the bootloader udev rules
+          "qmk",   # keyboard firmware: build and flash; ships the bootloader udev rules
+          "android-tools", "android-udev"]   # adb/fastboot and Android USB udev rules
 aur    = ["opentabletdriver",
           "via-bin"]   # VIA keymap editor; the keyboard's hidraw access is system/etc/udev/rules.d/60-via.rules
 
