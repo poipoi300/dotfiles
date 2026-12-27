@@ -1,0 +1,4 @@
+# Linux USB Multifunction Composite Gadget (1d6b:0104) ACM serial console:
+# grant the logged-in seat user read/write access to /dev/ttyACM* without
+# adding the user to uucp or opening unrelated serial devices.
+KERNEL=="ttyACM*", SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0104", TAG+="uaccess"
