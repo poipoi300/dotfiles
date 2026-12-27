@@ -1,4 +1,4 @@
-description = "zsh login shell: plugins, fzf, zoxide, starship prompt; starts niri-session on tty1"
+description = "bash for agents, zsh for people: plugins, fzf, zoxide, starship prompt; starts niri-session on tty1"
 category    = "base"
 
 [packages]

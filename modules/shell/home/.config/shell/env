@@ -1,0 +1,9 @@
+# Environment for every shell: read by bash, zsh and sh, so plain POSIX and nothing else.
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac
+export PATH EDITOR=micro VISUAL=micro
+
+# Private CA behind the other machines' direct T3 Code addresses (t3-direct module). T3 Code's
+# desktop app takes this from the login shell.
+if [ -r "$HOME/.config/t3-mesh-ca/root.crt" ]; then
+    export NODE_EXTRA_CA_CERTS="$HOME/.config/t3-mesh-ca/root.crt"
+fi
