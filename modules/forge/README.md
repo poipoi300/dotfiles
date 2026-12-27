@@ -10,6 +10,11 @@ The Arch packages `bubblewrap`, `github-cli`, and `rustup` provide `bwrap`,
 for per-harness and per-gate requirements. Harness CLIs are managed
 separately, and `pip-audit` belongs in each project's uv dev dependencies.
 
+`forge-seo-snapshot.timer` runs `forge seo snapshot` once a day on every
+`~/src/*/forge.seo.toml`, from the Forge checkout in `~/src/forge`. GitHub drops
+traffic after 14 days, so the timer is what keeps a longer history. Read it with
+`forge seo report`.
+
 Semgrep is built from its [official PyPI release][semgrep] with a private
 Python runtime. The AUR recipe depends on system Python packages and pulls
 documentation from a moving branch. The local recipe pins the interpreter,

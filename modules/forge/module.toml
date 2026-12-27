@@ -4,3 +4,8 @@ category    = "dev"
 [packages]
 pacman = ["bubblewrap", "bun", "git", "github-cli", "gitleaks", "osv-scanner", "rustup", "uv"]
 local  = ["semgrep"]
+
+[units]
+# Snapshots every ~/src/*/forge.seo.toml: `forge seo report` reads the history.
+user = ["forge-seo-snapshot.timer"]
+now  = true

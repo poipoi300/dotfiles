@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily GitHub traffic and search rank snapshot
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target
