@@ -1,6 +1,6 @@
 +++
 id = "vaultwarden"
-description = "Self-hosted Bitwarden/Vaultwarden vault: lock state, item lookup and reads via rbw"
+description = "Self-hosted Bitwarden/Vaultwarden vault: lock state, item lookup, reads and writes via rbw"
 requires = []
 
 [triggers]
@@ -18,12 +18,13 @@ binaries = ["rbw", "bitwarden", "bitwarden-desktop"]
   - `rbw config set lock_timeout 2592000` (30 days: the vault stays unlocked until reboot or logout)
   - `rbw login`
   - `rbw unlock` (prompts through the configured `pinentry` binary; raw stdin redirection does not supply the passphrase). Needed once after each boot.
-- Agents read the vault only through `vw.py`: `list`, and `get`, `git-credential` and `exec`, which read secrets through the same checks. These:
-  - refuse while the vault is locked, because every `rbw` read would otherwise open a `pinentry` prompt on the user's screen;
-  - never hand on the master password: before passing any value on, `vw.py` derives the vault key the way `rbw unlock` does from every value in the item (fields, notes, custom fields and password history), and from each line, text either side of a `:` or `=`, and run of up to 8 words in them, also across line breaks. Each of these is also tried with up to 4, or all, of the quotes, brackets and other punctuation at its ends removed. Words over 40 characters, such as the lines of a key or certificate, are tried alone but not as part of a run. Lengths are counted in UTF-16 units, as Bitwarden counts them. It refuses the whole item if any of them unlocks the vault, and refuses items with too much text to check (`too_long_to_check`). This needs `python-argon2-cffi` for Argon2id accounts and fails closed without it;
-  - also skip items that look like Vaultwarden's own login, in every command: names like Vaultwarden or Bitwarden in any spelling, and any address on a Bitwarden host or a host of the server `rbw` logs in to, in any IDNA, IPv6 or numeric IPv4 spelling a browser accepts;
-  - read items by their exact id, and check that `rbw` returned that item;
-  - refuse items with master password re-prompt, since reading them opens `pinentry`. The user can turn re-prompt off on an item to share it.
+- Agents read and write the vault only through `vw.py`: `list`, `get`, `git-credential`, `exec`, `add`, and `edit`, all sharing the same checks. These:
+  - refuse while the vault is locked, because every `rbw` read or write would otherwise open a `pinentry` prompt on the user's screen;
+  - never hand on or store the master password: before reading or writing, `vw.py` derives the vault key the way `rbw unlock` does from every value in the item (fields, notes, custom fields and password history), and from each line, text either side of a `:` or `=`, and run of up to 8 words in them, also across line breaks. Each of these is also tried with up to 4, or all, of the quotes, brackets and other punctuation at its ends removed. Words over 40 characters, such as the lines of a key or certificate, are tried alone but not as part of a run. Lengths are counted in UTF-16 units, as Bitwarden counts them. It refuses the whole item if any of them unlocks the vault, and refuses items with too much text to check (`too_long_to_check`). This needs `python-argon2-cffi` for Argon2id accounts and fails closed without it;
+  - also skip or refuse items that look like Vaultwarden's own login, in every command: names like Vaultwarden or Bitwarden in any spelling, and any address on a Bitwarden host or a host of the server `rbw` logs in to, in any IDNA, IPv6 or numeric IPv4 spelling a browser accepts;
+  - read and edit items by their exact id, and check that `rbw` returned that item;
+  - refuse items with master password re-prompt, since reading or editing them opens `pinentry`. The user can turn re-prompt off on an item to share it.
+- Writes (`add` and `edit`) take secret values only via `--password-file`/`--notes-file`/`--append-notes-file`, `--*-env`, or `--stdin-json`, never on the command line, and never print secrets back. `add` also checks metadata (`name`, `username`, `folder`, `uris`) against the master password, and `--*-env` variables are stripped from `rbw`'s child environment before writing. Because `rbw` 1.15 only writes passwords and notes (not native `totp` fields or custom fields, and `rbw`'s parser drops note lines starting with `#`), `vw.py` refuses notes containing `#`-prefixed lines rather than silently losing data, and only edits Login and Secure Note items. Deletion (`rbw remove`) stays intentionally unavailable to agents.
 - `list` shows each saved address without its user, password, query or fragment, and leaves out addresses where those can't be told apart, such as a saved password with an unencoded `/`, `?` or `#`.
 - `vw.py get --field totp` returns the current authenticator code and the seconds it stays valid, computed from the item's saved key.
 - On hooked providers (Claude Code, Codex, Antigravity, Grok), `PreToolUse` runs a cooperative allowlist guardrail blocking direct `rbw` commands that print secrets, trigger login/unlock, or dump config, so reads go through `vw.py`. It is not a security sandbox against arbitrary subprocesses while `rbw-agent` is unlocked, and providers without shared hooks (OpenCode, Zed) do not run it.
@@ -59,5 +60,7 @@ Whatever an agent reads goes to its model provider. Hand a secret straight to th
 | Check whether `rbw` is installed and unlocked | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py status` |
 | Find items, without secrets, by text or by site | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py list [--search TEXT] [--url URL]` |
 | Read one field of one item | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py get <id> [--field password\|username\|totp\|notes\|<name>]` |
+| Add a new login item (secrets via file, env, or `--stdin-json`) | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py add <name> [--username U] [--folder F] [--uri URL ...] [--password-file P \| --password-env V] [--notes-file P \| --notes-env V] [--stdin-json]` |
+| Edit a login or secure note's password/notes by exact id | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py edit <id> [--password-file P \| --password-env V] [--notes-file P \| --notes-env V \| --append-notes-file P \| --append-notes-env V] [--stdin-json]` |
 | Answer git's credential requests for one item | `credential.https://<host>.helper = !python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py git-credential --item <id>` |
 | Run a command with fields of one item in its environment | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py exec <id> --env NAME=FIELD [--env ...] -- <command> [args]` |

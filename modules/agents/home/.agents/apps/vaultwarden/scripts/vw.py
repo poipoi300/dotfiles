@@ -2,9 +2,11 @@
 """Vaultwarden helper for agents, backed by ``rbw``.
 
 ``status`` reports whether the vault is unlocked. ``list`` shows items
-without secrets and ``get`` prints one field of one item. Both run only
-while ``rbw`` is already unlocked, so they never open a password prompt,
-and neither lists nor reads Vaultwarden's own login.
+without secrets, ``get`` prints one field of one item, and ``add`` and
+``edit`` write items without taking secrets on the command line. Every
+command runs only while ``rbw`` is already unlocked, so none opens a
+password prompt, and none lists, reads, or modifies Vaultwarden's own
+login or master password.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -73,7 +76,12 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 # Commands whose standard output belongs to another program: their own errors go to stderr.
 _PASSTHROUGH_COMMANDS = ("exec", "git-credential")
 _MAX_CREDENTIAL_REQUEST = 65536
+_MAX_WRITE_PAYLOAD = 1024 * 1024
 _EXEC_STATUS = {"exec_failed": 126, "command_not_found": 127}
+_NON_EDITABLE_DATA_KEYS = frozenset({"cardholder_name", "private_key", "first_name"})
+_LOGIN_DATA_KEYS = frozenset({"username", "password", "uris", "totp"})
+_ADD_JSON_KEYS = frozenset({"password", "notes"})
+_EDIT_JSON_KEYS = frozenset({"password", "notes", "append_notes"})
 
 _CHECK_LOGIN_FORM = r"""
 ({origin, selectors}) => {
@@ -251,18 +259,31 @@ def scrub_playwright_debug_environment(environ: MutableMapping[str, str]) -> Non
             del environ[name]
 
 
-def _run_rbw(args: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
-    # Leave stdin and the process environment untouched: rbw-agent stores ttyname(stdin) plus the
-    # forwarded env as last_environment for SSH prompts, so scrubbing them would misdirect those.
+def _run_rbw(
+    args: list[str],
+    *,
+    timeout: int,
+    stdin_text: str | None = None,
+    scrub_env: Iterable[str] = (),
+) -> subprocess.CompletedProcess[str]:
+    # Leave stdin and the process environment untouched for reads: rbw-agent stores ttyname(stdin)
+    # plus the forwarded env as last_environment for SSH prompts, so scrubbing them would misdirect
+    # those. Write commands pass piped stdin so rbw accepts input non-interactively without $EDITOR,
+    # and drop only secret env vars consumed by --*-env so rbw-agent never captures them.
+    kwargs: dict[str, object] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "check": False,
+        "timeout": timeout,
+    }
+    if stdin_text is not None:
+        kwargs["input"] = stdin_text
+    drop = {name for name in scrub_env if name}
+    if drop:
+        kwargs["env"] = {key: value for key, value in os.environ.items() if key not in drop}
     try:
-        return subprocess.run(
-            ["rbw", *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-            timeout=timeout,
-        )
+        return subprocess.run(["rbw", *args], **kwargs)
     except FileNotFoundError:
         raise VaultError("not_installed", "rbw is not installed.") from None
     except subprocess.TimeoutExpired:
@@ -271,8 +292,10 @@ def _run_rbw(args: list[str], *, timeout: int) -> subprocess.CompletedProcess[st
         raise VaultError("exec_failed", "Failed to execute rbw.") from None
 
 
-def _run_rbw_unlocked(*, timeout: int = DEFAULT_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:
-    return _run_rbw(["unlocked"], timeout=timeout)
+def _run_rbw_unlocked(
+    *, timeout: int = DEFAULT_TIMEOUT_SECONDS, scrub_env: Iterable[str] = (),
+) -> subprocess.CompletedProcess[str]:
+    return _run_rbw(["unlocked"], timeout=timeout, scrub_env=scrub_env)
 
 
 def status() -> dict[str, bool]:
@@ -283,11 +306,11 @@ def status() -> dict[str, bool]:
     return {"ok": True, "installed": True, "unlocked": result.returncode == 0}
 
 
-def _require_unlocked() -> None:
+def _require_unlocked(*, scrub_env: Iterable[str] = ()) -> None:
     # Every rbw read calls unlock(), which opens pinentry while locked. Refuse instead.
     if shutil.which("rbw") is None:
         raise VaultError("not_installed", "rbw is not installed.")
-    if _run_rbw_unlocked().returncode != 0:
+    if _run_rbw_unlocked(scrub_env=scrub_env).returncode != 0:
         raise VaultError("locked", "The vault is locked. Run `rbw unlock` in your own terminal.")
 
 
@@ -295,8 +318,8 @@ def _reject_constant(name: str) -> NoReturn:
     raise ValueError(name)
 
 
-def _read_rbw_json(args: list[str]) -> object:
-    result = _run_rbw(args, timeout=READ_TIMEOUT_SECONDS)
+def _read_rbw_json(args: list[str], *, scrub_env: Iterable[str] = ()) -> object:
+    result = _run_rbw(args, timeout=READ_TIMEOUT_SECONDS, scrub_env=scrub_env)
     if result.returncode != 0:
         raise VaultError("rbw_failed", "rbw could not read the vault.")
     try:
@@ -668,9 +691,9 @@ class _Vault:
         return check, workers
 
 
-def _listed_items() -> list[dict[str, object]]:
-    _require_unlocked()
-    raw = _read_rbw_json(["list", "--raw"])
+def _listed_items(*, scrub_env: Iterable[str] = ()) -> list[dict[str, object]]:
+    _require_unlocked(scrub_env=scrub_env)
+    raw = _read_rbw_json(["list", "--raw"], scrub_env=scrub_env)
     if not isinstance(raw, list):
         raise _unreadable_output()
     items = []
@@ -798,9 +821,11 @@ def _field_value(entry: Mapping[str, object], field: str, now: float) -> dict[st
     return {"value": value}
 
 
-def _read_entry(item_id: str, vault: _Vault) -> Mapping[str, object]:
-    """Read one whole item by its exact lowercase id, refusing Vaultwarden's own login however it is saved."""
-    listed = next((item for item in _listed_items() if item["id"] == item_id), None)
+def _read_entry_with_meta(
+    item_id: str, vault: _Vault, *, scrub_env: Iterable[str] = (),
+) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    """Read one whole item and its listing metadata by exact lowercase id, refusing Vaultwarden's own login."""
+    listed = next((item for item in _listed_items(scrub_env=scrub_env) if item["id"] == item_id), None)
     if listed is None:
         raise VaultError("not_found", "No item with that id. Run `vw.py list` to find one.")
     if vault.excluded(listed["name"], listed["uris"]):
@@ -812,8 +837,8 @@ def _read_entry(item_id: str, vault: _Vault) -> Mapping[str, object]:
         )
     # The listing above keeps rbw from decrypting an excluded item's secrets at all. Check the lock
     # again right before the read to keep the window for a lock, and so a prompt, small.
-    _require_unlocked()
-    entry = _read_rbw_json(["get", "--raw", item_id])
+    _require_unlocked(scrub_env=scrub_env)
+    entry = _read_rbw_json(["get", "--raw", item_id], scrub_env=scrub_env)
     if not isinstance(entry, Mapping) or str(entry.get("id", "")).lower() != item_id:
         raise VaultError("rbw_failed", "rbw returned a different item.")
     data = {} if entry.get("data") is None else entry.get("data")  # Secure notes have no data.
@@ -834,7 +859,12 @@ def _read_entry(item_id: str, vault: _Vault) -> Mapping[str, object]:
     # item when any value in it unlocks the vault, whichever field was asked for.
     if vault.holds_master_password(_leaf_strings(entry)):
         raise VaultError("excluded", "Agents can't read Vaultwarden's own login.")
-    return entry
+    return entry, listed
+
+
+def _read_entry(item_id: str, vault: _Vault) -> Mapping[str, object]:
+    """Read one whole item by its exact lowercase id, refusing Vaultwarden's own login however it is saved."""
+    return _read_entry_with_meta(item_id, vault)[0]
 
 
 def _item_id(item_id: str) -> str:
@@ -985,6 +1015,309 @@ def fill_login(
     return {"ok": True, "id": item_id, "filled": True}
 
 
+def _validate_text_arg(value: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str) or (not allow_empty and not value) or _CONTROL.search(value):
+        raise VaultError("invalid_arguments", "Invalid arguments.")
+    return value
+
+
+def _validate_password_value(password: str) -> str:
+    if not isinstance(password, str) or "\0" in password or "\n" in password or "\r" in password:
+        raise VaultError("invalid_arguments", "Passwords must be single-line strings without null bytes.")
+    return password
+
+
+def _validate_notes_for_rbw(notes: str) -> str:
+    if not isinstance(notes, str) or "\0" in notes:
+        raise VaultError("invalid_arguments", "Notes must be valid text without null bytes.")
+    # rbw's parse_editor silently drops any note line starting with '#'. Refuse rather than lose data.
+    if any(line.startswith("#") for line in notes.splitlines()):
+        raise VaultError(
+            "unsupported_notes",
+            "rbw drops note lines starting with '#'. Prefix or remove leading '#' lines before writing.",
+        )
+    return notes
+
+
+def _format_rbw_login_input(password: str | None, notes: str | None) -> str:
+    pw = _validate_password_value("" if password is None else password)
+    if notes is not None and notes != "":
+        clean_notes = _validate_notes_for_rbw(notes)
+        return f"{pw}\n\n{clean_notes}\n"
+    return f"{pw}\n"
+
+
+def _format_rbw_note_input(notes: str | None) -> str:
+    if notes is not None and notes != "":
+        clean_notes = _validate_notes_for_rbw(notes)
+        return f"{clean_notes}\n"
+    return "\n"
+
+
+def _entry_kind(entry: Mapping[str, object], listed_type: object) -> str:
+    if isinstance(listed_type, str):
+        lowered = listed_type.casefold()
+        if lowered == "login":
+            return "login"
+        if lowered in ("note", "securenote", "secure note"):
+            return "note"
+        return "other"
+    raw_data = entry.get("data")
+    if raw_data is None:
+        return "note"
+    if isinstance(raw_data, Mapping):
+        keys = set(raw_data)
+        if keys & _LOGIN_DATA_KEYS and not (keys & _NON_EDITABLE_DATA_KEYS):
+            return "login"
+    return "other"
+
+
+def add_item(
+    name: str,
+    *,
+    username: str | None = None,
+    password: str | None = None,
+    notes: str | None = None,
+    uris: Iterable[str] = (),
+    folder: str | None = None,
+    environ: Mapping[str, str] = os.environ,
+    scrub_env: Iterable[str] = (),
+) -> dict[str, object]:
+    """Add a new login item via ``rbw add``, refusing Vaultwarden's own login or master password."""
+    _validate_text_arg(name)
+    if username is not None:
+        _validate_text_arg(username)
+    if folder is not None:
+        _validate_text_arg(folder)
+    uri_list = [_validate_text_arg(uri) for uri in uris]
+    payload = _format_rbw_login_input(password, notes)
+
+    vault = _Vault(environ)
+    if vault.excluded(name, uri_list):
+        raise VaultError("excluded", "Agents can't write Vaultwarden's own login.")
+    to_check = [v for v in (name, username, folder, *uri_list, password, notes) if isinstance(v, str) and v]
+    if to_check and vault.holds_master_password(to_check):
+        raise VaultError("excluded", "Agents can't store the master password.")
+
+    scrub_tuple = tuple(scrub_env)
+    before_ids = {item["id"] for item in _listed_items(scrub_env=scrub_tuple)}
+    cmd = ["add"]
+    for uri in uri_list:
+        cmd.append(f"--uri={uri}")
+    if folder is not None:
+        cmd.append(f"--folder={folder}")
+    cmd.extend(["--", name])
+    if username is not None:
+        cmd.append(username)
+
+    _require_unlocked(scrub_env=scrub_tuple)
+    result = _run_rbw(cmd, timeout=READ_TIMEOUT_SECONDS, stdin_text=payload, scrub_env=scrub_tuple)
+    if result.returncode != 0:
+        raise VaultError("rbw_failed", "rbw could not add the item.")
+
+    new_id: str | None = None
+    try:
+        after = _listed_items(scrub_env=scrub_tuple)
+    except VaultError:
+        after = []
+    added = [
+        item for item in after
+        if item["id"] not in before_ids and item["name"] == name
+        and (username is None or item["user"] == username)
+        and (folder is None or item["folder"] == folder)
+    ]
+    if len(added) == 1:
+        new_id = str(added[0]["id"])
+    shown_uris = [shown for uri in uri_list if (shown := _display_uri(uri)) is not None]
+    return {
+        "ok": True,
+        "id": new_id,
+        "name": name,
+        "username": username,
+        "folder": folder,
+        "uris": shown_uris,
+    }
+
+
+def edit_item(
+    item_id: str,
+    *,
+    password: str | None = None,
+    notes: str | None = None,
+    append_notes: str | None = None,
+    environ: Mapping[str, str] = os.environ,
+    scrub_env: Iterable[str] = (),
+) -> dict[str, object]:
+    """Edit an existing login or secure note's password and/or notes by exact UUID."""
+    item_id = _item_id(item_id)
+    if notes is not None and append_notes is not None:
+        raise VaultError("invalid_arguments", "Cannot combine notes and append_notes.")
+    if append_notes is not None and (not isinstance(append_notes, str) or not append_notes.strip()):
+        raise VaultError("invalid_arguments", "append_notes must be non-empty.")
+    if password is None and notes is None and append_notes is None:
+        raise VaultError("invalid_arguments", "Specify at least one field to update.")
+
+    scrub_tuple = tuple(scrub_env)
+    vault = _Vault(environ)
+    entry, listed = _read_entry_with_meta(item_id, vault, scrub_env=scrub_tuple)
+    kind = _entry_kind(entry, listed.get("type"))
+    if kind == "other":
+        raise VaultError("unsupported_type", "rbw can only edit login and secure note items.")
+    if kind == "note" and password is not None:
+        raise VaultError("unsupported_field", "Secure notes do not have a password field.")
+
+    raw_notes = entry.get("notes")
+    if raw_notes is not None and not isinstance(raw_notes, str):
+        raise _unreadable_output()
+    existing_notes = raw_notes
+    if notes is not None:
+        final_notes: str | None = notes if notes != "" else None
+    elif append_notes is not None:
+        trimmed_existing = existing_notes.rstrip("\r\n") if existing_notes else ""
+        trimmed_append = append_notes.lstrip("\r\n")
+        if trimmed_existing.strip():
+            final_notes = f"{trimmed_existing}\n\n{trimmed_append}"
+        else:
+            final_notes = trimmed_append
+    else:
+        final_notes = existing_notes
+
+    if kind == "login":
+        raw_data = entry.get("data")
+        if not isinstance(raw_data, Mapping):
+            raise _unreadable_output()
+        raw_pw = raw_data.get("password")
+        if raw_pw is not None and not isinstance(raw_pw, str):
+            raise _unreadable_output()
+        existing_pw = "" if raw_pw is None else raw_pw
+        final_pw = existing_pw if password is None else password
+        payload = _format_rbw_login_input(final_pw, final_notes)
+    else:
+        payload = _format_rbw_note_input(final_notes)
+
+    to_check: list[str] = []
+    if password:
+        to_check.append(password)
+    if notes is not None or append_notes is not None:
+        for candidate in (notes, append_notes, final_notes):
+            if candidate:
+                to_check.append(candidate)
+    if to_check and vault.holds_master_password(to_check):
+        raise VaultError("excluded", "Agents can't store the master password.")
+
+    _require_unlocked(scrub_env=scrub_tuple)
+    result = _run_rbw(["edit", "--", item_id], timeout=READ_TIMEOUT_SECONDS, stdin_text=payload, scrub_env=scrub_tuple)
+    if result.returncode != 0:
+        raise VaultError("rbw_failed", "rbw could not edit the item.")
+
+    updated: list[str] = []
+    if password is not None:
+        updated.append("password")
+    if notes is not None or append_notes is not None:
+        updated.append("notes")
+    return {"ok": True, "id": item_id, "name": entry.get("name"), "updated": updated}
+
+
+def _read_file_secret(path: str, *, strip_trailing_newline: bool) -> str:
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise VaultError("invalid_arguments", "Invalid secret input file path.")
+    fd: int | None = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise VaultError("invalid_arguments", "Secret input path must be a regular file.")
+        with os.fdopen(fd, "rb") as handle:
+            fd = None
+            raw = handle.read(_MAX_WRITE_PAYLOAD + 1)
+    except VaultError:
+        if fd is not None:
+            os.close(fd)
+        raise
+    except (OSError, ValueError):
+        if fd is not None:
+            os.close(fd)
+        raise VaultError("unreadable_file", "Could not read the secret input file.") from None
+    if len(raw) > _MAX_WRITE_PAYLOAD:
+        raise VaultError("invalid_arguments", "Input file exceeds the maximum allowed size.")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise VaultError("unreadable_file", "Could not read the secret input file.") from None
+    if strip_trailing_newline:
+        if text.endswith("\r\n"):
+            text = text[:-2]
+        elif text.endswith("\n"):
+            text = text[:-1]
+    return text
+
+
+def _read_env_secret(name: str, environ: Mapping[str, str]) -> str:
+    if not _ENV_NAME.fullmatch(name) or name not in environ:
+        raise VaultError("invalid_arguments", "Missing or invalid secret environment variable.")
+    return environ[name]
+
+
+def _read_stdin_json(allowed_keys: frozenset[str]) -> dict[str, str | None]:
+    if sys.stdin.isatty():
+        raise VaultError("invalid_arguments", "Expected piped JSON on stdin.")
+    raw_bytes = sys.stdin.buffer.read(_MAX_WRITE_PAYLOAD + 1)
+    if len(raw_bytes) > _MAX_WRITE_PAYLOAD:
+        raise VaultError("invalid_arguments", "Stdin JSON payload exceeds the maximum allowed size.")
+    try:
+        raw = raw_bytes.decode("utf-8")
+        parsed = json.loads(raw, parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise VaultError("invalid_arguments", "Invalid JSON on stdin.") from None
+    if not isinstance(parsed, dict) or not set(parsed).issubset(allowed_keys):
+        raise VaultError("invalid_arguments", "Invalid fields in stdin JSON payload.")
+    out: dict[str, str | None] = {}
+    for key, value in parsed.items():
+        if value is not None and not isinstance(value, str):
+            raise VaultError("invalid_arguments", "JSON field values must be strings or null.")
+        out[key] = value
+    return out
+
+
+def _resolve_write_secrets(
+    args: argparse.Namespace, *, allow_append: bool, environ: Mapping[str, str],
+) -> tuple[str | None, str | None, str | None, list[str]]:
+    pw_file, pw_env = args.password_file, args.password_env
+    notes_file, notes_env = args.notes_file, args.notes_env
+    append_file = args.append_notes_file if allow_append else None
+    append_env = args.append_notes_env if allow_append else None
+    has_flag_secret = any(v is not None for v in (pw_file, pw_env, notes_file, notes_env, append_file, append_env))
+    if args.stdin_json:
+        if has_flag_secret:
+            raise VaultError("invalid_arguments", "Cannot combine --stdin-json with file or env secret flags.")
+        data = _read_stdin_json(_EDIT_JSON_KEYS if allow_append else _ADD_JSON_KEYS)
+        return data.get("password"), data.get("notes"), data.get("append_notes") if allow_append else None, []
+    if pw_file is not None and pw_env is not None:
+        raise VaultError("invalid_arguments", "Specify at most one password source.")
+    if notes_file is not None and notes_env is not None:
+        raise VaultError("invalid_arguments", "Specify at most one notes source.")
+    if append_file is not None and append_env is not None:
+        raise VaultError("invalid_arguments", "Specify at most one append-notes source.")
+    if (notes_file is not None or notes_env is not None) and (append_file is not None or append_env is not None):
+        raise VaultError("invalid_arguments", "Cannot combine notes and append-notes flags.")
+    scrub_env = [name for name in (pw_env, notes_env, append_env) if name is not None]
+    password = (
+        _read_file_secret(pw_file, strip_trailing_newline=True) if pw_file is not None
+        else _read_env_secret(pw_env, environ) if pw_env is not None
+        else None
+    )
+    notes = (
+        _read_file_secret(notes_file, strip_trailing_newline=False) if notes_file is not None
+        else _read_env_secret(notes_env, environ) if notes_env is not None
+        else None
+    )
+    append_notes = (
+        _read_file_secret(append_file, strip_trailing_newline=False) if append_file is not None
+        else _read_env_secret(append_env, environ) if append_env is not None
+        else None
+    )
+    return password, notes, append_notes, scrub_env
+
+
 def _build_parser() -> _SilentArgumentParser:
     parser = _SilentArgumentParser(prog="vw.py", description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True, parser_class=_SilentArgumentParser)
@@ -997,6 +1330,27 @@ def _build_parser() -> _SilentArgumentParser:
     getting.add_argument(
         "--field", default="password",
         help="password (default), username, totp (current code), notes, or another field's name.",
+    )
+    adding = subparsers.add_parser("add", help="Add a new login item without secrets on the command line.")
+    adding.add_argument("name", help="Name for the new login item.")
+    adding.add_argument("--username", help="Optional username for the login item.")
+    adding.add_argument("--folder", help="Optional folder name (created if absent).")
+    adding.add_argument("--uri", action="append", default=[], help="Optional URI (may be repeated).")
+    adding.add_argument("--password-file", help="Read password from this UTF-8 file (trailing newline stripped).")
+    adding.add_argument("--password-env", help="Read password from this environment variable.")
+    adding.add_argument("--notes-file", help="Read notes from this UTF-8 file.")
+    adding.add_argument("--notes-env", help="Read notes from this environment variable.")
+    adding.add_argument("--stdin-json", action="store_true", help="Read {\"password\", \"notes\"} JSON from stdin.")
+    editing = subparsers.add_parser("edit", help="Edit an existing login or secure note by exact id.")
+    editing.add_argument("id", help="The item's id from `list`.")
+    editing.add_argument("--password-file", help="Read new password from this UTF-8 file (trailing newline stripped).")
+    editing.add_argument("--password-env", help="Read new password from this environment variable.")
+    editing.add_argument("--notes-file", help="Replace notes with this UTF-8 file.")
+    editing.add_argument("--notes-env", help="Replace notes with this environment variable.")
+    editing.add_argument("--append-notes-file", help="Append this UTF-8 file to existing notes.")
+    editing.add_argument("--append-notes-env", help="Append this environment variable to existing notes.")
+    editing.add_argument(
+        "--stdin-json", action="store_true", help="Read {\"password\", \"notes\", \"append_notes\"} JSON from stdin.",
     )
     # No -h on these: help text would land in git's input or skip the command with status 0.
     helper = subparsers.add_parser(
@@ -1040,6 +1394,17 @@ def main(argv: list[str] | None = None) -> int:
             payload = list_items(search=args.search, url=args.url)
         elif args.command == "get":
             payload = get_item(args.id, args.field)
+        elif args.command == "add":
+            password, notes, _, scrub_env = _resolve_write_secrets(args, allow_append=False, environ=os.environ)
+            payload = add_item(
+                args.name, username=args.username, password=password, notes=notes,
+                uris=args.uri, folder=args.folder, scrub_env=scrub_env,
+            )
+        elif args.command == "edit":
+            password, notes, append_notes, scrub_env = _resolve_write_secrets(args, allow_append=True, environ=os.environ)
+            payload = edit_item(
+                args.id, password=password, notes=notes, append_notes=append_notes, scrub_env=scrub_env,
+            )
         elif args.command == "git-credential":
             request = sys.stdin.read(_MAX_CREDENTIAL_REQUEST + 1)
             print(git_credential(args.item, args.action, request), end="")

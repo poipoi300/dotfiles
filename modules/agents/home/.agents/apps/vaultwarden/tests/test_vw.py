@@ -151,22 +151,48 @@ def _entry(item_id: str, name: str, uri: str) -> dict:
 class FakeRbw:
     """Answers subprocess.run calls the way rbw 1.15 does, and records them."""
 
-    def __init__(self, *, unlocked=True, get=None):
+    def __init__(self, *, unlocked=True, get=None, listing=None, write_rc=0, added_id=None):
         self.unlocked = list(unlocked) if isinstance(unlocked, (list, tuple)) else None
         self.always = unlocked if self.unlocked is None else None
         self.get = get
+        self.listing = list(_listing()) if listing is None else list(listing)
+        self.write_rc = write_rc
+        self.added_id = added_id or "0d0b1a77-0000-4000-8000-000000000099"
         self.calls: list[list[str]] = []
+        self.inputs: list[str | None] = []
+        self.envs: list[dict[str, str] | None] = []
+        self.list_fail_after: int | None = None
+        self._list_count = 0
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv[1:])
+        self.inputs.append(kwargs.get("input"))
+        self.envs.append(kwargs.get("env"))
         if argv[1:] == ["unlocked"]:
             ok = self.always if self.unlocked is None else self.unlocked.pop(0)
             return subprocess.CompletedProcess(argv, 0 if ok else 1, "", "")
         if argv[1:] == ["list", "--raw"]:
-            return subprocess.CompletedProcess(argv, 0, json.dumps(_listing()), "")
+            self._list_count += 1
+            if self.list_fail_after is not None and self._list_count > self.list_fail_after:
+                return subprocess.CompletedProcess(argv, 1, "", "cache busy")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.listing), "")
         if argv[1:3] == ["get", "--raw"]:
             entry = self.get or _entry(argv[3], "Shop", "https://www.shop.example.test/signin")
             return subprocess.CompletedProcess(argv, 0, json.dumps(entry), "")
+        if argv[1] == "add":
+            if self.write_rc == 0:
+                sep = argv.index("--")
+                name = argv[sep + 1]
+                user = argv[sep + 2] if len(argv) > sep + 2 else None
+                folder = next((tok.split("=", 1)[1] for tok in argv if tok.startswith("--folder=")), None)
+                uris = [tok.split("=", 1)[1] for tok in argv if tok.startswith("--uri=")]
+                self.listing.append({
+                    "id": self.added_id, "name": name, "user": user,
+                    "folder": folder, "type": "Login", "uris": uris,
+                })
+            return subprocess.CompletedProcess(argv, self.write_rc, "", "")
+        if argv[1] == "edit":
+            return subprocess.CompletedProcess(argv, self.write_rc, "", "")
         raise AssertionError(f"unexpected rbw call {argv}")
 
 
@@ -814,6 +840,208 @@ class VaultReadTests(unittest.TestCase):
         script = "import sys; sys.stdout.write(' '.join(sys.argv[1:]))"
         proc = cli("exec", SHOP, "--env", "P=password", "--", sys.executable, "-I", "-c", script, "--", "--env")
         self.assertEqual((proc.returncode, proc.stdout), (0, "-- --env"))
+
+    def test_add_item_writes_login_via_piped_stdin_without_echoing_secrets(self):
+        fake = FakeRbw()
+        result = self.run_with(fake, lambda: vw.add_item(
+            "WireGuard Phone",
+            username="phone",
+            password="wg-secret-value",
+            notes="Recovery line 1\nRecovery line 2",
+            uris=["https://vpn.example.test/login"],
+            folder="Infra",
+            environ=self.env,
+        ))
+        self.assertEqual(result, {
+            "ok": True,
+            "id": fake.added_id,
+            "name": "WireGuard Phone",
+            "username": "phone",
+            "folder": "Infra",
+            "uris": ["https://vpn.example.test/login"],
+        })
+        self.assertNotIn("wg-secret-value", json.dumps(result))
+        self.assertNotIn("Recovery line", json.dumps(result))
+        add_idx = next(i for i, call in enumerate(fake.calls) if call and call[0] == "add")
+        self.assertEqual(fake.calls[add_idx], [
+            "add", "--uri=https://vpn.example.test/login", "--folder=Infra",
+            "--", "WireGuard Phone", "phone",
+        ])
+        self.assertEqual(fake.inputs[add_idx], "wg-secret-value\n\nRecovery line 1\nRecovery line 2\n")
+
+        # Post-add listing failure still succeeds with id=None so callers do not retry duplicates.
+        fake_busy = FakeRbw()
+        fake_busy.list_fail_after = 1
+        busy_res = self.run_with(fake_busy, lambda: vw.add_item("Busy", password="pw", environ=self.env))
+        self.assertEqual((busy_res["ok"], busy_res["id"]), (True, None))
+
+    def test_add_item_refuses_excluded_master_locked_and_bad_formats(self):
+        self.assert_refused("locked", FakeRbw(unlocked=False), lambda: vw.add_item(
+            "New", password="pw", environ=self.env))
+        for name, uris in (
+            ("My Bitwarden", ()),
+            ("Vaultwarden admin", ()),
+            ("Homelab", ("https://vault.example.test/login",)),
+            ("Official", ("https://vault.bitwarden.com/",)),
+        ):
+            with self.subTest(name=name, uris=uris):
+                fake = FakeRbw()
+                self.assert_refused("excluded", fake, lambda name=name, uris=uris: vw.add_item(
+                    name, uris=uris, password="pw", environ=self.env))
+                self.assertEqual(fake.calls, [])
+        for kwargs in (
+            {"password": MASTER},
+            {"folder": MASTER},
+            {"notes": f"backup: {MASTER}"},
+            {"notes": "line1\n# dropped by rbw"},
+            {"password": "line1\nline2"},
+            {"password": "line1\rline2"},
+        ):
+            expected = "unsupported_notes" if "# dropped" in kwargs.get("notes", "") else (
+                "invalid_arguments" if "\n" in kwargs.get("password", "") or "\r" in kwargs.get("password", "")
+                else "excluded"
+            )
+            with self.subTest(kwargs=kwargs):
+                fake = FakeRbw()
+                self.assert_refused(expected, fake, lambda kwargs=kwargs: vw.add_item(
+                    "New", environ=self.env, **kwargs))
+                self.assertEqual(fake.calls, [])
+
+    def test_edit_item_preserves_untouched_fields_and_supports_secure_notes(self):
+        fake = FakeRbw()
+        result = self.run_with(fake, lambda: vw.edit_item(
+            SHOP, append_notes="Recovery: ABC-123", environ=self.env))
+        self.assertEqual(result, {"ok": True, "id": SHOP, "name": "Shop", "updated": ["notes"]})
+        edit_idx = next(i for i, call in enumerate(fake.calls) if call and call[0] == "edit")
+        self.assertEqual(fake.calls[edit_idx], ["edit", "--", SHOP])
+        self.assertEqual(fake.inputs[edit_idx], f"{SECRET}\n\ndummy notes\n\nRecovery: ABC-123\n")
+
+        fake_pw = FakeRbw()
+        result_pw = self.run_with(fake_pw, lambda: vw.edit_item(
+            SHOP, password="new-password", environ=self.env))
+        self.assertEqual(result_pw["updated"], ["password"])
+        edit_idx = next(i for i, call in enumerate(fake_pw.calls) if call and call[0] == "edit")
+        self.assertEqual(fake_pw.inputs[edit_idx], "new-password\n\ndummy notes\n")
+
+        note_listing = [{**item, "type": "Note"} if item["id"].lower() == SHOP else item for item in _listing()]
+        note_entry = {
+            "id": SHOP, "folder": None, "name": "Recovery Note", "data": None,
+            "fields": [], "notes": "existing line", "history": [],
+        }
+        fake_note = FakeRbw(get=note_entry, listing=note_listing)
+        result_note = self.run_with(fake_note, lambda: vw.edit_item(
+            SHOP, append_notes="added line", environ=self.env))
+        self.assertEqual(result_note["updated"], ["notes"])
+        edit_idx = next(i for i, call in enumerate(fake_note.calls) if call and call[0] == "edit")
+        self.assertEqual(fake_note.inputs[edit_idx], "existing line\n\nadded line\n")
+        self.assert_refused("unsupported_field", FakeRbw(get=note_entry, listing=note_listing), lambda: vw.edit_item(
+            SHOP, password="nope", environ=self.env))
+
+    def test_edit_item_refuses_guards_hash_notes_and_unsupported_types(self):
+        self.assert_refused("locked", FakeRbw(unlocked=False), lambda: vw.edit_item(
+            SHOP, notes="ok", environ=self.env))
+        self.assert_refused("excluded", FakeRbw(), lambda: vw.edit_item(
+            VAULT_BY_NAME, notes="ok", environ=self.env))
+        self.assert_refused("reprompt_required", FakeRbw(), lambda: vw.edit_item(
+            GUARDED, notes="ok", environ=self.env))
+        self.assert_refused("excluded", FakeRbw(), lambda: vw.edit_item(
+            SHOP, notes=f"oops {MASTER}", environ=self.env))
+        self.assert_refused("invalid_arguments", FakeRbw(), lambda: vw.edit_item(
+            SHOP, environ=self.env))
+        self.assert_refused("invalid_arguments", FakeRbw(), lambda: vw.edit_item(
+            SHOP, notes="a", append_notes="b", environ=self.env))
+        self.assert_refused("invalid_arguments", FakeRbw(), lambda: vw.edit_item(
+            SHOP, append_notes="", environ=self.env))
+        hash_entry = _entry(SHOP, "Shop", "https://www.shop.example.test/signin")
+        hash_entry["notes"] = "# comment that rbw would drop"
+        self.assert_refused("unsupported_notes", FakeRbw(get=hash_entry), lambda: vw.edit_item(
+            SHOP, password="new-password", environ=self.env))
+        bad_notes_entry = _entry(SHOP, "Shop", "https://www.shop.example.test/signin")
+        bad_notes_entry["notes"] = 123
+        self.assert_refused("rbw_failed", FakeRbw(get=bad_notes_entry), lambda: vw.edit_item(
+            SHOP, password="new-password", environ=self.env))
+        bad_pw_entry = _entry(SHOP, "Shop", "https://www.shop.example.test/signin")
+        bad_pw_entry["data"]["password"] = 456
+        self.assert_refused("rbw_failed", FakeRbw(get=bad_pw_entry), lambda: vw.edit_item(
+            SHOP, notes="ok", environ=self.env))
+        card_listing = [{**item, "type": "Card"} if item["id"].lower() == SHOP else item for item in _listing()]
+        card_entry = {
+            "id": SHOP, "folder": None, "name": "Card",
+            "data": {"cardholder_name": "Agent"}, "fields": [], "notes": None, "history": [],
+        }
+        self.assert_refused("unsupported_type", FakeRbw(get=card_entry, listing=card_listing), lambda: vw.edit_item(
+            SHOP, notes="ok", environ=self.env))
+
+    def test_cli_add_and_edit_read_file_env_and_stdin_json_without_echoing_secrets(self):
+        bin_dir = Path(self.tmp.name) / "bin_write"
+        bin_dir.mkdir()
+        record_file = Path(self.tmp.name) / "recorded.json"
+        env_log_file = Path(self.tmp.name) / "env_log.json"
+        fake = bin_dir / "rbw"
+        fake.write_text(
+            "#!/usr/bin/env python3\nimport json, os, pathlib, sys\n"
+            f"listing = {_listing()!r}\nentry = {_entry(SHOP, 'Shop', 'https://www.shop.example.test')!r}\n"
+            f"rec = pathlib.Path({str(record_file)!r})\n"
+            f"elog = pathlib.Path({str(env_log_file)!r})\n"
+            "args = sys.argv[1:]\n"
+            "seen = json.loads(elog.read_text()) if elog.exists() else []\n"
+            "seen.append({'args': args, 'has_note_env': 'VW_NOTE_ENV' in os.environ})\n"
+            "elog.write_text(json.dumps(seen))\n"
+            "if args == ['unlocked']: sys.exit(0)\n"
+            "if args == ['list', '--raw']:\n"
+            "    if rec.exists() and json.loads(rec.read_text()).get('added'):\n"
+            "        listing = listing + [{'id': '0d0b1a77-0000-4000-8000-0000000000aa', 'name': 'FromFile', 'user': 'u', 'folder': None, 'type': 'Login', 'uris': []}]\n"
+            "    print(json.dumps(listing)); sys.exit(0)\n"
+            "if args[:2] == ['get', '--raw']: print(json.dumps(entry)); sys.exit(0)\n"
+            "if args[0] in ('add', 'edit'):\n"
+            "    rec.write_text(json.dumps({'args': args, 'stdin': sys.stdin.read(), 'added': args[0] == 'add'}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n"
+        )
+        fake.chmod(0o755)
+        env = {**self.env, "PATH": f"{bin_dir}:{os.environ['PATH']}", "VW_NOTE_ENV": "env-secret-note"}
+        pw_path = Path(self.tmp.name) / "pw.txt"
+        pw_path.write_bytes(b"file-secret-pw\r\n")
+
+        def cli(*argv, stdin=""):
+            return subprocess.run(
+                [sys.executable, "-I", "-B", str(SCRIPTS / "vw.py"), *argv],
+                input=stdin, capture_output=True, text=True, check=False, env=env,
+            )
+
+        proc = cli("add", "FromFile", "--username", "u", "--password-file", str(pw_path), "--notes-env", "VW_NOTE_ENV")
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        self.assertNotIn("file-secret-pw", proc.stdout)
+        self.assertNotIn("env-secret-note", proc.stdout)
+        self.assertEqual(json.loads(proc.stdout)["id"], "0d0b1a77-0000-4000-8000-0000000000aa")
+        recorded = json.loads(record_file.read_text())
+        self.assertEqual(recorded["stdin"], "file-secret-pw\n\nenv-secret-note\n")
+        seen_calls = json.loads(env_log_file.read_text())
+        self.assertTrue(len(seen_calls) >= 4)
+        self.assertTrue(all(not item["has_note_env"] for item in seen_calls))
+
+        bare_cr = Path(self.tmp.name) / "cr.txt"
+        bare_cr.write_bytes(b"pw-with-cr\r")
+        proc_cr = cli("add", "CrTest", "--password-file", str(bare_cr))
+        self.assertEqual(proc_cr.returncode, 1)
+        self.assertEqual(json.loads(proc_cr.stdout)["reason"], "invalid_arguments")
+
+        fifo = Path(self.tmp.name) / "secret.fifo"
+        os.mkfifo(fifo)
+        proc_fifo = cli("add", "FifoTest", "--password-file", str(fifo))
+        self.assertEqual(proc_fifo.returncode, 1)
+        self.assertEqual(json.loads(proc_fifo.stdout)["reason"], "invalid_arguments")
+
+        proc_edit = cli("edit", SHOP, "--stdin-json", stdin=json.dumps({"append_notes": "stdin-secret-code"}))
+        self.assertEqual((proc_edit.returncode, proc_edit.stderr), (0, ""))
+        self.assertNotIn("stdin-secret-code", proc_edit.stdout)
+        self.assertEqual(json.loads(proc_edit.stdout)["updated"], ["notes"])
+        recorded = json.loads(record_file.read_text())
+        self.assertEqual(recorded["stdin"], f"{SECRET}\n\ndummy notes\n\nstdin-secret-code\n")
+
+        proc_bad = cli("edit", SHOP, "--stdin-json", "--notes-env", "VW_NOTE_ENV", stdin="{}")
+        self.assertEqual(proc_bad.returncode, 1)
+        self.assertEqual(json.loads(proc_bad.stdout)["reason"], "invalid_arguments")
 
 
 if __name__ == "__main__":
