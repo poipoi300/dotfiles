@@ -197,6 +197,7 @@ You MUST complete each phase before proceeding to the next.
 4. **If Fix Doesn't Work**
    - STOP
    - Count: How many fixes have you tried?
+   - Ask what the last attempt gave you: new evidence, a narrower cause, or a check that now passes. If none of these, you are in a doom loop: make the next change one that gets evidence (a log, a marker, a readable state), not another fix
    - If 2 fixes that rest on the same premise failed the same check: attack the premise (step 5) before anything else
    - If < 3: Return to Phase 1, re-analyze with new information
    - **If ≥ 3: STOP and question the architecture (step 6 below)**
