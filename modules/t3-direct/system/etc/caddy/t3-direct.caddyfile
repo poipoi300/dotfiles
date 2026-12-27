@@ -1,0 +1,21 @@
+# T3 Code links accept only https beyond this machine, so this gives the server its own
+# certificate. T3_DIRECT_HOST comes from /etc/caddy/t3-direct.env.
+{
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$T3_DIRECT_HOST} {
+	tls {
+		# Port 443 of the public address belongs to another proxy, so only http-01 can work.
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
+	@local remote_ip private_ranges
+	handle @local {
+		reverse_proxy 127.0.0.1:3773
+	}
+	respond "Forbidden" 403
+}

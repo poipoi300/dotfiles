@@ -1,0 +1,10 @@
+description = "Direct https to this host's T3 Code server, for the local network only"
+category    = "server"
+requires    = ["t3-worker"]
+
+[packages]
+apt = ["caddy"]
+
+[units]
+system = ["caddy.service"]
+now    = true
