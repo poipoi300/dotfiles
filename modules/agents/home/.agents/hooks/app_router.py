@@ -72,6 +72,7 @@ _NON_URL_VALUE_FLAGS = frozenset({
     "-o", "--output", "-w", "--write-out", "-u", "--user", "-x", "--proxy",
 })
 _RBW_ALLOWED_SUBS = frozenset({"unlocked", "lock"})
+_RBW_HELP_SUBCOMMAND_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 _RBW_HELP_FLAGS = frozenset({"--help", "-h"})
 _RBW_VERSION_FLAGS = frozenset({"--version", "-V"})
 _RBW_PROSE_ALLOW = frozenset({
@@ -780,9 +781,9 @@ def _is_allowed_rbw_argv(argv: list[str]) -> bool:
     if len(args) == 1:
         return args[0] in _RBW_ALLOWED_SUBS | _RBW_HELP_FLAGS | _RBW_VERSION_FLAGS | {"help"}
     if len(args) == 2:
-        if args[0] == "help" and args[1] in _RBW_ALLOWED_SUBS:
+        if args[0] == "help" and _RBW_HELP_SUBCOMMAND_RE.fullmatch(args[1]):
             return True
-        if args[0] in _RBW_ALLOWED_SUBS and args[1] in _RBW_HELP_FLAGS:
+        if _RBW_HELP_SUBCOMMAND_RE.fullmatch(args[0]) and args[1] in _RBW_HELP_FLAGS:
             return True
     return False
 
