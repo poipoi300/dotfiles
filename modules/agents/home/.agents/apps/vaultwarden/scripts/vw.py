@@ -80,8 +80,8 @@ _MAX_WRITE_PAYLOAD = 1024 * 1024
 _EXEC_STATUS = {"exec_failed": 126, "command_not_found": 127}
 _NON_EDITABLE_DATA_KEYS = frozenset({"cardholder_name", "private_key", "first_name"})
 _LOGIN_DATA_KEYS = frozenset({"username", "password", "uris", "totp"})
-_ADD_JSON_KEYS = frozenset({"password", "notes"})
-_EDIT_JSON_KEYS = frozenset({"password", "notes", "append_notes"})
+_ADD_JSON_KEYS = frozenset({"password", "notes", "totp"})
+_EDIT_JSON_KEYS = frozenset({"password", "notes", "append_notes", "totp"})
 
 _CHECK_LOGIN_FORM = r"""
 ({origin, selectors}) => {
@@ -330,6 +330,19 @@ def _read_rbw_json(args: list[str], *, scrub_env: Iterable[str] = ()) -> object:
 
 def _unreadable_output() -> VaultError:
     return VaultError("rbw_failed", "rbw returned unreadable output.")
+
+
+def _rbw_write_error(action: str, result: subprocess.CompletedProcess[str]) -> VaultError:
+    match = re.search(r"api request returned error:\s*(\d{3})\b", result.stderr or "")
+    if match:
+        code = match.group(1)
+        if code == "422":
+            return VaultError(
+                "rbw_server_422",
+                f"rbw could not {action} the item (HTTP 422; rbw 1.15 lacks encryptedFor required by Vaultwarden 1.37+, see doy/rbw#385).",
+            )
+        return VaultError("rbw_failed", f"rbw could not {action} the item (HTTP {code}).")
+    return VaultError("rbw_failed", f"rbw could not {action} the item.")
 
 
 def _xdg_home(environ: Mapping[str, str], name: str, fallback: str) -> Path:
@@ -1072,12 +1085,37 @@ def _entry_kind(entry: Mapping[str, object], listed_type: object) -> str:
     return "other"
 
 
+def _totp_check_values(totp: str | None) -> list[str]:
+    if not totp:
+        return []
+    values = [totp]
+    if totp.lower().startswith("otpauth://"):
+        parts = urlsplit(totp)
+        for segment in parts.path.split("/"):
+            decoded = unquote(segment)
+            if decoded:
+                values.append(decoded)
+        for vals in parse_qs(parts.query).values():
+            values.extend(v for v in vals if v)
+    return values
+
+
+def _validate_totp_for_write(totp: str) -> str:
+    if not isinstance(totp, str) or "\0" in totp or "\n" in totp or "\r" in totp:
+        raise VaultError("invalid_arguments", "TOTP secret must be a single-line string without null bytes.")
+    trimmed = totp.strip()
+    if trimmed:
+        totp_code(trimmed, 0)
+    return trimmed
+
+
 def add_item(
     name: str,
     *,
     username: str | None = None,
     password: str | None = None,
     notes: str | None = None,
+    totp: str | None = None,
     uris: Iterable[str] = (),
     folder: str | None = None,
     environ: Mapping[str, str] = os.environ,
@@ -1091,11 +1129,15 @@ def add_item(
         _validate_text_arg(folder)
     uri_list = [_validate_text_arg(uri) for uri in uris]
     payload = _format_rbw_login_input(password, notes)
+    clean_totp = _validate_totp_for_write(totp) if totp is not None else None
 
     vault = _Vault(environ)
     if vault.excluded(name, uri_list):
         raise VaultError("excluded", "Agents can't write Vaultwarden's own login.")
-    to_check = [v for v in (name, username, folder, *uri_list, password, notes) if isinstance(v, str) and v]
+    to_check = [
+        v for v in (name, username, folder, *uri_list, password, notes, *_totp_check_values(clean_totp))
+        if isinstance(v, str) and v
+    ]
     if to_check and vault.holds_master_password(to_check):
         raise VaultError("excluded", "Agents can't store the master password.")
 
@@ -1113,7 +1155,7 @@ def add_item(
     _require_unlocked(scrub_env=scrub_tuple)
     result = _run_rbw(cmd, timeout=READ_TIMEOUT_SECONDS, stdin_text=payload, scrub_env=scrub_tuple)
     if result.returncode != 0:
-        raise VaultError("rbw_failed", "rbw could not add the item.")
+        raise _rbw_write_error("add", result)
 
     new_id: str | None = None
     try:
@@ -1128,6 +1170,18 @@ def add_item(
     ]
     if len(added) == 1:
         new_id = str(added[0]["id"])
+    if clean_totp:
+        if new_id is None:
+            raise VaultError("rbw_failed", "Item was added, but its id could not be resolved to set TOTP.")
+        _require_unlocked(scrub_env=scrub_tuple)
+        totp_res = _run_rbw(
+            ["edit", "--totp", "--", new_id],
+            timeout=READ_TIMEOUT_SECONDS,
+            stdin_text=f"{clean_totp}\n",
+            scrub_env=scrub_tuple,
+        )
+        if totp_res.returncode != 0:
+            raise _rbw_write_error("edit", totp_res)
     shown_uris = [shown for uri in uri_list if (shown := _display_uri(uri)) is not None]
     return {
         "ok": True,
@@ -1145,17 +1199,19 @@ def edit_item(
     password: str | None = None,
     notes: str | None = None,
     append_notes: str | None = None,
+    totp: str | None = None,
     environ: Mapping[str, str] = os.environ,
     scrub_env: Iterable[str] = (),
 ) -> dict[str, object]:
-    """Edit an existing login or secure note's password and/or notes by exact UUID."""
+    """Edit an existing login or secure note's password, notes, and/or TOTP by exact UUID."""
     item_id = _item_id(item_id)
     if notes is not None and append_notes is not None:
         raise VaultError("invalid_arguments", "Cannot combine notes and append_notes.")
     if append_notes is not None and (not isinstance(append_notes, str) or not append_notes.strip()):
         raise VaultError("invalid_arguments", "append_notes must be non-empty.")
-    if password is None and notes is None and append_notes is None:
+    if password is None and notes is None and append_notes is None and totp is None:
         raise VaultError("invalid_arguments", "Specify at least one field to update.")
+    clean_totp = _validate_totp_for_write(totp) if totp is not None else None
 
     scrub_tuple = tuple(scrub_env)
     vault = _Vault(environ)
@@ -1163,41 +1219,47 @@ def edit_item(
     kind = _entry_kind(entry, listed.get("type"))
     if kind == "other":
         raise VaultError("unsupported_type", "rbw can only edit login and secure note items.")
-    if kind == "note" and password is not None:
-        raise VaultError("unsupported_field", "Secure notes do not have a password field.")
+    if kind == "note" and (password is not None or totp is not None):
+        raise VaultError("unsupported_field", "Secure notes only support editing notes.")
 
-    raw_notes = entry.get("notes")
-    if raw_notes is not None and not isinstance(raw_notes, str):
-        raise _unreadable_output()
-    existing_notes = raw_notes
-    if notes is not None:
-        final_notes: str | None = notes if notes != "" else None
-    elif append_notes is not None:
-        trimmed_existing = existing_notes.rstrip("\r\n") if existing_notes else ""
-        trimmed_append = append_notes.lstrip("\r\n")
-        if trimmed_existing.strip():
-            final_notes = f"{trimmed_existing}\n\n{trimmed_append}"
+    mutates_pw_or_notes = password is not None or notes is not None or append_notes is not None
+    payload: str | None = None
+    final_notes: str | None = None
+    if mutates_pw_or_notes:
+        raw_notes = entry.get("notes")
+        if raw_notes is not None and not isinstance(raw_notes, str):
+            raise _unreadable_output()
+        existing_notes = raw_notes
+        if notes is not None:
+            final_notes = notes if notes != "" else None
+        elif append_notes is not None:
+            trimmed_existing = existing_notes.rstrip("\r\n") if existing_notes else ""
+            trimmed_append = append_notes.lstrip("\r\n")
+            if trimmed_existing.strip():
+                final_notes = f"{trimmed_existing}\n\n{trimmed_append}"
+            else:
+                final_notes = trimmed_append
         else:
-            final_notes = trimmed_append
-    else:
-        final_notes = existing_notes
+            final_notes = existing_notes
 
-    if kind == "login":
-        raw_data = entry.get("data")
-        if not isinstance(raw_data, Mapping):
-            raise _unreadable_output()
-        raw_pw = raw_data.get("password")
-        if raw_pw is not None and not isinstance(raw_pw, str):
-            raise _unreadable_output()
-        existing_pw = "" if raw_pw is None else raw_pw
-        final_pw = existing_pw if password is None else password
-        payload = _format_rbw_login_input(final_pw, final_notes)
-    else:
-        payload = _format_rbw_note_input(final_notes)
+        if kind == "login":
+            raw_data = entry.get("data")
+            if not isinstance(raw_data, Mapping):
+                raise _unreadable_output()
+            raw_pw = raw_data.get("password")
+            if raw_pw is not None and not isinstance(raw_pw, str):
+                raise _unreadable_output()
+            existing_pw = "" if raw_pw is None else raw_pw
+            final_pw = existing_pw if password is None else password
+            payload = _format_rbw_login_input(final_pw, final_notes)
+        else:
+            payload = _format_rbw_note_input(final_notes)
 
     to_check: list[str] = []
     if password:
         to_check.append(password)
+    if clean_totp:
+        to_check.extend(_totp_check_values(clean_totp))
     if notes is not None or append_notes is not None:
         for candidate in (notes, append_notes, final_notes):
             if candidate:
@@ -1205,16 +1267,30 @@ def edit_item(
     if to_check and vault.holds_master_password(to_check):
         raise VaultError("excluded", "Agents can't store the master password.")
 
-    _require_unlocked(scrub_env=scrub_tuple)
-    result = _run_rbw(["edit", "--", item_id], timeout=READ_TIMEOUT_SECONDS, stdin_text=payload, scrub_env=scrub_tuple)
-    if result.returncode != 0:
-        raise VaultError("rbw_failed", "rbw could not edit the item.")
+    if payload is not None:
+        _require_unlocked(scrub_env=scrub_tuple)
+        result = _run_rbw(["edit", "--", item_id], timeout=READ_TIMEOUT_SECONDS, stdin_text=payload, scrub_env=scrub_tuple)
+        if result.returncode != 0:
+            raise _rbw_write_error("edit", result)
+
+    if clean_totp is not None:
+        _require_unlocked(scrub_env=scrub_tuple)
+        totp_res = _run_rbw(
+            ["edit", "--totp", "--", item_id],
+            timeout=READ_TIMEOUT_SECONDS,
+            stdin_text=f"{clean_totp}\n",
+            scrub_env=scrub_tuple,
+        )
+        if totp_res.returncode != 0:
+            raise _rbw_write_error("edit", totp_res)
 
     updated: list[str] = []
     if password is not None:
         updated.append("password")
     if notes is not None or append_notes is not None:
         updated.append("notes")
+    if clean_totp is not None:
+        updated.append("totp")
     return {"ok": True, "id": item_id, "name": entry.get("name"), "updated": updated}
 
 
@@ -1280,26 +1356,37 @@ def _read_stdin_json(allowed_keys: frozenset[str]) -> dict[str, str | None]:
 
 def _resolve_write_secrets(
     args: argparse.Namespace, *, allow_append: bool, environ: Mapping[str, str],
-) -> tuple[str | None, str | None, str | None, list[str]]:
+) -> tuple[str | None, str | None, str | None, str | None, list[str]]:
     pw_file, pw_env = args.password_file, args.password_env
     notes_file, notes_env = args.notes_file, args.notes_env
+    totp_file, totp_env = args.totp_file, args.totp_env
     append_file = args.append_notes_file if allow_append else None
     append_env = args.append_notes_env if allow_append else None
-    has_flag_secret = any(v is not None for v in (pw_file, pw_env, notes_file, notes_env, append_file, append_env))
+    has_flag_secret = any(
+        v is not None for v in (pw_file, pw_env, notes_file, notes_env, totp_file, totp_env, append_file, append_env)
+    )
     if args.stdin_json:
         if has_flag_secret:
             raise VaultError("invalid_arguments", "Cannot combine --stdin-json with file or env secret flags.")
         data = _read_stdin_json(_EDIT_JSON_KEYS if allow_append else _ADD_JSON_KEYS)
-        return data.get("password"), data.get("notes"), data.get("append_notes") if allow_append else None, []
+        return (
+            data.get("password"),
+            data.get("notes"),
+            data.get("append_notes") if allow_append else None,
+            data.get("totp"),
+            [],
+        )
     if pw_file is not None and pw_env is not None:
         raise VaultError("invalid_arguments", "Specify at most one password source.")
     if notes_file is not None and notes_env is not None:
         raise VaultError("invalid_arguments", "Specify at most one notes source.")
+    if totp_file is not None and totp_env is not None:
+        raise VaultError("invalid_arguments", "Specify at most one TOTP source.")
     if append_file is not None and append_env is not None:
         raise VaultError("invalid_arguments", "Specify at most one append-notes source.")
     if (notes_file is not None or notes_env is not None) and (append_file is not None or append_env is not None):
         raise VaultError("invalid_arguments", "Cannot combine notes and append-notes flags.")
-    scrub_env = [name for name in (pw_env, notes_env, append_env) if name is not None]
+    scrub_env = [name for name in (pw_env, notes_env, totp_env, append_env) if name is not None]
     password = (
         _read_file_secret(pw_file, strip_trailing_newline=True) if pw_file is not None
         else _read_env_secret(pw_env, environ) if pw_env is not None
@@ -1315,7 +1402,12 @@ def _resolve_write_secrets(
         else _read_env_secret(append_env, environ) if append_env is not None
         else None
     )
-    return password, notes, append_notes, scrub_env
+    totp = (
+        _read_file_secret(totp_file, strip_trailing_newline=True) if totp_file is not None
+        else _read_env_secret(totp_env, environ) if totp_env is not None
+        else None
+    )
+    return password, notes, append_notes, totp, scrub_env
 
 
 def _build_parser() -> _SilentArgumentParser:
@@ -1340,7 +1432,9 @@ def _build_parser() -> _SilentArgumentParser:
     adding.add_argument("--password-env", help="Read password from this environment variable.")
     adding.add_argument("--notes-file", help="Read notes from this UTF-8 file.")
     adding.add_argument("--notes-env", help="Read notes from this environment variable.")
-    adding.add_argument("--stdin-json", action="store_true", help="Read {\"password\", \"notes\"} JSON from stdin.")
+    adding.add_argument("--totp-file", help="Read TOTP URI or base32 secret from this UTF-8 file.")
+    adding.add_argument("--totp-env", help="Read TOTP URI or base32 secret from this environment variable.")
+    adding.add_argument("--stdin-json", action="store_true", help="Read {\"password\", \"notes\", \"totp\"} JSON from stdin.")
     editing = subparsers.add_parser("edit", help="Edit an existing login or secure note by exact id.")
     editing.add_argument("id", help="The item's id from `list`.")
     editing.add_argument("--password-file", help="Read new password from this UTF-8 file (trailing newline stripped).")
@@ -1349,8 +1443,11 @@ def _build_parser() -> _SilentArgumentParser:
     editing.add_argument("--notes-env", help="Replace notes with this environment variable.")
     editing.add_argument("--append-notes-file", help="Append this UTF-8 file to existing notes.")
     editing.add_argument("--append-notes-env", help="Append this environment variable to existing notes.")
+    editing.add_argument("--totp-file", help="Set TOTP URI or base32 secret from this UTF-8 file.")
+    editing.add_argument("--totp-env", help="Set TOTP URI or base32 secret from this environment variable.")
     editing.add_argument(
-        "--stdin-json", action="store_true", help="Read {\"password\", \"notes\", \"append_notes\"} JSON from stdin.",
+        "--stdin-json", action="store_true",
+        help="Read {\"password\", \"notes\", \"append_notes\", \"totp\"} JSON from stdin.",
     )
     # No -h on these: help text would land in git's input or skip the command with status 0.
     helper = subparsers.add_parser(
@@ -1395,15 +1492,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "get":
             payload = get_item(args.id, args.field)
         elif args.command == "add":
-            password, notes, _, scrub_env = _resolve_write_secrets(args, allow_append=False, environ=os.environ)
+            password, notes, _, totp, scrub_env = _resolve_write_secrets(args, allow_append=False, environ=os.environ)
             payload = add_item(
-                args.name, username=args.username, password=password, notes=notes,
+                args.name, username=args.username, password=password, notes=notes, totp=totp,
                 uris=args.uri, folder=args.folder, scrub_env=scrub_env,
             )
         elif args.command == "edit":
-            password, notes, append_notes, scrub_env = _resolve_write_secrets(args, allow_append=True, environ=os.environ)
+            password, notes, append_notes, totp, scrub_env = _resolve_write_secrets(
+                args, allow_append=True, environ=os.environ,
+            )
             payload = edit_item(
-                args.id, password=password, notes=notes, append_notes=append_notes, scrub_env=scrub_env,
+                args.id, password=password, notes=notes, append_notes=append_notes, totp=totp, scrub_env=scrub_env,
             )
         elif args.command == "git-credential":
             request = sys.stdin.read(_MAX_CREDENTIAL_REQUEST + 1)

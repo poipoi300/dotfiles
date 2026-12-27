@@ -1,0 +1,66 @@
+# Unofficial Bitwarden/Vaultwarden CLI with two small patches on top of upstream 1.15.0:
+# - encrypted-for.patch: sends `encryptedFor` (JWT `sub` claim) on cipher create/update,
+#   fixing HTTP 422 errors against Vaultwarden 1.37+ (upstream doy/rbw#385).
+# - edit-totp.patch: adds `rbw edit --totp` so agents/users can update native Login TOTP
+#   authenticator keys via piped stdin without touching passwords/notes.
+# Drop both patches and switch back to extra/rbw once upstream releases fixes for both.
+pkgname=rbw-poipoi
+_pkgname=rbw
+pkgver=1.15.0
+pkgrel=1
+pkgdesc="Unofficial Bitwarden CLI (with Vaultwarden 1.37 encryptedFor fix and edit --totp)"
+arch=(x86_64)
+url="https://github.com/doy/rbw"
+license=(MIT)
+depends=(gcc-libs glibc pinentry)
+makedepends=(cargo)
+provides=("rbw=$pkgver")
+conflicts=(rbw)
+options=(!lto)
+source=("$_pkgname-$pkgver.tar.gz::$url/archive/refs/tags/$pkgver.tar.gz"
+        encrypted-for.patch
+        edit-totp.patch)
+sha256sums=('660cfa4c727711665bef060046c28dd3924ca1e490fdc058d90d35372b2d2cf6'
+            'a129e1de87f5dbebc58abd6e03ca6002422e0f935b4b35f09eea4f9bff076290'
+            'b76cbe8bbaf91e6a51cc7e744505dd3be84e6232f178cb01c6d8aa4a7565e42d')
+
+prepare() {
+  cd "$_pkgname-$pkgver"
+  patch -p1 -i "$srcdir/encrypted-for.patch"
+  patch -p1 -i "$srcdir/edit-totp.patch"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --all-features
+  mkdir -p completions
+  target/release/rbw gen-completions bash > completions/rbw.bash
+  target/release/rbw gen-completions zsh > completions/_rbw
+  target/release/rbw gen-completions fish > completions/rbw.fish
+  target/release/rbw gen-completions elvish > completions/rbw.elv
+  target/release/rbw gen-completions nushell > completions/rbw.nu
+}
+
+check() {
+  cd "$_pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --all-features
+}
+
+package() {
+  cd "$_pkgname-$pkgver"
+  install -Dm755 target/release/rbw "$pkgdir/usr/bin/rbw"
+  install -Dm755 target/release/rbw-agent "$pkgdir/usr/bin/rbw-agent"
+  install -Dm644 completions/rbw.bash "$pkgdir/usr/share/bash-completion/completions/rbw"
+  install -Dm644 completions/_rbw "$pkgdir/usr/share/zsh/site-functions/_rbw"
+  install -Dm644 completions/rbw.fish "$pkgdir/usr/share/fish/vendor_completions.d/rbw.fish"
+  install -Dm644 completions/rbw.elv "$pkgdir/usr/share/elvish/lib/rbw.elv"
+  install -Dm644 completions/rbw.nu "$pkgdir/usr/share/nushell/vendor/autoload/rbw.nu"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/$_pkgname"
+}

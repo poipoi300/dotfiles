@@ -1043,6 +1043,32 @@ class VaultReadTests(unittest.TestCase):
         self.assertEqual(proc_bad.returncode, 1)
         self.assertEqual(json.loads(proc_bad.stdout)["reason"], "invalid_arguments")
 
+    def test_totp_write_support_validates_and_invokes_rbw_edit_totp(self):
+        fake = FakeRbw()
+        totp_uri = f"otpauth://totp/Shop?secret={SHA1_KEY}"
+        res = self.run_with(fake, lambda: vw.edit_item(SHOP, totp=totp_uri, environ=self.env))
+        self.assertEqual(res, {"ok": True, "id": SHOP, "name": "Shop", "updated": ["totp"]})
+        totp_idx = next(i for i, call in enumerate(fake.calls) if call == ["edit", "--totp", "--", SHOP])
+        self.assertEqual(fake.inputs[totp_idx], f"{totp_uri}\n")
+        self.assertFalse(any(call == ["edit", "--", SHOP] for call in fake.calls))
+
+        fake_add = FakeRbw()
+        res_add = self.run_with(fake_add, lambda: vw.add_item(
+            "WithTOTP", password="pw", totp=totp_uri, environ=self.env))
+        self.assertEqual(res_add["id"], fake_add.added_id)
+        self.assertIn(["edit", "--totp", "--", fake_add.added_id], fake_add.calls)
+
+        self.assert_refused("unsupported_totp", FakeRbw(), lambda: vw.edit_item(
+            SHOP, totp="not-valid-base32!!!", environ=self.env))
+        self.assert_refused("excluded", FakeRbw(), lambda: vw.add_item(
+            "Bad", totp=f"otpauth://totp/{MASTER}?secret={SHA1_KEY}", environ=self.env))
+        note_listing = [{**item, "type": "Note"} if item["id"].lower() == SHOP else item for item in _listing()]
+        note_entry = {
+            "id": SHOP, "folder": None, "name": "Note", "data": None, "fields": [], "notes": "hi", "history": [],
+        }
+        self.assert_refused("unsupported_field", FakeRbw(get=note_entry, listing=note_listing), lambda: vw.edit_item(
+            SHOP, totp=totp_uri, environ=self.env))
+
 
 if __name__ == "__main__":
     unittest.main()

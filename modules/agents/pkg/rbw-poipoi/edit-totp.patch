@@ -1,0 +1,165 @@
+--- a/src/bin/rbw/main.rs
++++ b/src/bin/rbw/main.rs
+@@ -209,6 +209,11 @@
+     Edit {
+         #[command(flatten)]
+         find_args: FindArgs,
++        #[arg(
++            long,
++            help = "Edit the TOTP authenticator key instead of password/notes"
++        )]
++        totp: bool,
+     },
+ 
+     #[command(about = "Remove a given entry", visible_alias = "rm")]
+@@ -430,11 +435,12 @@
+                 ty,
+             )
+         }
+-        Opt::Edit { find_args } => commands::edit(
++        Opt::Edit { find_args, totp } => commands::edit(
+             find_args.needle,
+             find_args.user.as_deref(),
+             find_args.folder.as_deref(),
+             find_args.ignorecase,
++            totp,
+         ),
+         Opt::Remove { find_args } => commands::remove(
+             find_args.needle,
+--- a/src/bin/rbw/commands.rs
++++ b/src/bin/rbw/commands.rs
+@@ -1755,6 +1755,7 @@
+     username: Option<&str>,
+     folder: Option<&str>,
+     ignore_case: bool,
++    edit_totp: bool,
+ ) -> anyhow::Result<()> {
+     unlock()?;
+ 
+@@ -1773,30 +1774,7 @@
+             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
+ 
+     let (data, fields, notes, history) = match &decrypted.data {
+-        DecryptedData::Login { password, .. } => {
+-            let mut contents =
+-                format!("{}\n", password.as_deref().unwrap_or(""));
+-            if let Some(notes) = decrypted.notes {
+-                write!(contents, "\n{notes}\n").unwrap();
+-            }
+-
+-            let contents = rbw::edit::edit(&contents, HELP_PW)?;
+-
+-            let (password, notes) = parse_editor(&contents);
+-            let password = password
+-                .map(|password| {
+-                    crate::actions::encrypt(
+-                        &password,
+-                        entry.org_id.as_deref(),
+-                    )
+-                })
+-                .transpose()?;
+-            let notes = notes
+-                .map(|notes| {
+-                    crate::actions::encrypt(&notes, entry.org_id.as_deref())
+-                })
+-                .transpose()?;
+-            let mut history = entry.history.clone();
++        DecryptedData::Login { password, totp: current_totp, .. } => {
+             let rbw::db::EntryData::Login {
+                 username: entry_username,
+                 password: entry_password,
+@@ -1807,28 +1785,75 @@
+                 unreachable!();
+             };
+ 
+-            if let Some(prev_password) = entry_password.clone() {
+-                let new_history_entry = rbw::db::HistoryEntry {
+-                    last_used_date: format!(
+-                        "{}",
+-                        humantime::format_rfc3339(
+-                            std::time::SystemTime::now()
+-                        )
+-                    ),
+-                    password: prev_password,
++            if edit_totp {
++                let initial = current_totp
++                    .as_deref()
++                    .map_or_else(|| "\n".to_string(), |s| format!("{s}\n"));
++                let contents = rbw::edit::edit(&initial, "")?;
++                let trimmed = contents.trim();
++                let new_totp = if trimmed.is_empty() {
++                    None
++                } else {
++                    Some(crate::actions::encrypt(
++                        trimmed,
++                        entry.org_id.as_deref(),
++                    )?)
+                 };
+-                history.insert(0, new_history_entry);
++                let data = rbw::db::EntryData::Login {
++                    username: entry_username.clone(),
++                    password: entry_password.clone(),
++                    uris: entry_uris.clone(),
++                    totp: new_totp,
++                };
++                (data, entry.fields, entry.notes, entry.history)
++            } else {
++                let mut contents =
++                    format!("{}\n", password.as_deref().unwrap_or(""));
++                if let Some(notes) = decrypted.notes {
++                    write!(contents, "\n{notes}\n").unwrap();
++                }
++
++                let contents = rbw::edit::edit(&contents, HELP_PW)?;
++
++                let (password, notes) = parse_editor(&contents);
++                let password = password
++                    .map(|password| {
++                        crate::actions::encrypt(
++                            &password,
++                            entry.org_id.as_deref(),
++                        )
++                    })
++                    .transpose()?;
++                let notes = notes
++                    .map(|notes| {
++                        crate::actions::encrypt(&notes, entry.org_id.as_deref())
++                    })
++                    .transpose()?;
++                let mut history = entry.history.clone();
++
++                if let Some(prev_password) = entry_password.clone() {
++                    let new_history_entry = rbw::db::HistoryEntry {
++                        last_used_date: format!(
++                            "{}",
++                            humantime::format_rfc3339(
++                                std::time::SystemTime::now()
++                            )
++                        ),
++                        password: prev_password,
++                    };
++                    history.insert(0, new_history_entry);
++                }
++
++                let data = rbw::db::EntryData::Login {
++                    username: entry_username.clone(),
++                    password,
++                    uris: entry_uris.clone(),
++                    totp: entry_totp.clone(),
++                };
++                (data, entry.fields, notes, history)
+             }
+-
+-            let data = rbw::db::EntryData::Login {
+-                username: entry_username.clone(),
+-                password,
+-                uris: entry_uris.clone(),
+-                totp: entry_totp.clone(),
+-            };
+-            (data, entry.fields, notes, history)
+         }
+-        DecryptedData::SecureNote => {
++        DecryptedData::SecureNote if !edit_totp => {
+             let data = rbw::db::EntryData::SecureNote {};
+ 
+             let editor_content = decrypted.notes.map_or_else(

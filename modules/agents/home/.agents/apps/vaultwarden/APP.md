@@ -11,7 +11,7 @@ binaries = ["rbw", "bitwarden", "bitwarden-desktop"]
 
 ## Facts
 
-- Uses `rbw` (installed from Arch `extra`) connected to the user's configured Vaultwarden account.
+- Uses `rbw` (`rbw-poipoi` local build from upstream 1.15.0 with the Vaultwarden 1.37 `encryptedFor` fix and `rbw edit --totp`) connected to the user's configured Vaultwarden account.
 - **User-terminal-only commands:** the user runs setup, login and unlock in their own terminal, so the master password and `pinentry` prompts never pass through an agent:
   - `rbw config set base_url <url>`
   - `rbw config set email <email>`
@@ -24,7 +24,7 @@ binaries = ["rbw", "bitwarden", "bitwarden-desktop"]
   - also skip or refuse items that look like Vaultwarden's own login, in every command: names like Vaultwarden or Bitwarden in any spelling, and any address on a Bitwarden host or a host of the server `rbw` logs in to, in any IDNA, IPv6 or numeric IPv4 spelling a browser accepts;
   - read and edit items by their exact id, and check that `rbw` returned that item;
   - refuse items with master password re-prompt, since reading or editing them opens `pinentry`. The user can turn re-prompt off on an item to share it.
-- Writes (`add` and `edit`) take secret values only via `--password-file`/`--notes-file`/`--append-notes-file`, `--*-env`, or `--stdin-json`, never on the command line, and never print secrets back. `add` also checks metadata (`name`, `username`, `folder`, `uris`) against the master password, and `--*-env` variables are stripped from `rbw`'s child environment before writing. Because `rbw` 1.15 only writes passwords and notes (not native `totp` fields or custom fields, and `rbw`'s parser drops note lines starting with `#`), `vw.py` refuses notes containing `#`-prefixed lines rather than silently losing data, and only edits Login and Secure Note items. Deletion (`rbw remove`) stays intentionally unavailable to agents.
+- Writes (`add` and `edit`) take secret values only via `--password-file`/`--notes-file`/`--append-notes-file`/`--totp-file`, `--*-env`, or `--stdin-json`, never on the command line, and never print secrets back. `add` also checks metadata (`name`, `username`, `folder`, `uris`) against the master password, `--totp-*` validates the TOTP spec before writing to the native Login authenticator key field (`rbw edit --totp`), and `--*-env` variables are stripped from `rbw`'s child environment before writing. Because `rbw`'s parser drops note lines starting with `#`, `vw.py` refuses notes containing `#`-prefixed lines rather than silently losing data, and only edits Login and Secure Note items. Deletion (`rbw remove`) stays intentionally unavailable to agents.
 - `list` shows each saved address without its user, password, query or fragment, and leaves out addresses where those can't be told apart, such as a saved password with an unencoded `/`, `?` or `#`.
 - `vw.py get --field totp` returns the current authenticator code and the seconds it stays valid, computed from the item's saved key.
 - On hooked providers (Claude Code, Codex, Antigravity, Grok), `PreToolUse` runs a cooperative allowlist guardrail blocking direct `rbw` commands that print secrets, trigger login/unlock, or dump config, so reads go through `vw.py`. It is not a security sandbox against arbitrary subprocesses while `rbw-agent` is unlocked, and providers without shared hooks (OpenCode, Zed) do not run it.
@@ -60,7 +60,7 @@ Whatever an agent reads goes to its model provider. Hand a secret straight to th
 | Check whether `rbw` is installed and unlocked | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py status` |
 | Find items, without secrets, by text or by site | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py list [--search TEXT] [--url URL]` |
 | Read one field of one item | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py get <id> [--field password\|username\|totp\|notes\|<name>]` |
-| Add a new login item (secrets via file, env, or `--stdin-json`) | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py add <name> [--username U] [--folder F] [--uri URL ...] [--password-file P \| --password-env V] [--notes-file P \| --notes-env V] [--stdin-json]` |
-| Edit a login or secure note's password/notes by exact id | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py edit <id> [--password-file P \| --password-env V] [--notes-file P \| --notes-env V \| --append-notes-file P \| --append-notes-env V] [--stdin-json]` |
+| Add a new login item (secrets via file, env, or `--stdin-json`) | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py add <name> [--username U] [--folder F] [--uri URL ...] [--password-file P \| --password-env V] [--notes-file P \| --notes-env V] [--totp-file P \| --totp-env V] [--stdin-json]` |
+| Edit a login or secure note's password/notes/TOTP by exact id | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py edit <id> [--password-file P \| --password-env V] [--notes-file P \| --notes-env V \| --append-notes-file P \| --append-notes-env V] [--totp-file P \| --totp-env V] [--stdin-json]` |
 | Answer git's credential requests for one item | `credential.https://<host>.helper = !python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py git-credential --item <id>` |
 | Run a command with fields of one item in its environment | `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py exec <id> --env NAME=FIELD [--env ...] -- <command> [args]` |
