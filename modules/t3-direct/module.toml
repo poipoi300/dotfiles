@@ -1,9 +1,9 @@
-description = "Direct https to this host's T3 Code server, for the local network only"
+description = "Direct https to this host's T3 Code server on the local network, with no internet needed"
 category    = "server"
-requires    = ["t3-worker"]
 
 [packages]
-apt = ["caddy"]
+apt    = ["caddy"]
+pacman = ["caddy"]
 
 [units]
 system = ["caddy.service"]
