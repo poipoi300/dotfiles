@@ -1,0 +1,33 @@
+description = "Portable Arch Linux ARM phone base: networking, DNS, WireGuard, Syncthing, PipeWire/Bluetooth, SSH"
+category    = "phone"
+
+[packages]
+pacman = [
+  "base", "sudo", "git", "openssh", "rsync", "btop", "micro", "less", "unzip",
+  "python", "etckeeper", "pacman-contrib", "systemd-ukify",
+  "networkmanager", "iwd", "wireguard-tools", "syncthing", "wireless-regdb",
+  "avahi", "nss-mdns", "modemmanager",
+  "pipewire", "pipewire-pulse", "pipewire-alsa", "wireplumber",
+  "bluez", "bluez-utils",
+]
+
+[units]
+system = [
+  "NetworkManager.service",
+  "iwd.service",
+  "systemd-resolved.service",
+  "bluetooth.service",
+  "sshd.service",
+  "systemd-timesyncd.service",
+  "fstrim.timer",
+  "paccache.timer",
+  "etckeeper.timer",
+]
+user = [
+  "pipewire.socket",
+  "pipewire-pulse.socket",
+  "wireplumber.service",
+  "syncthing.service",
+  "ssh-agent.socket",
+]
+now = true

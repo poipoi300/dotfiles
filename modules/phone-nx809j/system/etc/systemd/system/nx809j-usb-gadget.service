@@ -1,0 +1,12 @@
+[Unit]
+Description=Configure NX809J USB ConfigFS ECM+ACM gadget
+After=sys-kernel-config.mount local-fs.target
+ConditionPathExists=/sys/kernel/config/usb_gadget
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nx809j-usb-gadget
+
+[Install]
+WantedBy=multi-user.target

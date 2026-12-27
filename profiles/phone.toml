@@ -1,0 +1,4 @@
+# Portable Arch Linux ARM phone profile.
+# Pair with a device module (e.g. `arcus on phone-nx809j`) in the handset's host file so
+# migrating to a future phone only swaps the device module.
+modules = ["phone-base", "shell"]

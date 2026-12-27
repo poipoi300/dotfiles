@@ -1,0 +1,10 @@
+description = "REDMAGIC 11 Pro (NX809J / Snapdragon 8 Elite Gen 5 / kaanapali) hardware support and USB bring-up gadget"
+category    = "phone"
+requires    = ["phone-base"]
+
+[packages]
+pacman = ["dtc", "iproute2"]
+
+[units]
+system = ["nx809j-usb-gadget.service"]
+now    = true
