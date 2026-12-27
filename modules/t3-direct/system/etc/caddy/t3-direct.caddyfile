@@ -1,15 +1,22 @@
 # T3 Code links accept only https beyond this machine, so this gives the server a certificate
-# from a private CA. Nothing here needs the internet. T3_DIRECT_HOST comes from
-# /etc/caddy/t3-direct.env.
+# from a private ACME CA and renews it. Nothing here needs the internet. T3_DIRECT_HOST and
+# T3_DIRECT_ACME_DIR come from /etc/caddy/t3-direct.env.
 {
-	auto_https off
+	auto_https disable_redirects
 	servers {
 		protocols h1 h2
 	}
 }
 
 https://{$T3_DIRECT_HOST} {
-	tls /etc/caddy/t3-direct/cert.pem /etc/caddy/t3-direct/key.pem
+	tls {
+		issuer acme {
+			dir {$T3_DIRECT_ACME_DIR}
+			trusted_roots /etc/caddy/t3-direct/root.crt
+			# Validation comes in on 443, so port 80 stays closed.
+			disable_http_challenge
+		}
+	}
 	@local remote_ip private_ranges
 	handle @local {
 		reverse_proxy 127.0.0.1:3773
