@@ -1,6 +1,6 @@
 ---
 name: forge
-description: Use when adding, changing or debugging a project's quality gates, pre-commit or pre-push hooks, coverage gate, CI workflow or gate registry, or writing or changing a forge.project.toml (checks, services, metrics, actions, V1 milestones). Also use when adopting forge in a project, bringing one up to forge's standards, or changing forge or the forge dashboard themselves. Not needed for ordinary code changes in a forge project. Stack and layout choices are project-setup.
+description: Use when adding, changing or debugging a project's quality gates, pre-commit or pre-push hooks, coverage gate, CI workflow or gate registry, or writing or changing a forge.project.toml (checks, services, metrics, actions, V1 milestones). Also use for a repository's GitHub description, topics or search ranking (forge seo), when adopting forge in a project, bringing one up to forge's standards, or changing forge or the forge dashboard themselves. Not needed for ordinary code changes in a forge project. Stack and layout choices are project-setup.
 ---
 
 # forge
@@ -140,6 +140,28 @@ Workflow conventions for any workflow you write, forge's included:
 - Pin runner images (`ubuntu-24.04`, `macos-15`, `windows-2025`) rather
   than `-latest`.
 
+## Search metadata
+
+GitHub's default repository search reads the name, description and topics, not
+the README. Each public project keeps those in `forge.seo.toml`, with the
+searches it wants to be found by. forge's README, "Search metadata", is the
+contract. Run the commands from forge's checkout:
+
+```sh
+uv run --project ~/src/forge forge seo check <repo>     # config against GitHub
+uv run --project ~/src/forge forge seo apply <repo>     # write it to GitHub
+uv run --project ~/src/forge forge seo report <repo>... # first snapshot against latest
+```
+
+- Change the description and topics in the file, then `apply`. Never edit them
+  on GitHub: the next `apply` overwrites that.
+- Write the description in the words a stranger would search for, and claim
+  only what works today.
+- Prefer specific topics (`comic-viewer`) to huge ones (`rust`), where a new
+  repository is never seen.
+- Take a `snapshot` before the first `apply`, so there is a baseline. Follow it
+  with the README's `[[metrics]]` entry, which snapshots daily.
+
 ## Adopting forge
 
 1. **Manifest:** write `forge.project.toml`, or run the dashboard's Adopt,
@@ -160,4 +182,5 @@ Workflow conventions for any workflow you write, forge's included:
    a `forge-standards/<timestamp>` branch in a worktree, and it installs the
    git hooks in the main checkout. It writes the working-rule links and
    copies nothing. Review its diff, and fix each check it still reports.
-6. **Commands:** list every gate command in `AGENTS.md`'s Commands table.
+6. **Search metadata:** for a public repository, add `forge.seo.toml` (above).
+7. **Commands:** list every gate command in `AGENTS.md`'s Commands table.

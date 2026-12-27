@@ -20,6 +20,12 @@ global instructions say to discuss.
   (all improvements active by default) rather than N wrapper repos, launchers,
   and release loops.
 
+## Load the forge skill too
+
+Every project uses forge for its gates, CI, working rules and GitHub search
+metadata. Load the `forge` skill whenever you create a project or change any of
+those in an existing one; this skill does not repeat its contents.
+
 ## Route to language & concern references
 
 Load only the reference file(s) the current project needs (one or more):
@@ -49,6 +55,7 @@ other place references that home or is generated from it. Never copy.
 | Tool settings | The file the tool reads (`Cargo.toml`, `pyproject.toml`, `tsconfig.json`, `biome.json`). Members inherit from the root through `[workspace.*]` tables or `extends`, never by repeating values. |
 | Machine-wide settings (compiler caches, global tool config) | The user's dotfiles, per the system-changes skill. Never in a repository. |
 | Gates and CI | forge, per the forge skill. |
+| GitHub description, topics and target searches | `forge.seo.toml`, per the forge skill. |
 | Personal working rules | The global `~/.agents/AGENTS.md`. A project's `AGENTS.md` holds that project's contracts, commands and boundaries, in forge's structure (forge skill). |
 | Work items and plans | GitHub issues and a Project board, per the project-management skill. |
 | Setup and run instructions | `README.md`. Other docs link to it instead of repeating it. |
@@ -165,9 +172,11 @@ Outside T3 Code, follow the steps below in the current session.
 4. **Gates and dashboard:** adopt forge (forge skill). With a GUI or TUI, add
    the gallery ([references/ui-gallery.md](references/ui-gallery.md)) with the
    first screen and run its check in the test gate.
-5. **Plan:** file the approved breakdown as issues on a Project board
+5. **Search metadata:** for a public repository, write `forge.seo.toml` and
+   apply it (forge skill).
+6. **Plan:** file the approved breakdown as issues on a Project board
    (project-management skill).
-6. **Commit:** commit the skeleton before building on it (vcs skill).
+7. **Commit:** commit the skeleton before building on it (vcs skill).
 
 ### Worked example: *"Build me a habit tracker with realtime sync."*
 
