@@ -79,9 +79,10 @@ uv run --project ~/src/forge-dashboard forge-dashboard manifest validate <repo>
   `ruff-format`, `ruff-check`, `mypy`; Rust `cargo-fmt`, `cargo-clippy`;
   TypeScript `biome`, `tsc`).
   - The push stage has the single id `tests-and-diff-coverage`, forge's
-    hook, with the project's languages as args (`[--python]`, `[--rust]`
-    or both). It supports Python and Rust; a language it lacks is a forge
-    issue, not a project script.
+    hook, with the project's languages as args (`--python`, `--rust`,
+    `--bun`, in any combination; `--bun-dir` for a Bun project in a
+    subdirectory). A language or layout it lacks is a forge issue, not a
+    project script.
   - Other gates (`cargo-deny`, dependency policy, schema drift) get their
     own ids, at the earliest stage their run time allows.
 - **One registry:** keep one machine-readable gate list per project, and a
