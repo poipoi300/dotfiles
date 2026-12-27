@@ -45,9 +45,10 @@ for normal variation. If you cannot arm a trigger, use the fallback as the
 timed check. If neither is available, say what to check next.
 
 Detach shell jobs over ~15 min from the agent session (e.g. `systemd-run --user`
-running `agent-job`, with a log/status file) or split them into shorter runs; in-process background
-tools die when a turn closes or an idle scope is reaped (sometimes logged as
-user cancellation).
+running `agent-job`, with a log/status file; add `-p KillMode=process` when a helper it
+starts must outlive the main command, since systemd otherwise kills it, and stop that helper
+yourself) or split them into shorter runs; in-process background tools die when a turn
+closes or an idle scope is reaped (sometimes logged as user cancellation).
 
 Snooze the thread (`t3_thread_organize`) until the fallback is due, so it
 resurfaces even if both automations fail to fire. If several waits are pending

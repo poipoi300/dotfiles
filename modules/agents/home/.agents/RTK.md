@@ -9,8 +9,8 @@ calls; built-in tools such as Read, Grep and Glob do not pass through it.
 
 ## When output looks wrong
 
-The rewritten output can drop lines, summarize, or reformat (for example `ls`
-becomes `644  file  1.0K`). If you need the exact output:
+The rewritten output can drop lines, summarize, or reformat. `ls` is excluded
+(`exclude_commands` in the config) because its filter cut off listings. If you need the exact output:
 
 ```bash
 rtk bypass <cmd>         # run the raw command without filtering (older releases: rtk proxy <cmd>)
