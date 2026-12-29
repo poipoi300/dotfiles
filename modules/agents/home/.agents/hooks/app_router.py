@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -43,7 +44,7 @@ _COMBINING_CATEGORY = "Mn"
 
 _APP_KEYS = frozenset({"id", "description", "requires", "triggers", "account_defaults"})
 _SKILL_KEYS = frozenset({"id", "description", "triggers"})
-_APP_TRIGGER_KEYS = frozenset({"exact", "weak", "domains", "binaries", "repos"})
+_APP_TRIGGER_KEYS = frozenset({"exact", "weak", "domains", "binaries", "repos", "tools"})
 _ACCOUNT_TRIGGER_KEYS = frozenset({"exact", "weak", "domains", "repos"})
 _ACCOUNT_DEFAULTS_KEYS = frozenset({"preferences", "procedures", "settings"})
 _ACCOUNT_KEYS = frozenset({
@@ -112,6 +113,7 @@ class TriggerSet:
     domains: tuple[str, ...] = ()
     binaries: tuple[str, ...] = ()
     repos: tuple[Path, ...] = ()
+    tools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -290,7 +292,11 @@ def _parse_triggers(raw: object, allowed: frozenset[str], context: str, extra_do
         repos = tuple(dict.fromkeys(Path(item).expanduser().resolve() for item in repos_raw))
     except (OSError, RuntimeError, ValueError) as error:
         raise ManifestError(f"Cannot resolve repository trigger in {context}.repos") from error
-    return TriggerSet(exact=exact, weak=weak, domains=domains, binaries=binaries, repos=repos)
+    tools = _string_list(table.get("tools"), f"{context}.tools")
+    for tool in tools:
+        if tool not in BROWSER_PREVIEW_TOOLS:
+            raise ManifestError(f"Tool trigger {tool!r} in {context}.tools must be one of {', '.join(BROWSER_PREVIEW_TOOLS)}")
+    return TriggerSet(exact=exact, weak=weak, domains=domains, binaries=binaries, repos=repos, tools=tools)
 
 
 def _parse_settings(raw: object, context: str) -> dict[str, str | int | float | bool]:
@@ -668,34 +674,46 @@ def _extract_shell_urls(argv: list[str]) -> set[str]:
     return hosts
 
 
-def _extract_browser_hosts(payload: dict) -> set[str]:
+def _is_loopback(host: str) -> bool:
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified
+
+
+def _extract_browser_call(payload: dict) -> tuple[str | None, set[str]]:
+    """Return the T3 preview tool a call runs, directly or through ``tool_call``, and the hosts it opens."""
+    nothing: tuple[None, set[str]] = (None, set())
     tool_name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
     if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
-        return set()
+        return nothing
+    preview: str | None = None
     args: dict | None = None
     if tool_name in _DIRECT_PREVIEW_TOOLS:
+        preview = tool_name.rpartition("__")[2]
         args = tool_input
     elif tool_name in _DISPATCH_TOOLS:
         inner_name = tool_input.get("name") or tool_input.get("tool_name")
         if not isinstance(inner_name, str):
-            return set()
-        matches_preview = any(
-            inner_name == preview or inner_name.endswith(f"__{preview}") or inner_name.endswith(f"_{preview}")
-            for preview in BROWSER_PREVIEW_TOOLS
-        )
-        if not matches_preview:
-            return set()
+            return nothing
+        preview = next((name for name in BROWSER_PREVIEW_TOOLS
+                        if inner_name == name or inner_name.endswith(f"_{name}")), None)
+        if preview is None:
+            return nothing
         raw_args = tool_input.get("arguments") if "arguments" in tool_input else tool_input.get("tool_input")
         if isinstance(raw_args, str):
             try:
                 raw_args = json.loads(raw_args)
             except ValueError:
-                return set()
+                return nothing
         if isinstance(raw_args, dict):
             args = raw_args
     if args is None:
-        return set()
+        return nothing
     candidates: list[str] = []
     if isinstance(args.get("url"), str):
         candidates.append(args["url"])
@@ -712,7 +730,7 @@ def _extract_browser_hosts(payload: dict) -> set[str]:
             hosts.add(normalize_url_host(with_scheme))
         except ManifestError:
             continue
-    return hosts
+    return preview, hosts
 
 
 def _substitution_mentions_rbw(kind: str, inner: str) -> bool:
@@ -879,6 +897,7 @@ def select_candidates(
     *,
     hosts: Iterable[str] = (),
     binaries: Iterable[str] = (),
+    tools: Iterable[str] = (),
     exact_only: bool = False,
 ) -> RouteDecision:
     """Classify prompt/tool evidence into discrete ``exact``, ``weak``, or ``none`` tiers.
@@ -890,6 +909,7 @@ def select_candidates(
     if prompt:
         all_hosts.update(_extract_hosts_from_text(prompt))
     binary_set = set(binaries)
+    tool_set = set(tools)
 
     full_targets: list[tuple[str, str | None]] = []
     exact_hints: list[HintTarget] = []
@@ -911,6 +931,8 @@ def select_candidates(
             app_signals.append("app.repo")
         if binary_set and any(binary in binary_set for binary in manifest.triggers.binaries):
             app_signals.append("app.binary")
+        if tool_set.intersection(manifest.triggers.tools):
+            app_signals.append("app.tool")
 
         matched_accounts: list[str] = []
         for account_id in sorted(manifest.accounts):
@@ -957,6 +979,8 @@ def select_candidates(
                         weak_hints.append(_account_hint(manifest, account))
 
     if full_targets:
+        # The choice of browser goes before the site's own playbook: a long injection is cut at its end.
+        full_targets.sort(key=lambda target: not tool_set.intersection(manifests[target[0]].triggers.tools))
         return RouteDecision(
             tier="exact",
             full_targets=tuple(full_targets),
@@ -988,7 +1012,7 @@ def _expand_requires(manifests: dict[str, AppManifest], targets: Iterable[tuple[
         if app_id in visited_apps or app_id in visiting or app_id not in manifests:
             return
         visiting.add(app_id)
-        for dep in sorted(manifests[app_id].requires):
+        for dep in manifests[app_id].requires:  # declared order: a long injection is cut at its end
             if dep in manifests and dep not in visiting:
                 add_target((dep, None))
                 add_deps(dep)
@@ -1410,12 +1434,16 @@ def route_prompt(provider: str, payload: dict, root: Path) -> str:
 
 
 def route_tool(provider: str, payload: dict, root: Path) -> ToolRoute:
-    """Best-effort one-shot PreToolUse injection for exact registered shell binaries or URL hosts."""
+    """Best-effort one-shot PreToolUse injection for registered shell binaries, URL hosts, or browser tools.
+
+    A browser tool counts only when it opens a page beyond this machine: a local dev server needs no sign-in.
+    """
     manifests = load_manifests(root / "apps", skills_root=root / "skills")
     if not manifests:
         return ToolRoute("", False)
     hosts: set[str] = set()
     binaries: set[str] = set()
+    tools: set[str] = set()
     tool_name = payload.get("tool_name")
     if tool_name == "Bash":
         tool_input = payload.get("tool_input")
@@ -1428,11 +1456,13 @@ def route_tool(provider: str, payload: dict, root: Path) -> ToolRoute:
             binaries.add(Path(argv[0]).name)
             hosts.update(_extract_shell_urls(argv))
     else:
-        hosts.update(_extract_browser_hosts(payload))
+        preview, hosts = _extract_browser_call(payload)
+        if preview is not None and any(not _is_loopback(host) for host in hosts):
+            tools.add(preview)
     if not hosts and not binaries:
         return ToolRoute("", False)
 
-    decision = select_candidates(manifests, "", None, hosts=hosts, binaries=binaries, exact_only=True)
+    decision = select_candidates(manifests, "", None, hosts=hosts, binaries=binaries, tools=tools, exact_only=True)
     if decision.tier != "exact":
         return ToolRoute("", False)
     expanded = _expand_requires(manifests, decision.full_targets)

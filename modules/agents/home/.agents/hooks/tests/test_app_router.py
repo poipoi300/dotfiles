@@ -94,6 +94,11 @@ repos = []
     return root
 
 
+def _seed_browser_app(root: Path, *, tools: str = '["preview_open", "preview_navigate"]') -> None:
+    _write(root / "apps/panel/APP.md",
+           f'+++\nid = "panel"\ndescription = "Browser panel"\n[triggers]\ntools = {tools}\n+++\nPanel body.\n')
+
+
 class RouterSkillTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="router-skills-")
@@ -495,6 +500,48 @@ class GuardAndMatchingTests(unittest.TestCase):
                 self.assertIn("App `vaultwarden`", routed.context)
                 self.assertNotIn("hidden-student@example.invalid", routed.context)
 
+    def test_tool_trigger_fires_for_any_site_but_not_this_machine(self):
+        _seed_browser_app(self.root)
+        opened = [
+            ("mcp__t3-code__preview_open", {"url": "https://shop.example/orders"}),
+            ("mcp__t3-code__preview_open", {"url": "shop.example"}),
+            ("mcp__t3_code__preview_navigate", {"target": {"url": "https://shop.example"}}),
+            ("mcp__t3-code__tool_call", {"name": "preview_open", "arguments": {"url": "https://shop.example"}}),
+            ("mcp__t3-code__tool_call", {"name": "t3-code__preview_navigate", "arguments": '{"url": "https://shop.example"}'}),
+        ]
+        for tool, arguments in opened:
+            with self.subTest(tool=tool, arguments=arguments):
+                routed = app_router.route_tool("claude", {"tool_name": tool, "tool_input": arguments}, self.root)
+                self.assertIn("App `panel`", routed.context)
+        local = [
+            {}, {"url": ""}, {"url": "about:blank"}, {"target": {"kind": "environment-port", "port": 5173}},
+            *({"url": url} for url in (
+                "http://localhost:3000", "localhost:5173/login", "http://app.localhost", "http://127.0.0.1:8080",
+                "http://127.8.8.8", "http://[::1]:3000", "http://0.0.0.0:8000",
+            )),
+        ]
+        for arguments in local:
+            with self.subTest(arguments=arguments):
+                routed = app_router.route_tool(
+                    "claude", {"tool_name": "mcp__t3-code__preview_open", "tool_input": arguments}, self.root)
+                self.assertEqual(routed, app_router.ToolRoute("", False))
+        other = {"tool_name": "mcp__t3-code__tool_call", "tool_input": {"name": "preview_snapshot", "arguments": {"url": "https://shop.example"}}}
+        self.assertEqual(app_router.route_tool("claude", other, self.root).context, "")
+
+    def test_tool_trigger_refuses_a_tool_no_hook_sees(self):
+        _seed_browser_app(self.root, tools='["preview_act"]')
+        with self.assertRaisesRegex(app_router.ManifestError, "preview_act"):
+            app_router.validate_all(self.root / "apps")
+
+    def test_requirements_render_in_declared_order(self):
+        _write(self.root / "apps/shop/APP.md",
+               '+++\nid = "shop"\ndescription = "Shop"\nrequires = ["zz-browser", "vaultwarden"]\n+++\nShop body.\n')
+        _write(self.root / "apps/zz-browser/APP.md",
+               '+++\nid = "zz-browser"\ndescription = "Browser"\nrequires = ["vaultwarden"]\n+++\nBrowser body.\n')
+        manifests = app_router.validate_all(self.root / "apps")
+        self.assertEqual(app_router._expand_requires(manifests, [("shop", None)]),
+                         [("shop", None), ("zz-browser", None), ("vaultwarden", None)])
+
 
 class SessionStateAndDispatchTests(unittest.TestCase):
     def setUp(self):
@@ -691,6 +738,26 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")
+
+    def test_first_browser_call_is_answered_with_the_playbook_once_per_session(self):
+        _seed_browser_app(self.root)
+        arguments = {"url": "https://shop.example/orders"}
+        shared = {"hook_event_name": "PreToolUse", "session_id": "b1",
+                  "tool_name": "mcp__t3-code__preview_open", "tool_input": arguments}
+        antigravity = {"hookEventName": "PreToolUse", "conversationId": "b1", "cwd": str(self.home),
+                       "toolCall": {"id": "t1", "name": "mcp_t3-code_preview_open", "args": arguments}}
+        with mock.patch.object(native, "ROOT", self.root), \
+             mock.patch.object(native, "budget", None), \
+             mock.patch.object(native, "_mid_session_budget", return_value=None):
+            for provider, payload in (("claude", shared), ("codex", shared), ("antigravity", antigravity)):
+                with self.subTest(provider=provider):
+                    first = native.dispatch(provider, payload)
+                    reply = first.get("hookSpecificOutput") or first
+                    self.assertEqual(reply.get("permissionDecision") or reply.get("decision"), "deny")
+                    reason = reply.get("permissionDecisionReason") or reply.get("reason")
+                    self.assertIn("Panel body.", reason)
+                    self.assertIn(app_router.RETRY_SUFFIX, reason)
+                    self.assertEqual(native.dispatch(provider, payload), {})
 
     def test_unquoted_heredoc_literal_quotes_do_not_hide_rbw_substitution(self):
         # Single quotes and apostrophes are literal inside unquoted heredoc bodies.

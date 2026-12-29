@@ -1,7 +1,7 @@
 +++
 id = "paypal"
 description = "PayPal checkout from merchant sites"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = ["paypal", "paypal checkout"]

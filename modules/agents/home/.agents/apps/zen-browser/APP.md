@@ -1,17 +1,25 @@
 +++
 id = "zen-browser"
-description = "Private headless Zen driven from the shell: sign-ins from the vault, popups, downloads"
+description = "Sites where the user has an account: a private headless Zen with their own sign-in or a vault login the agent never sees, plus popups and downloads"
 requires = ["password-manager"]
 
 [triggers]
 exact = ["headless zen", "scripted browser", "zen.py", "browser popup"]
-weak = ["popup window", "scripted login", "headless browser"]
+weak = [
+    "popup window", "scripted login", "headless browser", "logged in", "my account", "my orders", "order history",
+    "my mail", "my emails", "my inbox", "my cookies",
+]
 binaries = ["zen-bin"]
 +++
 
 ## Facts
 
-- `zen.py` runs one private Zen per task, headless, for site work the T3 browser panel can't do: popups (PayPal checkout), shell scripts, and logins whose password never passes through the agent.
+- `zen.py` runs one private Zen per task, headless. Use it for every site where the task needs the user's account, and for what the T3 browser panel can't do: popups (PayPal checkout) and shell scripts.
+- **Getting signed in**, in this order:
+  1. `start --domain <site>`, then `open` the page that needs the account. If the user is signed in to the site in Zen, so is this session.
+  2. If it lands on a sign-in page, use `fill` with the site's vault item.
+  3. If the site then wants something only the user has (a texted code, a passkey), ask for the code once, or ask the user to sign in to the site in their own Zen and start again from step 1.
+  4. If they can't, look for the same facts elsewhere, such as the site's mails in the user's mailbox.
 - Name a new or empty **run directory** per session, such as one in the task's scratch folder. It holds `downloads/`, `screenshots/`, `zen.log` and `session.json`, all private to the user. Every other command takes the same `--run-dir`.
 - **Isolation:** Zen runs with `--headless`, a private `HOME` and `XDG_RUNTIME_DIR`, and no display, D-Bus, crash reports, core dumps or sound (ALSA's default device is a null sink and PulseAudio points nowhere). Its profile is a fresh 0700 directory under `$TMPDIR/zen-agent-<uid>/`.
 - **Cleanup:** `stop` (which waits until the profile is deleted), 30 idle minutes, 4 hours in all, a signal or a crash of the supervisor all kill Zen and delete the profile. If the supervisor is killed with SIGKILL, Zen dies with it and the next `start` deletes the leftover profile.
@@ -28,7 +36,7 @@ binaries = ["zen-bin"]
 - **`fill`** signs in with a vault item's user name and password, read through `vw.py`'s checks (`fill_login`) in the calling process, whose environment reaches `rbw-agent` as `vw.py` requires. It fills only a page that is:
   - a top-level page whose address, without a `#` fragment, the item is saved for, as with `git-credential`;
   - one form holding the user name field (text or email), the password field and a submit button, posting to the same HTTPS origin.
-- `fill` sets the values from a sandbox the page's scripts can't reach, checks the form again after the page's input handlers ran, and only then submits. Two-step sign-ins (email page, then password page) and script-only forms don't match (`poipoi300/dotfiles#54`): use `type` for a user name step.
+- `fill` sets the values from a sandbox the page's scripts can't reach, checks the form again after the page's input handlers ran, and only then submits. For a two-step sign-in (email page, then password page), `type` the user name on the first page; `fill` then works on the second if its form also holds the user name, as Amazon's does. Password pages without it and script-only forms don't match (`poipoi300/dotfiles#54`).
 - After a `timeout` from `fill`, check the page before retrying: the form may have been submitted.
 - `type` sets a text field's value from the command line, so the text passes through the agent: never use it for passwords. Codes from `vw.py get --field totp` are fine.
 - **Size caps:** `--cap-mb` (default 512) caps the run directory and 1 GiB caps the browser state; both are checked five times a second. No single file Zen writes can pass the cap or 64 MiB, whichever is larger. Past a cap the session stops (`size_cap`).

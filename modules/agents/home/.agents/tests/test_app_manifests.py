@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sys
 import unittest
+from unittest import mock
 
 # abspath, not resolve(): keep the deployed ~/.agents tree across arcus per-file symlinks.
 AGENTS = Path(os.path.abspath(__file__)).parents[1]
@@ -68,6 +69,31 @@ class AppManifestTests(unittest.TestCase):
         ):
             with self.subTest(prompt=prompt):
                 self.assertEqual(app_router.select_candidates(manifests, prompt, None).tier, "none")
+
+    def test_signed_in_sites_lead_to_the_users_own_browser(self):
+        manifests = app_router.validate_all(APPS, skills_root=AGENTS / "skills")
+        decision = app_router.select_candidates(manifests, "Can you search my amazon orders for a boxer?", None)
+        self.assertEqual([app for app, _ in app_router._expand_requires(manifests, decision.full_targets)],
+                         ["amazon", "zen-browser", "vaultwarden"])
+        for prompt in ("Copy the build to Amazon S3", "Which Amazon Linux image is this?"):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(app_router.select_candidates(manifests, prompt, None).tier, "weak")
+        self.assertEqual(app_router.select_candidates(
+            manifests, "", None, hosts={"docs.aws.amazon.com"}, exact_only=True).tier, "none")
+
+    def test_opening_any_site_in_the_t3_panel_names_the_other_browser_first(self):
+        def opened(url: str) -> str:
+            call = {"tool_name": "mcp__t3-code__preview_open", "tool_input": {"url": url}}
+            with mock.patch.object(app_router, "_append_log"):  # this root is the real one once deployed
+                return app_router.route_tool("claude", call, AGENTS).context
+
+        # Without a playbook, with one that needs only the password manager, and with one that needs Zen.
+        for url in ("https://bills.example/account", "https://console.anthropic.com", "https://www.amazon.ca"):
+            with self.subTest(url=url):
+                # Claude Code shows about 2,000 characters of a long injection, so the choice comes before that.
+                self.assertIn("apps.py zen-browser", opened(url)[:1000])
+        self.assertTrue(opened("https://bills.example/account").startswith("[App router · t3-browser]\n"))
+        self.assertIn("App `anthropic`", opened("https://console.anthropic.com"))
 
     def test_relative_markdown_links_resolve(self):
         files = [APPS_SKILL / "SKILL.md", *sorted(APPS.glob("*/APP.md"))]
