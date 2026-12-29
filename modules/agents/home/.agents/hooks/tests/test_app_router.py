@@ -497,7 +497,7 @@ class GuardAndMatchingTests(unittest.TestCase):
             with self.subTest(payload=payload):
                 routed = app_router.route_tool("claude", payload, self.root)
                 self.assertIn("App `omnivox`", routed.context)
-                self.assertIn("App `vaultwarden`", routed.context)
+                self.assertIn("- `vaultwarden`: Vault status helper", routed.context)
                 self.assertNotIn("hidden-student@example.invalid", routed.context)
 
     def test_tool_trigger_fires_for_any_site_but_not_this_machine(self):
@@ -555,11 +555,12 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         hint = app_router.route_prompt("claude", p1, self.root)
         self.assertIn("Possible app playbooks:", hint)
         self.assertEqual(app_router.route_prompt("claude", p1, self.root), "")
-        # Exact prompt after weak hint still delivers full card + requires, omitting vault_user.
+        # Exact prompt after weak hint still delivers full card and names what it requires, omitting vault_user.
         p2 = {"session_id": "s1", "prompt": "open rimouski", "cwd": str(self.home)}
         full = app_router.route_prompt("claude", p2, self.root)
         self.assertIn("App `omnivox`", full)
-        self.assertIn("App `vaultwarden`", full)
+        self.assertIn("- `vaultwarden`: Vault status helper", full)
+        self.assertNotIn("Use vw.py status.", full)
         self.assertNotIn("hidden-student@example.invalid", full)
         self.assertEqual(app_router.route_prompt("claude", p2, self.root), "")
         # Subagent with distinct agent_id still gets its own copy.
@@ -918,15 +919,68 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         )
         self.assertIn("App `omnivox`", injected)
 
-    def test_password_manager_is_injected_once_per_session_for_any_app_needing_it(self):
+    def test_password_manager_is_named_until_the_session_has_its_playbook(self):
         _write(self.root / "apps/shop/APP.md", '+++\nid = "shop"\ndescription = "Shop"\nrequires = ["password-manager"]\n[triggers]\nexact = ["shopapp"]\n+++\nShop\n')
         _write(self.root / "apps/bank/APP.md", '+++\nid = "bank"\ndescription = "Bank"\nrequires = ["password-manager"]\n[triggers]\nexact = ["bankapp"]\n+++\nBank\n')
         first = app_router.route_prompt("claude", {"session_id": "s-pm", "prompt": "open shopapp", "cwd": str(self.home)}, self.root)
         self.assertIn("App `shop`", first)
-        self.assertIn("App `vaultwarden`", first)
+        self.assertIn(f"`{app_router.LOAD_COMMAND} <id>`:\n- `vaultwarden`: Vault status helper", first)
+        vault = app_router.route_prompt("claude", {"session_id": "s-pm", "prompt": "check vaultwarden", "cwd": str(self.home)}, self.root)
+        self.assertIn("Use vw.py status.", vault)
         second = app_router.route_prompt("claude", {"session_id": "s-pm", "prompt": "open bankapp", "cwd": str(self.home)}, self.root)
         self.assertIn("App `bank`", second)
-        self.assertNotIn("App `vaultwarden`", second)
+        self.assertNotIn("vaultwarden", second)
+
+    def test_playbooks_past_the_cap_are_named_and_delivered_on_the_next_match(self):
+        for name in ("aa", "bb", "cc"):
+            _write(self.root / f"apps/{name}/APP.md",
+                   f'+++\nid = "{name}"\ndescription = "Tool {name}"\n[triggers]\nexact = ["{name}-tool"]\n+++\n{name * 1500}\n')
+        prompt = {"session_id": "s-cap", "prompt": "use aa-tool, bb-tool and cc-tool", "cwd": str(self.home)}
+        first = app_router.route_prompt("claude", prompt, self.root)
+        self.assertLessEqual(len(first), app_router.MAX_RENDER_CHARS)
+        self.assertTrue(first.startswith("[App router · aa, bb]\n"))
+        self.assertIn("bb" * 1500, first)
+        self.assertNotIn("cc" * 1500, first)
+        self.assertIn("- `cc`: Tool cc", first)
+        second = app_router.route_prompt("claude", prompt, self.root)
+        self.assertTrue(second.startswith("[App router · cc]\n"))
+        self.assertIn("cc" * 1500, second)
+        self.assertEqual(app_router.route_prompt("claude", prompt, self.root), "")
+
+    def test_an_account_past_the_cap_is_named_even_when_the_session_has_its_app(self):
+        _write(self.root / "apps/aa/APP.md",
+               f'+++\nid = "aa"\ndescription = "Tool aa"\n[triggers]\nexact = ["aa-tool"]\n+++\n{"a" * 7000}\n')
+        _write(self.root / "apps/portal/APP.md", '+++\nid = "portal"\ndescription = "Portal"\n+++\nPortal body.\n')
+        for name in ("one", "two"):
+            _write(self.root / f"apps/portal/accounts/{name}.toml",
+                   f'id = "{name}"\nlabel = "Account {name}"\nprocedures = ["{name * 200}"]\n[triggers]\nexact = ["portal {name}"]\n')
+        both = {"session_id": "s-acct", "prompt": "aa-tool with portal two", "cwd": str(self.home)}
+        fresh = app_router.route_prompt("claude", {**both, "session_id": "s-fresh"}, self.root)
+        app_router.route_prompt("claude", {**both, "prompt": "open portal one"}, self.root)
+        later = app_router.route_prompt("claude", both, self.root)
+        for text in (fresh, later):
+            self.assertIn("a" * 7000, text)
+            self.assertNotIn("two" * 200, text)
+            self.assertIn("- `portal/two`: Account two", text)
+            self.assertNotIn("- `portal`:", text)
+        self.assertIn("two" * 200, app_router.route_prompt("claude", both, self.root))
+
+    def test_a_tool_call_matching_more_than_fits_ends_after_each_playbook_arrived(self):
+        for name in ("aa", "bb"):
+            _write(self.root / f"apps/{name}/APP.md",
+                   f'+++\nid = "{name}"\ndescription = "Tool {name}"\n[triggers]\nbinaries = ["{name}-cli"]\n+++\n{name * 2500}\n')
+        call = {"session_id": "s-tool-cap", "tool_name": "Bash", "tool_input": {"command": "aa-cli && bb-cli"}}
+        routes = [app_router.route_tool("claude", call, self.root) for _ in range(3)]
+        self.assertEqual([route.should_deny for route in routes], [True, True, False])
+        self.assertIn("aa" * 2500, routes[0].context)
+        self.assertIn("- `bb`: Tool bb", routes[0].context)
+        self.assertIn("bb" * 2500, routes[1].context)
+
+    def test_one_playbook_over_the_cap_is_still_delivered(self):
+        _write(self.root / "apps/huge/APP.md",
+               f'+++\nid = "huge"\ndescription = "Huge"\n[triggers]\nexact = ["huge-tool"]\n+++\n{"h" * app_router.MAX_RENDER_CHARS}\n')
+        text = app_router.route_prompt("claude", {"session_id": "s-huge", "prompt": "huge-tool", "cwd": str(self.home)}, self.root)
+        self.assertIn("h" * app_router.MAX_RENDER_CHARS, text)
 
     def test_live_routing_excludes_apps_with_missing_or_cyclic_requires(self):
         shutil.rmtree(self.root / "apps/vaultwarden")

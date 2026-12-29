@@ -20,7 +20,7 @@ CASE_ROOT = Path("/routing-fixture")
 sys.path.insert(0, str(HERE.parents[1] / "home" / ".agents" / "hooks"))
 
 from app_router import (  # noqa: E402
-    AppManifest, RouteDecision, _expand_requires, _render_injection, normalize_text,
+    AppManifest, RouteDecision, _render_injection, normalize_text,
     select_candidates, validate_all,
 )
 
@@ -190,7 +190,7 @@ def route(manifests: dict[str, AppManifest], case: Case, policy: Policy,
     routed = labels if prediction is None else labels | (prediction & eligible)
     targets = decision.full_targets if routed == labels else addition_targets(routed)
     tail, _, hinted = _render_injection(
-        manifests, _expand_requires(manifests, targets), set(), list(decision.hint_targets),
+        manifests, targets, set(), list(decision.hint_targets),
         tier=decision.tier,
     )
     return RoutingResult(routed, frozenset(target_label(manifests, label) for label in hinted), tail, prediction)

@@ -56,7 +56,7 @@ Measured with Python 3.14.10 on Linux, on a single logical CPU of a Ryzen 9 9950
 | Gated, with previous | 63.6 | 104.9 | 71.3–113.0 |
 | Always on, with previous | 24.1 | 37.4 | 25.7–41.0 |
 
-Main-model injection includes cards, dependencies, and hints that the renderer would emit in a fresh session. Live sessions can suppress cards and hints on later turns. Main-model user messages and the static instructions and skill list are common to all arms and excluded from the byte measurements. Remote input and output are the byte lengths of an illustrative compact JSON request and predicted-label response, including the label catalog in the request. Estimates use `ceil(UTF-8 bytes / 4)` per payload. Billed local System 1 tokens were zero in every arm.
+Main-model injection includes cards, dependencies, and hints that the renderer would emit in a fresh session. These figures predate the renderer naming dependencies instead of pasting them, so a replay now reports fewer main bytes. Live sessions can suppress cards and hints on later turns. Main-model user messages and the static instructions and skill list are common to all arms and excluded from the byte measurements. Remote input and output are the byte lengths of an illustrative compact JSON request and predicted-label response, including the label catalog in the request. Estimates use `ceil(UTF-8 bytes / 4)` per payload. Billed local System 1 tokens were zero in every arm.
 
 | Policy | Calls / 54 | Main bytes / turn | Main token proxy / turn | Remote in/out bytes / call | Remote in/out token proxy / call | Remote in/out token proxy / turn |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

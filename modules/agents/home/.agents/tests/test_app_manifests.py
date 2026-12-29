@@ -90,10 +90,19 @@ class AppManifestTests(unittest.TestCase):
         # Without a playbook, with one that needs only the password manager, and with one that needs Zen.
         for url in ("https://bills.example/account", "https://console.anthropic.com", "https://www.amazon.ca"):
             with self.subTest(url=url):
-                # Claude Code shows about 2,000 characters of a long injection, so the choice comes before that.
-                self.assertIn("apps.py zen-browser", opened(url)[:1000])
+                context = opened(url)
+                self.assertIn("apps.py zen-browser", context[:1000])
+                self.assertLessEqual(len(context), app_router.MAX_RENDER_CHARS)
         self.assertTrue(opened("https://bills.example/account").startswith("[App router · t3-browser]\n"))
         self.assertIn("App `anthropic`", opened("https://console.anthropic.com"))
+
+    def test_every_playbook_fits_what_providers_show(self):
+        manifests = app_router.validate_all(APPS, skills_root=AGENTS / "skills")
+        for app_id in manifests:
+            with self.subTest(app=app_id):
+                text = app_router.render_playbooks(manifests, [(app_id, None)])
+                self.assertLessEqual(len(text), app_router.MAX_RENDER_CHARS,
+                                     "Move background to a REFERENCE.md beside the playbook and link it.")
 
     def test_relative_markdown_links_resolve(self):
         files = [APPS_SKILL / "SKILL.md", *sorted(APPS.glob("*/APP.md"))]

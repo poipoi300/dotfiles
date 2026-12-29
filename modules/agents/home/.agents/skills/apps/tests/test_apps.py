@@ -73,12 +73,21 @@ class AppsCliTests(unittest.TestCase):
         self.assertIn("### Account `solo`", out)
         self.assertNotIn("bank/joint", out)
 
-    def test_ids_print_playbooks_with_required_manager_and_accounts(self):
+    def test_ids_print_their_playbooks_and_name_the_required_manager(self):
         code, out, _ = _run(self.root, "portal/main", "plain")
         self.assertEqual(code, 0)
-        for text in ("App `portal`", "Portal body.", "App `vaultwarden`", "Vault body.", "vault_item: portal-main", "Plain body."):
+        for text in ("App `portal`", "Portal body.", "- `vaultwarden`: Vault", "vault_item: portal-main", "Plain body."):
             self.assertIn(text, out)
+        self.assertNotIn("Vault body.", out)
         self.assertNotIn("hidden@example.invalid", out)
+        _, out, _ = _run(self.root, "portal", "vaultwarden")
+        self.assertIn("Vault body.", out)
+        self.assertNotIn("- `vaultwarden`", out)
+
+    def test_an_app_named_twice_prints_once(self):
+        _, out, _ = _run(self.root, "bank", "bank/solo")
+        self.assertEqual(out.count("Bank body."), 1)
+        self.assertIn("### Account `solo`", out)
 
     def test_unknown_ids_fail_with_the_available_list(self):
         for target in ("nope", "portal/nope", "../etc"):
