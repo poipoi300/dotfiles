@@ -10,9 +10,11 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -256,31 +258,64 @@ class ProfileTests(unittest.TestCase):
 
 
 class LaunchSettingsTests(unittest.TestCase):
-    def test_browser_environment_is_built_from_an_allowlist(self):
-        state = Path("/scratch/state")
-        user = {
+    def _dirty_env(self) -> dict[str, str]:
+        return {
             "PATH": "/usr/bin", "LANG": "fr_CA.UTF-8", "LC_TIME": "C", "TZ": "America/Toronto",
             "HOME": "/home/someone", "DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-1",
+            "SWAYSOCK": "/run/user/1000/sway-ipc.sock", "NIRI_SOCKET": "/run/user/1000/niri.sock",
             "XDG_RUNTIME_DIR": "/run/user/1000", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
             "MOZ_LOG": "cookie:5", "MOZ_LOG_FILE": "/tmp/log", "SSLKEYLOGFILE": "/tmp/keys", "LD_PRELOAD": "x.so",
             "PULSE_SERVER": "unix:/run/user/1000/pulse/native", "MOZ_DISABLE_CONTENT_SANDBOX": "1",
             "NSPR_LOG_MODULES": "all:5", "XDG_CONFIG_HOME": "/home/someone/.config",
         }
-        env = zen.browser_environment(state, user)
-        for name in ("DISPLAY", "WAYLAND_DISPLAY", "MOZ_LOG", "MOZ_LOG_FILE", "SSLKEYLOGFILE", "LD_PRELOAD",
-                     "MOZ_DISABLE_CONTENT_SANDBOX", "NSPR_LOG_MODULES"):
+
+    def test_compositor_environment_is_built_from_an_allowlist(self):
+        state = Path("/scratch/state")
+        env = zen.compositor_environment(state, self._dirty_env(), renderer="gles2")
+        for name in ("DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK", "NIRI_SOCKET", "LD_PRELOAD", "MOZ_LOG"):
             self.assertNotIn(name, env)
         for value in env.values():
             self.assertNotIn("/run/user/1000", value)
             self.assertNotIn("/home/someone", value)
         self.assertEqual(env["XDG_RUNTIME_DIR"], str(state / "runtime"))
-        self.assertEqual(env["HOME"], str(state / "home"))
-        self.assertTrue(env["XDG_CONFIG_HOME"].startswith(str(state)))
+        self.assertEqual(env["WLR_BACKENDS"], "headless")
+        self.assertEqual(env["WLR_RENDERER"], "gles2")
+        self.assertEqual(env["WLR_LIBINPUT_NO_DEVICES"], "1")
         self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], "disabled:")
-        self.assertEqual(env["ALSA_CONFIG_PATH"], str(state / "alsa.conf"))
-        self.assertTrue(env["PULSE_SERVER"].startswith(f"unix:{state}/"))
-        self.assertEqual((env["MOZ_HEADLESS"], env["MOZ_CRASHREPORTER_DISABLE"]), ("1", "1"))
-        self.assertEqual((env["LANG"], env["LC_TIME"], env["TZ"]), ("fr_CA.UTF-8", "C", "America/Toronto"))
+        with self.assertRaises(zen.ZenError) as caught:
+            zen.compositor_environment(state, {}, renderer="bogus")
+        self.assertEqual(caught.exception.reason, "invalid_arguments")
+
+    def test_browser_environment_is_built_from_an_allowlist(self):
+        state = Path("/scratch/state")
+        user = self._dirty_env()
+        gui_env = zen.browser_environment(state, user, wayland_display="wayland-1")
+        for name in ("DISPLAY", "SWAYSOCK", "NIRI_SOCKET", "MOZ_HEADLESS", "MOZ_LOG", "MOZ_LOG_FILE",
+                     "SSLKEYLOGFILE", "LD_PRELOAD", "MOZ_DISABLE_CONTENT_SANDBOX", "NSPR_LOG_MODULES"):
+            self.assertNotIn(name, gui_env)
+        for value in gui_env.values():
+            self.assertNotIn("/run/user/1000", value)
+            self.assertNotIn("/home/someone", value)
+        self.assertEqual(gui_env["XDG_RUNTIME_DIR"], str(state / "runtime"))
+        self.assertEqual(gui_env["HOME"], str(state / "home"))
+        self.assertTrue(gui_env["XDG_CONFIG_HOME"].startswith(str(state)))
+        self.assertEqual(gui_env["DBUS_SESSION_BUS_ADDRESS"], "disabled:")
+        self.assertEqual(gui_env["ALSA_CONFIG_PATH"], str(state / "alsa.conf"))
+        self.assertTrue(gui_env["PULSE_SERVER"].startswith(f"unix:{state}/"))
+        self.assertEqual((gui_env["WAYLAND_DISPLAY"], gui_env["MOZ_ENABLE_WAYLAND"], gui_env["GDK_BACKEND"]),
+                         ("wayland-1", "1", "wayland"))
+        self.assertEqual(gui_env["MOZ_CRASHREPORTER_DISABLE"], "1")
+        self.assertEqual((gui_env["LANG"], gui_env["LC_TIME"], gui_env["TZ"]), ("fr_CA.UTF-8", "C", "America/Toronto"))
+
+        headless_env = zen.browser_environment(state, user)
+        self.assertNotIn("WAYLAND_DISPLAY", headless_env)
+        self.assertNotIn("MOZ_ENABLE_WAYLAND", headless_env)
+        self.assertEqual((headless_env["MOZ_HEADLESS"], headless_env["MOZ_CRASHREPORTER_DISABLE"]), ("1", "1"))
+
+        for bad in ("", "../wayland-1", "a/b", "..", "."):
+            with self.subTest(bad=bad), self.assertRaises(zen.ZenError) as caught:
+                zen.browser_environment(state, user, wayland_display=bad)
+            self.assertEqual(caught.exception.reason, "invalid_arguments")
 
     def test_prefs_keep_typed_values_audio_and_downloads_in_check(self):
         downloads = Path("/scratch/run/downloads")
@@ -573,12 +608,187 @@ class CliTests(unittest.TestCase):
 
     def test_commands_without_a_session_say_so(self):
         for argv in (("open", "--run-dir", str(self.root), "https://x.test"), ("contexts", "--run-dir", str(self.root)),
-                     ("stop", "--run-dir", str(self.root))):
+                     ("select", "--run-dir", str(self.root), "#s", "v"), ("stop", "--run-dir", str(self.root))):
             with self.subTest(argv=argv[0]):
                 code, report = self.run_cli(*argv)
                 self.assertEqual((code, report["reason"]), (1, "no_session"))
         code, report = self.run_cli("open", "--run-dir", str(self.root), "javascript:alert(1)")
         self.assertEqual((code, report["reason"]), (1, "url_not_allowed"))
+
+
+class CompositorLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_script(self, name: str, body: str) -> Path:
+        path = self.root / name
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o700)
+        return path
+
+    def _supervisor(self, *, sway_binary: Path, zen_binary: Path | None = None, headless: bool = False) -> zen._Supervisor:
+        run_dir = self.root / f"run-{time.monotonic_ns()}"
+        run_dir.mkdir(mode=0o700)
+        state = self.root / f"state-{time.monotonic_ns()}"
+        for sub in ("profile", "home", "runtime", "tmp"):
+            (state / sub).mkdir(parents=True, mode=0o700)
+        sup = zen._Supervisor({
+            "run_dir": str(run_dir), "domains": [], "source_profile": None,
+            "cap_bytes": 64 * zen.MiB, "idle_seconds": 60.0, "max_seconds": 60.0,
+            "zen_binary": str(zen_binary or (self.root / "fake-zen")),
+            "sway_binary": str(sway_binary), "headless": headless,
+        })
+        sup.state = state
+        return sup
+
+    def test_launch_checks_sway_binary_before_creating_state_or_copying_cookies(self):
+        fake_zen = self._make_script("fake-zen", "exit 0\n")
+        run_dir = self.root / "run-nosway"
+        run_dir.mkdir(mode=0o700)
+        sup = zen._Supervisor({
+            "run_dir": str(run_dir), "domains": ["example.test"], "source_profile": str(self.root / "missing-prof"),
+            "cap_bytes": 64 * zen.MiB, "idle_seconds": 60.0, "max_seconds": 60.0,
+            "zen_binary": str(fake_zen), "sway_binary": str(self.root / "no-such-sway"), "headless": False,
+        })
+        with mock.patch.object(zen, "state_parent") as state_parent, mock.patch.object(zen, "copy_cookies") as copy:
+            with self.assertRaises(zen.ZenError) as caught:
+                sup.launch()
+        self.assertEqual(caught.exception.reason, "sway_not_installed")
+        state_parent.assert_not_called()
+        copy.assert_not_called()
+
+    def test_renderer_fallback_from_gles2_to_pixman_and_clean_stop(self):
+        # Stub compositor fails on gles2, binds a real Unix socket on pixman, and stays alive.
+        stub = self._make_script("stub-sway", f"""
+if [ "$WLR_RENDERER" = "gles2" ]; then exit 1; fi
+exec {sys.executable} -c '
+import os, socket, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(os.path.join(os.environ["XDG_RUNTIME_DIR"], "wayland-1"))
+s.listen(1)
+time.sleep(30)
+'
+""")
+        sup = self._supervisor(sway_binary=stub)
+        log = os.open(self.root / "sway.log", os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            sock = sup._launch_compositor(log)
+            self.assertEqual(sock, "wayland-1")
+            self.assertIsNotNone(sup.compositor)
+            self.assertIsNotNone(sup._compositor_guard)
+            comp_pid, guard_pid = sup.compositor.pid, sup._compositor_guard.pid
+            sup._stop_compositor()
+            self.assertFalse(Path(f"/proc/{comp_pid}").exists())
+            self.assertFalse(Path(f"/proc/{guard_pid}").exists())
+        finally:
+            os.close(log)
+            sup._stop_compositor()
+
+    def test_both_renderers_failing_raises_start_failed(self):
+        # Stub exits right after creating a socket so the post-socket liveness check rejects it too.
+        stub = self._make_script("dead-sway", f"""
+{sys.executable} -c '
+import os, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(os.path.join(os.environ["XDG_RUNTIME_DIR"], "wayland-1"))
+'
+exit 1
+""")
+        sup = self._supervisor(sway_binary=stub)
+        log = os.open(self.root / "dead.log", os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            with self.assertRaises(zen.ZenError) as caught:
+                sup._launch_compositor(log)
+            self.assertEqual(caught.exception.reason, "start_failed")
+            self.assertIsNone(sup.compositor)
+            self.assertIsNone(sup._compositor_guard)
+        finally:
+            os.close(log)
+
+    def test_pipe_eof_guard_kills_compositor_on_pipe_close(self):
+        stub = self._make_script("hold-sway", "exec sleep 30\n")
+        sup = self._supervisor(sway_binary=stub)
+        proc = subprocess.Popen([str(stub)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        sup.compositor = proc
+        sup._start_compositor_guard(proc.pid)
+        try:
+            os.close(sup._compositor_guard_fd)
+            sup._compositor_guard_fd = None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and zen._exited(proc) is None:
+                time.sleep(0.05)
+            self.assertEqual(zen._exited(proc), -signal.SIGKILL)
+        finally:
+            sup._stop_compositor()
+
+    def test_serve_reports_compositor_exited_even_when_browser_also_exits(self):
+        sup = self._supervisor(sway_binary=Path("/usr/bin/true"))
+        sup.compositor = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(1)"], start_new_session=True)
+        sup.proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"], start_new_session=True)
+        try:
+            self.assertTrue(zen._wait_zombie(sup.compositor, 5.0))
+            self.assertTrue(zen._wait_zombie(sup.proc, 5.0))
+            self.assertEqual(sup.serve(), "compositor_exited")
+            # Neither child should have been reaped by serve() before cleanup().
+            self.assertIsNone(sup.compositor.returncode)
+            self.assertIsNone(sup.proc.returncode)
+        finally:
+            sup._stop_group(sup.proc)
+            sup._stop_group(sup.compositor)
+
+    def test_headless_flag_skips_compositor_and_passes_headless_to_zen(self):
+        seen_argv = []
+        fake_zen = self._make_script("fake-zen", "exit 0\n")
+        run_dir = self.root / "run-hl"
+        run_dir.mkdir(mode=0o700)
+        sup = zen._Supervisor({
+            "run_dir": str(run_dir), "domains": [], "source_profile": None,
+            "cap_bytes": 64 * zen.MiB, "idle_seconds": 60.0, "max_seconds": 60.0,
+            "zen_binary": str(fake_zen), "sway_binary": str(self.root / "no-such-sway"), "headless": True,
+        })
+
+        def fake_popen(cmd, **kwargs):
+            seen_argv.append((cmd, kwargs["env"]))
+            raise zen.ZenError("stop_here", "captured")
+
+        orig_cwd = os.getcwd()
+        try:
+            with mock.patch.object(zen, "state_parent", return_value=self.root), \
+                 mock.patch.object(zen, "sweep"), \
+                 mock.patch.object(zen.subprocess, "Popen", side_effect=fake_popen):
+                with self.assertRaises(zen.ZenError) as caught:
+                    sup.launch()
+            self.assertEqual(caught.exception.reason, "stop_here")
+            self.assertIsNone(sup.compositor)
+            self.assertIn("--headless", seen_argv[0][0])
+            self.assertEqual(seen_argv[0][1].get("MOZ_HEADLESS"), "1")
+            self.assertNotIn("WAYLAND_DISPLAY", seen_argv[0][1])
+        finally:
+            sup.cleanup("start_failed")
+            os.chdir(orig_cwd)
+
+    def test_sweep_kills_stray_process_holding_sway_conf(self):
+        parent = zen.state_parent(self.root)
+        dead = parent / "zen-stray-sway"
+        dead.mkdir(mode=0o700)
+        conf = dead / "sway.conf"
+        conf.write_text("xwayland disable\n")
+        (dead / "lock").touch()
+        stray = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", str(conf)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.assertEqual(zen.sweep(parent, min_age=0), 1)
+            self.assertEqual(stray.wait(timeout=5), -signal.SIGKILL)
+            self.assertFalse(dead.exists())
+        finally:
+            if stray.poll() is None:
+                stray.kill()
+                stray.wait()
 
 
 if __name__ == "__main__":

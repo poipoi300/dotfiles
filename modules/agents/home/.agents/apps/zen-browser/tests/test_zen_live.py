@@ -1,9 +1,9 @@
-"""Live tests: a real headless Zen against a local HTTPS fixture on loopback.
+"""Live tests: a real GUI Zen inside private headless Sway against a local HTTPS fixture on loopback.
 
 Every profile, cookie and vault item here is synthetic; nothing reads the user's own browser or
 vault, and the tests open no real site. Zen itself still fetches the extensions its system
-policy installs into each new profile. About 10 sessions, under a minute; skipped when Zen or
-openssl is missing.
+policy installs into each new profile. About 10 sessions, under a minute; skipped when Zen, Sway
+or openssl is missing.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from pathlib import Path
 import shutil
 import signal
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -54,6 +55,8 @@ POPUP = """<button id="open" onclick="window.open('/child', 'child', 'width=400,
 skip_reason = None
 if not os.access(zen.ZEN_BINARY, os.X_OK):
     skip_reason = "Zen is not installed"
+elif not os.access(zen.SWAY_BINARY, os.X_OK):
+    skip_reason = "Sway is not installed"
 elif shutil.which("openssl") is None:
     skip_reason = "openssl is not installed"
 
@@ -81,6 +84,9 @@ class _Fixture(BaseHTTPRequestHandler):
         page = {"/login": LOGIN_FORM, "/hostile": HOSTILE.replace("PORT", str(port)), "/blocked": BLOCKED,
                 "/popup": POPUP, "/child": '<p id="child">Child window</p>',
                 "/text": '<h1>Hello fixture</h1><p id="para">Paragraph text</p><input id="q" type="text">'
+                         '<select id="prov" onchange="document.getElementById(\'picked\').textContent=this.value">'
+                         '<option value="">Pick</option><option value="QC">Quebec</option>'
+                         '<option value="ON">Ontario</option></select><span id="picked"></span>'
                          '<a id="later" href="/child">later</a>'}.get(path)
         if page is not None:
             self._send(f"<!doctype html><title>{path}</title><body>{page}</body>".encode())
@@ -149,8 +155,8 @@ def url(path: str, host: str = "app.localhost") -> str:
     return f"https://{host}:{PORT}{path}"
 
 
-def zen_pids(profile: Path) -> list[int]:
-    needle = os.fsencode(profile)
+def matching_pids(marker: Path) -> list[int]:
+    needle = os.fsencode(marker)
     pids = []
     for entry in Path("/proc").iterdir():
         try:
@@ -159,6 +165,14 @@ def zen_pids(profile: Path) -> list[int]:
         except OSError:
             continue
     return pids
+
+
+def zen_pids(profile: Path) -> list[int]:
+    return matching_pids(profile)
+
+
+def sway_pids(state: Path) -> list[int]:
+    return matching_pids(state / "sway.conf")
 
 
 def wait_for(check, timeout=15.0, interval=0.2):
@@ -257,6 +271,20 @@ class LiveSessionTests(unittest.TestCase):
         self.assertEqual(state.stat().st_mode & 0o777, 0o700)
         self.assertEqual((state / "profile").stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.session.run_dir.stat().st_mode & 0o777, 0o700)
+        compositors = sway_pids(state)
+        self.assertEqual(len(compositors), 1)
+        for pid in compositors:
+            environ = dict(line.split("=", 1) for line in
+                           Path(f"/proc/{pid}/environ").read_bytes().decode().split("\0") if "=" in line)
+            self.assertEqual(environ["XDG_RUNTIME_DIR"], str(state / "runtime"))
+            self.assertEqual(environ["WLR_BACKENDS"], "headless")
+            for name in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "NIRI_SOCKET"):
+                self.assertNotIn(name, environ)
+            for fd in Path(f"/proc/{pid}/fd").iterdir():
+                with contextlib.suppress(OSError):
+                    target = os.readlink(fd)
+                    self.assertFalse(target.startswith("/dev/snd"), target)
+                    self.assertFalse(target.startswith(f"/run/user/{os.getuid()}"), target)
         pids = zen_pids(state / "profile")
         self.assertTrue(pids)
         for pid in pids:
@@ -265,7 +293,12 @@ class LiveSessionTests(unittest.TestCase):
             self.assertEqual(environ["XDG_RUNTIME_DIR"], str(state / "runtime"))
             self.assertEqual(environ["HOME"], str(state / "home"))
             self.assertEqual(environ["DBUS_SESSION_BUS_ADDRESS"], "disabled:")
-            for name in ("WAYLAND_DISPLAY", "DISPLAY", "SSLKEYLOGFILE", "MOZ_LOG"):
+            self.assertEqual(environ["MOZ_ENABLE_WAYLAND"], "1")
+            self.assertEqual(environ["GDK_BACKEND"], "wayland")
+            sock_name = environ.get("WAYLAND_DISPLAY", "")
+            self.assertTrue(sock_name.startswith("wayland-"), sock_name)
+            self.assertTrue(stat.S_ISSOCK((state / "runtime" / sock_name).lstat().st_mode))
+            for name in ("MOZ_HEADLESS", "DISPLAY", "SWAYSOCK", "NIRI_SOCKET", "SSLKEYLOGFILE", "MOZ_LOG"):
                 self.assertNotIn(name, environ)
             for fd in Path(f"/proc/{pid}/fd").iterdir():
                 with contextlib.suppress(OSError):
@@ -282,8 +315,16 @@ class LiveSessionTests(unittest.TestCase):
         code, reply = session.cli("text", "--selector", "#missing")
         self.assertEqual((code, reply["reason"]), (1, "not_found"))
         controls = session.ok("inputs")["controls"]
-        self.assertEqual([control["selector"] for control in controls], ["#q"])
+        self.assertEqual([control["selector"] for control in controls], ["#q", "#prov"])
         session.ok("type", "#q", "typed by agent")
+        session.ok("select", "#prov", "QC")
+        self.assertEqual(session.ok("text", "--selector", "#picked")["text"], "QC")
+        session.ok("select", "#prov", "Ontario")
+        self.assertEqual(session.ok("text", "--selector", "#picked")["text"], "ON")
+        code, reply = session.cli("select", "#prov", "NoSuch")
+        self.assertEqual((code, reply["reason"]), (1, "no_such_option"))
+        code, reply = session.cli("select", "#q", "QC")
+        self.assertEqual((code, reply["reason"]), (1, "not_a_select"))
         session.ok("click", "#later")
         self.assertTrue(session.ok("wait", "--selector", "#child", "--timeout", "10")["url"].endswith("/child"))
         session.ok("wait", "--url-prefix", url("/child"), "--timeout", "5")
@@ -392,7 +433,8 @@ class CleanupTests(unittest.TestCase):
     def assert_gone(self, session, reasons):
         self.assertIn(wait_for(session.stopped, timeout=20), reasons)
         self.assertFalse(session.state.exists())
-        self.assertEqual(wait_for(lambda: not zen_pids(session.state / "profile"), timeout=10), True)
+        self.assertEqual(wait_for(lambda: not zen_pids(session.state / "profile") and not sway_pids(session.state),
+                                  timeout=10), True)
 
     def test_stop_deletes_the_profile(self):
         session = _Session()
@@ -418,8 +460,9 @@ class CleanupTests(unittest.TestCase):
     def test_sigkill_leaves_state_for_the_next_sweep(self):
         session = _Session()
         os.kill(session.supervisor, signal.SIGKILL)
-        # Zen dies with its supervisor (parent-death signal); the state waits for a sweep.
-        self.assertTrue(wait_for(lambda: not zen_pids(session.state / "profile"), timeout=10))
+        # Zen dies via PR_SET_PDEATHSIG and Sway via the pipe-EOF guard; the state waits for a sweep.
+        self.assertTrue(wait_for(lambda: not zen_pids(session.state / "profile") and not sway_pids(session.state),
+                                 timeout=10))
         self.assertTrue(session.state.exists())
         self.assertEqual(zen.sweep(session.state.parent, min_age=0), 1)
         self.assertFalse(session.state.exists())

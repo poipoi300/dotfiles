@@ -1,6 +1,6 @@
 +++
 id = "zen-browser"
-description = "Sites where the user has an account: a private headless Zen with their own sign-in or a vault login the agent never sees, plus popups and downloads"
+description = "Sites where the user has an account: a private GUI Zen (in isolated Sway) with their own sign-in or a vault login the agent never sees, plus popups and downloads"
 requires = ["password-manager"]
 
 [triggers]
@@ -16,7 +16,7 @@ Isolation, cleanup, size caps and how cookies are copied: [REFERENCE.md](REFEREN
 
 ## Facts
 
-- `zen.py` runs one private Zen per task, headless. Use it for every site where the task needs the user's account, and for what the T3 browser panel can't do: popups (PayPal checkout) and shell scripts.
+- `zen.py` runs one private GUI Zen per task inside an isolated headless Sway compositor (never on the user's screen; pass `--headless` to skip Sway). Use it for every site where the task needs the user's account, and for what the T3 browser panel can't do: popups (PayPal checkout) and shell scripts.
 - **Getting signed in**, in this order:
   1. `start --domain <site>`, then `open` the page that needs the account. If the user is signed in to the site in Zen, so is this session.
   2. If it lands on a sign-in page, use `fill` with the site's vault item.
@@ -45,12 +45,13 @@ All commands are `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py <comma
 
 | Action | Command |
 | --- | --- |
-| Start a session, with one site's cookies | `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py start --run-dir DIR [--domain example.com ...] [--source-profile PATH] [--cap-mb N] [--idle-minutes N] [--max-minutes N]` |
+| Start a session, with one site's cookies | `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py start --run-dir DIR [--domain example.com ...] [--source-profile PATH] [--headless] [--cap-mb N] [--idle-minutes N] [--max-minutes N]` |
 | Open a page and wait for it to load | `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py open --run-dir DIR URL` |
 | Read the page's text, or one element's | `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py text --run-dir DIR [--selector CSS] [--max-chars N]` |
 | List forms, fields and buttons with selectors | `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py inputs --run-dir DIR` |
 | Click one element | `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py click --run-dir DIR CSS` |
 | Set a text field (never a secret) | `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py type --run-dir DIR CSS TEXT` |
+| Choose a `<select>` option by value or label | `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py select --run-dir DIR CSS VALUE` |
 | Wait for an element or an address | `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py wait --run-dir DIR (--selector CSS \| --url-prefix URL) [--timeout S]` |
 | List pages and popups | `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py contexts --run-dir DIR` |
 | Save a screenshot | `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py screenshot --run-dir DIR` |

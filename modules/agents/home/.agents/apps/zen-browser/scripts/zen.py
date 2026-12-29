@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Private headless Zen for agents: one throwaway browser per run, driven over WebDriver BiDi.
+"""Private Zen for agents: one throwaway GUI browser per run in a private Sway compositor, driven over WebDriver BiDi.
 
-``start`` launches Zen headless in a fresh 0700 profile with a private runtime directory, copies
-only the cookies of the domains it is given, and leaves a supervisor holding the browser's only
-BiDi session. The other commands ask that supervisor to open pages, read text, list form controls,
-click, type, wait, take screenshots and fill logins from the vault, and print one JSON object.
-Nothing printed carries field values, cookies, or query values from addresses.
+``start`` launches Zen in a fresh 0700 profile inside a private headless Sway compositor (or
+``--headless`` without Sway) with a private runtime directory, copies only the cookies of the
+domains it is given, and leaves a supervisor holding the browser's only BiDi session. The other
+commands ask that supervisor to open pages, read text, list form controls, click, type, select,
+wait, take screenshots and fill logins from the vault, and print one JSON object. Nothing printed
+carries field values, cookies, or query values from addresses.
 """
 
 from __future__ import annotations
@@ -43,6 +44,15 @@ sys.path.insert(0, str(SCRIPTS))
 import bidi
 
 ZEN_BINARY = Path("/opt/zen-browser-bin/zen-bin")
+SWAY_BINARY = Path("/usr/bin/sway")
+SWAY_RENDERERS = ("gles2", "pixman")
+SWAY_CONFIG = (
+    "xwayland disable\n"
+    "output HEADLESS-1 mode 1280x800\n"
+    "default_border none\n"
+    "default_floating_border none\n"
+)
+SWAY_TIMEOUT = 15.0
 SANDBOX = "zen-agent"
 MiB = 1024 * 1024
 CAP_MB = (16, 512, 8192)  # run directory: minimum, default, maximum
@@ -58,8 +68,8 @@ IDLE_MINUTES = (1, 30, 240)
 MAX_MINUTES = (1, 240, 1440)
 BIDI_PORT_TIMEOUT = 30.0
 BIDI_START_COMMAND_TIMEOUT = 15.0
-# Covers the slowest launch: a cookie copy with retries, the BiDi port, then two commands.
-START_TIMEOUT = 30.0 + BIDI_PORT_TIMEOUT + 2 * BIDI_START_COMMAND_TIMEOUT
+# Covers the slowest launch: a cookie copy with retries, private Sway (all renderers), the BiDi port, then two commands.
+START_TIMEOUT = 30.0 + len(SWAY_RENDERERS) * SWAY_TIMEOUT + BIDI_PORT_TIMEOUT + 2 * BIDI_START_COMMAND_TIMEOUT
 SWEEP_MIN_AGE = 60.0
 MAX_REQUEST = MiB
 MAX_REPLY = bidi.MAX_MESSAGE + MiB
@@ -84,9 +94,9 @@ _SHARED_SUFFIXES = frozenset({
 })
 _KEPT_ENVIRONMENT = ("LANG", "LANGUAGE", "TZ")
 ALSA_CONFIG = "pcm.!default {\n    type null\n}\n"
-_STOP_REASONS = frozenset({"stopped", "idle_timeout", "max_lifetime", "size_cap", "browser_exited", "signal",
-                           "crashed", "start_failed"})
-_PR_SET_PDEATHSIG, _PR_SET_DUMPABLE = 1, 4
+_STOP_REASONS = frozenset({"stopped", "idle_timeout", "max_lifetime", "size_cap", "browser_exited",
+                           "compositor_exited", "signal", "crashed", "start_failed"})
+_PR_SET_PDEATHSIG, _PR_SET_DUMPABLE, _PR_SET_NO_NEW_PRIVS = 1, 4, 38
 _INVALID_SELECTOR = "invalid_selector"
 _STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
 
@@ -296,8 +306,8 @@ def default_profile(environ: Mapping[str, str]) -> Path:
 # --- Browser launch settings ------------------------------------------------------------------
 
 
-def browser_environment(state: Path, environ: Mapping[str, str]) -> dict[str, str]:
-    """Zen's whole environment: locale from the caller, everything else private to the run."""
+def _base_environment(state: Path, environ: Mapping[str, str]) -> dict[str, str]:
+    """Private allowlisted environment shared by the compositor and browser."""
     env = {name: value for name, value in environ.items() if name in _KEPT_ENVIRONMENT or name.startswith("LC_")}
     home = state / "home"
     env.update({
@@ -309,15 +319,47 @@ def browser_environment(state: Path, environ: Mapping[str, str]) -> dict[str, st
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_STATE_HOME": str(home / ".local" / "state"),
         "TMPDIR": str(state / "tmp"),
-        "MOZ_HEADLESS": "1",
+        "DBUS_SESSION_BUS_ADDRESS": "disabled:",
+        "NO_AT_BRIDGE": "1",
+    })
+    return env
+
+
+def compositor_environment(state: Path, environ: Mapping[str, str], *, renderer: str = "gles2") -> dict[str, str]:
+    """Private headless Sway environment: never inherits the user's display or compositor sockets."""
+    if renderer not in SWAY_RENDERERS:
+        raise _invalid()
+    env = _base_environment(state, environ)
+    env.update({
+        "WLR_BACKENDS": "headless",
+        "WLR_RENDERER": renderer,
+        "WLR_LIBINPUT_NO_DEVICES": "1",
+    })
+    return env
+
+
+def browser_environment(
+    state: Path, environ: Mapping[str, str], *, wayland_display: str | None = None,
+) -> dict[str, str]:
+    """Zen's whole environment: locale from the caller, everything else private to the run."""
+    env = _base_environment(state, environ)
+    env.update({
         "MOZ_CRASHREPORTER_DISABLE": "1",
         # No sound card: ALSA's default device is a null sink, PulseAudio points nowhere.
         "ALSA_CONFIG_PATH": str(state / "alsa.conf"),
         "PULSE_SERVER": f"unix:{state}/runtime/no-audio",
-        "DBUS_SESSION_BUS_ADDRESS": "disabled:",
-        "NO_AT_BRIDGE": "1",
         "GTK_USE_PORTAL": "0",
     })
+    if wayland_display is not None:
+        if not wayland_display or "/" in wayland_display or wayland_display in (".", ".."):
+            raise _invalid()
+        env.update({
+            "WAYLAND_DISPLAY": wayland_display,
+            "MOZ_ENABLE_WAYLAND": "1",
+            "GDK_BACKEND": "wayland",
+        })
+    else:
+        env["MOZ_HEADLESS"] = "1"
     return env
 
 
@@ -430,14 +472,17 @@ def state_parent(base: Path | None = None) -> Path:
     return parent
 
 
-def _kill_strays(profile: Path) -> None:
-    """Kill this user's processes still running on ``profile`` (a supervisor killed with SIGKILL)."""
-    needle = os.fsencode(profile)
+def _kill_strays(*markers: Path) -> None:
+    """Kill this user's processes still running on any ``markers`` path (a supervisor killed with SIGKILL)."""
+    needles = [os.fsencode(marker) for marker in markers]
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
         try:
-            if entry.stat().st_uid != os.getuid() or needle not in (entry / "cmdline").read_bytes().split(b"\0"):
+            if entry.stat().st_uid != os.getuid():
+                continue
+            args = (entry / "cmdline").read_bytes().split(b"\0")
+            if not any(needle in args for needle in needles):
                 continue
             os.kill(int(entry.name), signal.SIGKILL)
         except (OSError, ValueError):
@@ -476,7 +521,7 @@ def sweep(parent: Path, *, min_age: float = SWEEP_MIN_AGE) -> int:
                 os.close(lock)
             continue  # not a lock this code made; leave the directory alone
         try:
-            _kill_strays(path / "profile")
+            _kill_strays(path / "profile", path / "sway.conf")
             shutil.rmtree(path, ignore_errors=True)
             removed += 1
         finally:
@@ -569,6 +614,25 @@ _TYPE = """(selector, text) => {
     return "typed";
 }"""
 
+_SELECT = """(selector, value) => {
+    let matches;
+    try {
+        matches = document.querySelectorAll(selector);
+    } catch {
+        return "invalid_selector";
+    }
+    if (matches.length !== 1) return "count:" + matches.length;
+    const element = matches[0];
+    if (!(element instanceof HTMLSelectElement)) return "not_a_select";
+    const option = [...element.options].find(opt => opt.value === value)
+        || [...element.options].find(opt => opt.text.trim() === value);
+    if (!option) return "no_such_option";
+    element.focus();
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(element, option.value);
+    for (const type of ["input", "change"]) element.dispatchEvent(new Event(type, {bubbles: true}));
+    return "selected";
+}"""
+
 _COUNT = """(selector) => {
     try {
         return document.querySelectorAll(selector).length;
@@ -595,10 +659,50 @@ def _child_setup(cap_bytes: int, parent: int, libc: ctypes.CDLL) -> Callable[[],
     def setup() -> None:
         resource.setrlimit(resource.RLIMIT_FSIZE, (cap_bytes, cap_bytes))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        # Strip file capabilities (e.g. sway's cap_sys_nice) so children stay unprivileged and
+        # dumpable (/proc/<pid>/{environ,fd} remain verifiable). Linux still clears PR_SET_PDEATHSIG
+        # when exec'ing a capability-bearing binary like /usr/bin/sway; _start_compositor_guard
+        # covers Sway on supervisor SIGKILL while PR_SET_PDEATHSIG covers Zen directly.
+        libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
         libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
         if os.getppid() != parent:
             os._exit(1)
     return setup
+
+
+def _exited(proc: subprocess.Popen | None) -> int | None:
+    """Return ``proc``'s exit status without reaping it (keeps its PID/PGID pinned until wait())."""
+    if proc is None:
+        return None
+    if proc.returncode is not None:
+        return proc.returncode
+    try:
+        info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return proc.poll()
+    if info is None:
+        return None
+    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+
+
+def _wait_zombie(proc: subprocess.Popen, timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for ``proc`` to exit without reaping it."""
+    if _exited(proc) is not None:
+        return True
+    try:
+        pidfd = os.pidfd_open(proc.pid)
+    except OSError:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if _exited(proc) is not None:
+                return True
+            time.sleep(0.02)
+        return _exited(proc) is not None
+    try:
+        ready, _, _ = select.select([pidfd], [], [], timeout)
+        return bool(ready) or _exited(proc) is not None
+    finally:
+        os.close(pidfd)
 
 
 def _tree_size(*roots: Path) -> int:
@@ -639,13 +743,20 @@ class _Supervisor:
         self.idle = float(config["idle_seconds"])
         self.lifetime = float(config["max_seconds"])
         self.binary = Path(str(config.get("zen_binary") or ZEN_BINARY))
+        self.sway_binary = Path(str(config.get("sway_binary") or SWAY_BINARY))
+        self.headless = bool(config.get("headless", False))
         self.state: Path | None = None
         self.lock: int | None = None
+        self.compositor: subprocess.Popen | None = None
+        self._compositor_guard: subprocess.Popen | None = None
+        self._compositor_guard_fd: int | None = None
         self.proc: subprocess.Popen | None = None
         self.session: bidi.BiDi | None = None
         self.listener: socket.socket | None = None
         self.context: str | None = None
         self.stop_reason: str | None = None
+        self._stopping = threading.Event()
+        self._watcher: threading.Thread | None = None
         self.started = time.monotonic()
         self.shots = 0
         self.cookies = 0
@@ -655,6 +766,8 @@ class _Supervisor:
     def launch(self) -> dict[str, object]:
         if not os.access(self.binary, os.X_OK):
             raise ZenError("zen_not_installed", f"Zen isn't installed at {self.binary}.")
+        if not self.headless and not os.access(self.sway_binary, os.X_OK):
+            raise ZenError("sway_not_installed", f"Sway isn't installed at {self.sway_binary}.")
         parent = state_parent()
         sweep(parent)
         self.state = Path(tempfile.mkdtemp(prefix="zen-", dir=parent))
@@ -674,10 +787,15 @@ class _Supervisor:
         write_prefs(profile, user_prefs(downloads))
         log = os.open(self.run_dir / "zen.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
+            wayland_display = None if self.headless else self._launch_compositor(log)
+            command = [str(self.binary), "--no-remote", "--profile", str(profile),
+                       "--remote-debugging-port", "0", "about:blank"]
+            if self.headless:
+                command.insert(1, "--headless")
             self.proc = subprocess.Popen(
-                [str(self.binary), "--headless", "--no-remote", "--profile", str(profile),
-                 "--remote-debugging-port", "0", "about:blank"],
-                env=browser_environment(self.state, os.environ), cwd=self.state / "home",
+                command,
+                env=browser_environment(self.state, os.environ, wayland_display=wayland_display),
+                cwd=self.state / "home",
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True,
                 preexec_fn=_child_setup(max(self.cap, MIN_FILE_LIMIT), os.getpid(), _libc()),
             )
@@ -699,18 +817,95 @@ class _Supervisor:
         self.listener.listen(4)
         self.listener.settimeout(0.5)
         _write_private(self.run_dir / "session.json", json.dumps({"state": str(self.state), "pid": os.getpid()}).encode())
-        threading.Thread(target=self._watch_size, daemon=True).start()
+        self._watcher = threading.Thread(target=self._watch_size, daemon=True)
+        self._watcher.start()
         return {
             "ok": True, "run_dir": str(self.run_dir), "context": self.context, "cookies": self.cookies,
             "downloads": str(downloads), "log": str(self.run_dir / "zen.log"), "cap_mb": self.cap // MiB,
             "idle_minutes": self.idle / 60, "max_minutes": self.lifetime / 60,
         }
 
+    def _launch_compositor(self, log: int) -> str:
+        if not os.access(self.sway_binary, os.X_OK):
+            raise ZenError("sway_not_installed", f"Sway isn't installed at {self.sway_binary}.")
+        config_path = self.state / "sway.conf"
+        _write_private(config_path, SWAY_CONFIG.encode())
+        runtime = self.state / "runtime"
+        uid = os.getuid()
+        for renderer in SWAY_RENDERERS:
+            for leftover in runtime.iterdir():
+                if leftover.name.startswith("wayland-"):
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
+            proc = subprocess.Popen(
+                [str(self.sway_binary), "-c", str(config_path)],
+                env=compositor_environment(self.state, os.environ, renderer=renderer),
+                cwd=self.state / "home",
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True,
+                preexec_fn=_child_setup(max(self.cap, MIN_FILE_LIMIT), os.getpid(), _libc()),
+            )
+            self.compositor = proc
+            self._start_compositor_guard(proc.pid)
+            deadline = time.monotonic() + SWAY_TIMEOUT
+            while time.monotonic() < deadline:
+                if _exited(proc) is not None:
+                    break
+                for entry in sorted(runtime.iterdir()):
+                    if not entry.name.startswith("wayland-") or entry.name.endswith(".lock"):
+                        continue
+                    try:
+                        info = os.lstat(entry)
+                    except OSError:
+                        continue
+                    if stat.S_ISSOCK(info.st_mode) and info.st_uid == uid:
+                        if _exited(proc) is not None:
+                            break
+                        return entry.name
+                time.sleep(0.05)
+            self._stop_compositor()
+        raise ZenError("start_failed", "Private Sway compositor didn't start. See zen.log in the run directory.")
+
+    def _start_compositor_guard(self, pgid: int) -> None:
+        # /usr/bin/sway carries file capabilities (cap_sys_nice) on Arch, so Linux clears
+        # PR_SET_PDEATHSIG on execve even under NO_NEW_PRIVS. A pipe-EOF shell guard closes
+        # that gap: if the supervisor dies by SIGKILL, the kernel closes the write end and
+        # the guard kills sway's process group at once.
+        read_fd, write_fd = os.pipe()
+        try:
+            self._compositor_guard = subprocess.Popen(
+                ["/bin/sh", "-c", f"IFS= read -r _ ; kill -KILL -{pgid} 2>/dev/null || true"],
+                stdin=read_fd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env={"PATH": "/usr/bin:/bin"}, cwd="/", start_new_session=True, close_fds=True,
+            )
+            self._compositor_guard_fd = write_fd
+        except BaseException:
+            os.close(write_fd)
+            raise
+        finally:
+            os.close(read_fd)
+
+    def _stop_compositor(self) -> None:
+        # Stop and reap the guard before reaping sway so sway's pgid remains pinned while the guard is live.
+        self._stop_group(self._compositor_guard)
+        self._compositor_guard = None
+        if self._compositor_guard_fd is not None:
+            try:
+                os.close(self._compositor_guard_fd)
+            except OSError:
+                pass
+            self._compositor_guard_fd = None
+        self._stop_group(self.compositor)
+        self.compositor = None
+
     def _bidi_port(self, profile: Path) -> int:
         deadline = time.monotonic() + BIDI_PORT_TIMEOUT
         server = profile / "WebDriverBiDiServer.json"
         while time.monotonic() < deadline:
-            if self.proc is None or self.proc.poll() is not None:
+            if self.proc is None or _exited(self.proc) is not None:
+                break
+            if self.compositor is not None and _exited(self.compositor) is not None:
                 break
             try:
                 info = json.loads(server.read_text())
@@ -726,44 +921,57 @@ class _Supervisor:
         return _tree_size(self.run_dir) > self.cap or _tree_size(self.state) > STATE_CAP
 
     def _watch_size(self) -> None:
-        while self.stop_reason is None and self.state is not None:
+        while not self._stopping.is_set() and self.state is not None:
             if self._over_cap():
                 self.stop_reason = "size_cap"
-                self._kill_browser(signal.SIGKILL)
+                self._stopping.set()
+                self._kill_group(self.proc, signal.SIGKILL)
+                self._kill_group(self.compositor, signal.SIGKILL)
                 return
-            time.sleep(SIZE_POLL)
+            self._stopping.wait(SIZE_POLL)
 
-    def _kill_browser(self, sig: int) -> None:
-        if self.proc is not None and self.proc.poll() is None:
+    @staticmethod
+    def _kill_group(proc: subprocess.Popen | None, sig: int) -> None:
+        if proc is not None and proc.returncode is None and _exited(proc) is None:
             try:
-                os.killpg(self.proc.pid, sig)
+                os.killpg(proc.pid, sig)
             except ProcessLookupError:
                 pass
 
+    @classmethod
+    def _stop_group(cls, proc: subprocess.Popen | None) -> None:
+        if proc is None or proc.returncode is not None:
+            return
+        if _exited(proc) is None:
+            cls._kill_group(proc, signal.SIGTERM)
+            if not _wait_zombie(proc, 5.0):
+                cls._kill_group(proc, signal.SIGKILL)
+                _wait_zombie(proc, 5.0)
+        # Leader is still un-reaped (zombie pins its PGID): kill any surviving children in the group first.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
     def cleanup(self, reason: str) -> None:
         signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
-        reason = self.stop_reason or reason
+        self.stop_reason = self.stop_reason or reason
+        reason = self.stop_reason
+        self._stopping.set()
+        if self._watcher is not None and threading.current_thread() is not self._watcher:
+            self._watcher.join(2.0)
         if self.listener is not None:
             self.listener.close()
         # Zen goes first: a BiDi session ends when its connection closes, and a live browser
         # without a session would take a new one from any local user.
-        if self.proc is not None:
-            self._kill_browser(signal.SIGTERM)
-            try:
-                self.proc.wait(5)
-            except subprocess.TimeoutExpired:
-                self._kill_browser(signal.SIGKILL)
-                self.proc.wait()
-            # Content processes share the group; make sure none outlive the parent.
-            try:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        self._stop_group(self.proc)
         if self.session is not None:
             try:
                 self.session.close()
             except OSError:
                 pass
+        self._stop_compositor()
         os.chdir("/")
         if self.state is not None:
             shutil.rmtree(self.state, ignore_errors=True)
@@ -781,9 +989,13 @@ class _Supervisor:
         while True:
             if self.stop_reason is not None:
                 return self.stop_reason
-            if self.proc is None or self.proc.poll() is not None:
+            comp_rc = _exited(self.compositor)
+            if comp_rc is not None:
+                return "size_cap" if self._over_cap() or comp_rc == -signal.SIGXFSZ else "compositor_exited"
+            proc_rc = _exited(self.proc)
+            if self.proc is None or proc_rc is not None:
                 # A write past the file size limit kills Zen before the watcher sees it.
-                return "size_cap" if self._over_cap() or self.proc.returncode == -signal.SIGXFSZ else "browser_exited"
+                return "size_cap" if self._over_cap() or proc_rc == -signal.SIGXFSZ else "browser_exited"
             now = time.monotonic()
             if now - last > self.idle:
                 return "idle_timeout"
@@ -951,6 +1163,21 @@ class _Supervisor:
                            "The selector must match exactly one element.")
         return {"ok": True, "context": context}
 
+    def _op_select(self, request: dict) -> dict:
+        context, _ = self._resolve(request)
+        value = request.get("value")
+        if not isinstance(value, str):
+            raise _invalid()
+        outcome = self._call(context, _SELECT, _selector(request), value)
+        if outcome == "not_a_select":
+            raise ZenError("not_a_select", "That element isn't a <select> dropdown.")
+        if outcome == "no_such_option":
+            raise ZenError("no_such_option", "No option in that <select> matches that value or label.")
+        if outcome != "selected":
+            raise ZenError("not_found" if outcome == "count:0" else "not_unique",
+                           "The selector must match exactly one element.")
+        return {"ok": True, "context": context}
+
     def _op_wait(self, request: dict) -> dict:
         context, _ = self._resolve(request)
         selector, prefix = _selector(request, required=False), request.get("url_prefix")
@@ -1010,8 +1237,8 @@ class _Supervisor:
 
     _OPS: dict[str, Callable[[_Supervisor, dict], dict]] = {
         "stop": _op_stop, "status": _op_status, "contexts": _op_contexts, "open": _op_open, "page": _op_page,
-        "text": _op_text, "inputs": _op_inputs, "click": _op_click, "type": _op_type, "wait": _op_wait,
-        "screenshot": _op_screenshot, "fill": _op_fill,
+        "text": _op_text, "inputs": _op_inputs, "click": _op_click, "type": _op_type, "select": _op_select,
+        "wait": _op_wait, "screenshot": _op_screenshot, "fill": _op_fill,
     }
 
 
@@ -1185,7 +1412,8 @@ def _daemon_command() -> list[str]:
 def start_session(
     run_dir: Path, *, domains: Iterable[str] = (), source_profile: Path | None = None, cap_mb: int = CAP_MB[1],
     idle_seconds: float = IDLE_MINUTES[1] * 60, max_seconds: float = MAX_MINUTES[1] * 60,
-    zen_binary: Path = ZEN_BINARY, environ: Mapping[str, str] = os.environ,
+    zen_binary: Path = ZEN_BINARY, sway_binary: Path = SWAY_BINARY, headless: bool = False,
+    environ: Mapping[str, str] = os.environ,
 ) -> dict:
     """Start a session's supervisor in the background and return its readiness report."""
     kept = sorted({validate_domain(domain) for domain in domains})
@@ -1195,7 +1423,7 @@ def start_session(
         source = Path(os.path.abspath(source_profile)) if source_profile else default_profile(environ)
     config = {"run_dir": str(run_dir), "domains": kept, "source_profile": str(source) if source else None,
               "cap_bytes": cap_mb * MiB, "idle_seconds": idle_seconds, "max_seconds": max_seconds,
-              "zen_binary": str(zen_binary)}
+              "zen_binary": str(zen_binary), "sway_binary": str(sway_binary), "headless": headless}
     proc = subprocess.Popen(_daemon_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, cwd="/")
     proc.stdin.write(json.dumps(config).encode())
@@ -1280,7 +1508,7 @@ def _build_parser() -> _SilentArgumentParser:
             sub.add_argument("--context", type=_context_id, help="A page's context id from `contexts` (default: the last opened).")
         return sub
 
-    start = command("start", "Start a private headless Zen in a new or empty run directory.", context=False)
+    start = command("start", "Start a private GUI Zen (in private Sway) in a new or empty run directory.", context=False)
     start.add_argument("--domain", action="append", default=[],
                        help="Copy the user's cookies for this registrable domain and its subdomains. Repeatable.")
     start.add_argument("--source-profile", help="Zen profile to copy cookies from (default: Zen's default profile).")
@@ -1290,6 +1518,8 @@ def _build_parser() -> _SilentArgumentParser:
                        help=f"Stop after this long without a command (default {IDLE_MINUTES[1]}).")
     start.add_argument("--max-minutes", type=_bounded(int, MAX_MINUTES[0], MAX_MINUTES[2]), default=MAX_MINUTES[1],
                        help=f"Stop after this long in all (default {MAX_MINUTES[1]}).")
+    start.add_argument("--headless", action="store_true",
+                       help="Run Zen with --headless instead of a private Sway compositor.")
     command("stop", "Stop the session and delete its profile.", context=False)
     command("status", "Report the session's age and size.", context=False)
     command("contexts", "List open pages, popups included, with their context ids.", context=False)
@@ -1304,6 +1534,9 @@ def _build_parser() -> _SilentArgumentParser:
     typing = command("type", "Set a text field's value. Not for secrets: use fill for logins.")
     typing.add_argument("selector")
     typing.add_argument("text")
+    selecting = command("select", "Choose an option in a <select> dropdown by value or label.")
+    selecting.add_argument("selector")
+    selecting.add_argument("value")
     waiting = command("wait", "Wait until an element exists or the address starts with a prefix.")
     target = waiting.add_mutually_exclusive_group(required=True)
     target.add_argument("--selector")
@@ -1329,14 +1562,15 @@ def _run(args: argparse.Namespace) -> dict:
     run_dir = Path(args.run_dir)
     if args.command == "start":
         return start_session(run_dir, domains=args.domain, source_profile=args.source_profile, cap_mb=args.cap_mb,
-                             idle_seconds=args.idle_minutes * 60, max_seconds=args.max_minutes * 60)
+                             idle_seconds=args.idle_minutes * 60, max_seconds=args.max_minutes * 60,
+                             headless=args.headless)
     if args.command == "fill":
         return fill(run_dir, args.item, (args.form, args.user_selector, args.password_selector, args.submit),
                     context=args.context)
     if args.command == "open" and not allowed_navigation(args.url):
         raise ZenError("url_not_allowed", "Only http, https and about:blank addresses can be opened.")
     payload: dict[str, object] = {"op": args.command}
-    for name in ("context", "url", "selector", "text", "url_prefix", "timeout", "max_chars"):
+    for name in ("context", "url", "selector", "text", "value", "url_prefix", "timeout", "max_chars"):
         if getattr(args, name, None) is not None:
             payload[name] = getattr(args, name)
     timeout = (args.timeout + 30) if args.command == "wait" else 90.0
