@@ -128,15 +128,92 @@ class CookieCopyTests(unittest.TestCase):
             copy.close()
 
     def test_cookies_of_the_last_used_container_work_outside_containers(self):
-        rows = self._copy_containers(
-            [("", "sid", "stale", "example.test", 10),
-             ("", "extra", "stale-only", "example.test", 11),
-             ("^userContextId=1", "sid", "current", "example.test", 30),
-             ("^userContextId=1&partitionKey=%28https%2Cexample.test%29", "part", "p", "example.test", 20),
-             ("^userContextId=2", "sid", "other-account", "example.test", 25),
-             ("", "sid", "plain", "other.test", 5)], ["example.test", "other.test"])
+        ambiguous: dict[str, list[str]] = {}
+        source, dest = self.root / "source.sqlite", self.root / "cookies.sqlite"
+        db = _cookie_db(source, {})
+        db.executemany("INSERT INTO moz_cookies (originAttributes, name, value, host, path, lastAccessed) "
+                       "VALUES (?, ?, ?, ?, '/', ?)",
+                       [("", "sid", "stale", "example.test", 10),
+                        ("", "extra", "stale-only", "example.test", 11),
+                        ("^userContextId=1", "sid", "current", "example.test", 30),
+                        ("^userContextId=1&partitionKey=%28https%2Cexample.test%29", "part", "p", "example.test", 20),
+                        ("^userContextId=2", "sid", "other-account", "example.test", 25),
+                        ("", "sid", "plain", "other.test", 5)])
+        db.commit()
+        db.close()
+        zen.copy_cookies(source, dest, ["example.test", "other.test"], ambiguous=ambiguous)
+        copy = sqlite3.connect(dest)
+        try:
+            rows = copy.execute("SELECT host, name, value, originAttributes FROM moz_cookies ORDER BY host, name").fetchall()
+        finally:
+            copy.close()
         self.assertEqual(rows, [("example.test", "part", "p", "^partitionKey=%28https%2Cexample.test%29"),
                                 ("example.test", "sid", "current", ""), ("other.test", "sid", "plain", "")])
+        self.assertEqual(ambiguous, {"example.test": ["default", "1", "2"]})
+        # Container IDs sort numerically ("2" before "10"), and empty --container is rejected.
+        source_num, dest_num = self.root / "source-num.sqlite", self.root / "cookies-num.sqlite"
+        db_num = _cookie_db(source_num, {})
+        db_num.executemany("INSERT INTO moz_cookies (originAttributes, name, value, host, path, lastAccessed) "
+                           "VALUES (?, ?, ?, ?, '/', ?)",
+                           [("^userContextId=10", "sid", "ten", "example.test", 10),
+                            ("^userContextId=2", "sid", "two", "example.test", 20),
+                            ("", "sid", "def", "example.test", 5)])
+        db_num.commit()
+        db_num.close()
+        amb_num: dict[str, list[str]] = {}
+        zen.copy_cookies(source_num, dest_num, ["example.test"], ambiguous=amb_num)
+        self.assertEqual(amb_num, {"example.test": ["default", "2", "10"]})
+        for bad_container in ("", "   ", "0", "abc"):
+            with self.subTest(container=bad_container), self.assertRaises(zen.ZenError) as caught:
+                zen._normalize_container(bad_container)
+            self.assertEqual(caught.exception.reason, "invalid_arguments")
+        # Pinning --container chooses that exact container and reports no ambiguity.
+        pinned_dest = self.root / "cookies-pinned.sqlite"
+        pinned_ambiguous: dict[str, list[str]] = {}
+        zen.copy_cookies(source, pinned_dest, ["example.test"], container="2", ambiguous=pinned_ambiguous)
+        copy2 = sqlite3.connect(pinned_dest)
+        try:
+            rows2 = copy2.execute("SELECT value FROM moz_cookies").fetchall()
+        finally:
+            copy2.close()
+        self.assertEqual(rows2, [("other-account",)])
+        self.assertEqual(pinned_ambiguous, {})
+        # Pinning --container default round-trips cleanly through _Supervisor -> copy_cookies().
+        sup_default = zen._Supervisor({
+            "run_dir": str(self.root / "r-def"), "domains": ["example.test"], "source_profile": None,
+            "cap_bytes": 64 * zen.MiB, "idle_seconds": 60.0, "max_seconds": 60.0,
+            "container": zen._normalize_container("default"),
+        })
+        def_dest = self.root / "cookies-default.sqlite"
+        zen.copy_cookies(source, def_dest, ["example.test"], container=sup_default.container)
+        copy_def = sqlite3.connect(def_dest)
+        try:
+            rows_def = sorted(v for (v,) in copy_def.execute("SELECT value FROM moz_cookies"))
+        finally:
+            copy_def.close()
+        self.assertEqual(rows_def, ["stale", "stale-only"])
+
+    def test_excluded_vault_hosts_are_never_copied_even_under_parent_domain(self):
+        source = self.root / "vault-source.sqlite"
+        _cookie_db(source, {
+            "shop.example.test": "keep-shop",
+            "vault.example.test": "drop-vault",
+            ".vault.example.test": "drop-dot-vault",
+            "sub.vault.example.test": "drop-sub-vault",
+            "vault.bitwarden.com": "drop-bw",
+            "my-vaultwarden.example.test": "drop-vw-name",
+        }).close()
+        dest = self.root / "vault-copy.sqlite"
+        count = zen.copy_cookies(source, dest, ["example.test"], excluded_hosts=["vault.example.test", "bitwarden.com"])
+        self.assertEqual(count, 1)
+        written = dest.read_bytes()
+        self.assertIn(b"keep-shop", written)
+        for dropped in (b"drop-vault", b"drop-dot-vault", b"drop-sub-vault", b"drop-bw", b"drop-vw-name"):
+            self.assertNotIn(dropped, written)
+        # IDNA/punycode, trailing dots, and alternate IPv4 spellings match vault hosts too.
+        self.assertTrue(zen._is_excluded_cookie_host("vault.xn--bcher-kva.example", ["vault.bücher.example"]))
+        self.assertTrue(zen._is_excluded_cookie_host("vault.bücher.example.", ["vault.bücher.example"]))
+        self.assertTrue(zen._is_excluded_cookie_host("0x7f.0.0.1", ["127.0.0.1"]))
 
     def test_overlapping_domains_do_not_mix_containers(self):
         data = [("^userContextId=1", "a", "one", "example.test", 50),
@@ -324,7 +401,7 @@ class LaunchSettingsTests(unittest.TestCase):
             "remote.active-protocols": 1, "browser.download.dir": str(downloads), "browser.download.folderList": 2,
             "browser.download.useDownloadDir": True, "signon.rememberSignons": False,
             "browser.formfill.enable": False, "browser.sessionstore.privacy_level": 2,
-            "browser.cache.disk.enable": False, "media.autoplay.default": 5, "media.cubeb.backend": "alsa",
+            "places.history.enabled": False, "browser.cache.disk.enable": False, "media.autoplay.default": 5, "media.cubeb.backend": "alsa",
             "pdfjs.disabled": True, "permissions.default.camera": 2, "permissions.default.microphone": 2,
             "permissions.default.geo": 2, "permissions.default.desktop-notification": 2,
             "browser.crashReports.unsubmittedCheck.autoSubmit2": False,
@@ -347,6 +424,13 @@ class UrlTests(unittest.TestCase):
             "https://user:pw@x.test:8443/a/b?code=abc&state=xyz#access_token=t": "https://x.test:8443/a/b?code=&state=",
             "https://x.test/cb?token": "https://x.test/cb?token=",
             "https://x.test/": "https://x.test/",
+            "https://x.test/items/42/download-direct/99/a8F3k2P9xQ1mZ7vL0nR4tW6y?order=1":
+                "https://x.test/items/42/download-direct/99/<redacted>?order=",
+            "https://x.test/reset/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123def456":
+                "https://x.test/reset/<redacted>",
+            "https://x.test/en/mens-classic-boxer-brief-solid-black-123456":
+                "https://x.test/en/mens-classic-boxer-brief-solid-black-123456",
+            "https://x.test/dp/B07XJ8C8F5": "https://x.test/dp/B07XJ8C8F5",
             "about:blank": "about:blank",
             "http://127.0.0.1:8080/p": "http://127.0.0.1:8080/p",
             "data:text/html,secret": "data:",
@@ -605,6 +689,13 @@ class CliTests(unittest.TestCase):
         with mock.patch.object(zen.subprocess, "Popen") as launched:
             code, report = self.run_cli("start", "--run-dir", str(self.root / "r"), "--domain", "co.uk")
             self.assertEqual((code, report["reason"]), (1, "invalid_domain"))
+            code, report = self.run_cli("start", "--run-dir", str(self.root / "r"), "--domain", "vault.bitwarden.com")
+            self.assertEqual((code, report["reason"]), (1, "excluded_domain"))
+            repo = self.root / "repo"
+            (repo / ".git").mkdir(parents=True)
+            code, report = self.run_cli("start", "--run-dir", str(repo / "scratch"))
+            self.assertEqual((code, report["reason"]), (1, "run_dir_in_repo"))
+            self.assertFalse((repo / "scratch").exists())
             busy = self.root / "busy"
             busy.mkdir()
             (busy / "file").touch()
@@ -779,6 +870,50 @@ exit 1
         finally:
             sup.cleanup("start_failed")
             os.chdir(orig_cwd)
+
+    def test_bwrap_masks_system_policies_when_present(self):
+        fake_zen = self._make_script("fake-zen", "exit 0\n")
+        fake_bwrap = self._make_script("fake-bwrap", "exit 0\n")
+        policies = self.root / "policies"
+        policies.mkdir()
+        sup = self._supervisor(sway_binary=Path("/usr/bin/true"), zen_binary=fake_zen, headless=True)
+        sup.bwrap_binary = fake_bwrap
+        with mock.patch.object(zen, "ZEN_POLICIES_DIR", policies):
+            cmd = sup._browser_command(self.root / "prof")
+        self.assertEqual(cmd[:7], [str(fake_bwrap), "--die-with-parent", "--dev-bind", "/", "/", "--tmpfs", str(policies)])
+        self.assertEqual(cmd[7:10], ["--", str(fake_zen), "--headless"])
+
+    def test_cleanup_verifies_profile_deletion_and_prunes_artifacts_on_clean_stop(self):
+        sup = self._supervisor(sway_binary=Path("/usr/bin/true"))
+        (sup.run_dir / "zen.log").write_text("diagnostic output\n")
+        (sup.run_dir / "screenshots").mkdir()
+        (sup.run_dir / "screenshots" / "shot-001.png").write_bytes(b"png")
+        (sup.run_dir / "downloads").mkdir()
+        (sup.run_dir / "downloads" / "invoice.pdf").write_bytes(b"pdf")
+        orig_cwd = os.getcwd()
+        try:
+            sup.cleanup("stopped")
+        finally:
+            os.chdir(orig_cwd)
+        info = json.loads((sup.run_dir / "session.json").read_text())
+        self.assertEqual(info, {"stopped": "stopped", "profile_deleted": True})
+        self.assertFalse((sup.run_dir / "zen.log").exists())
+        self.assertFalse((sup.run_dir / "screenshots").exists())
+        self.assertTrue((sup.run_dir / "downloads" / "invoice.pdf").exists())
+
+        # If rmtree fails, profile_deleted honestly reports False.
+        sup2 = self._supervisor(sway_binary=Path("/usr/bin/true"))
+        sup2.keep_artifacts = True
+        (sup2.run_dir / "zen.log").write_text("kept\n")
+        orig_cwd = os.getcwd()
+        try:
+            with mock.patch.object(zen.shutil, "rmtree"):
+                sup2.cleanup("stopped")
+        finally:
+            os.chdir(orig_cwd)
+        info2 = json.loads((sup2.run_dir / "session.json").read_text())
+        self.assertEqual(info2, {"stopped": "stopped", "profile_deleted": False})
+        self.assertTrue((sup2.run_dir / "zen.log").exists())
 
     def test_sweep_kills_stray_process_holding_sway_conf(self):
         parent = zen.state_parent(self.root)

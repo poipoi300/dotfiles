@@ -16,6 +16,7 @@ import base64
 import binascii
 from collections.abc import Callable, Iterable, Mapping
 import configparser
+import contextlib
 import ctypes
 import fcntl
 import json
@@ -45,6 +46,8 @@ import bidi
 
 ZEN_BINARY = Path("/opt/zen-browser-bin/zen-bin")
 SWAY_BINARY = Path("/usr/bin/sway")
+BWRAP_BINARY = Path("/usr/bin/bwrap")
+ZEN_POLICIES_DIR = Path("/etc/zen/policies")
 SWAY_RENDERERS = ("gles2", "pixman")
 SWAY_CONFIG = (
     "xwayland disable\n"
@@ -56,15 +59,13 @@ SWAY_TIMEOUT = 15.0
 SANDBOX = "zen-agent"
 MiB = 1024 * 1024
 CAP_MB = (16, 512, 8192)  # run directory: minimum, default, maximum
-# The browser's own state: Zen's system policy installs the user's extensions into every new
-# profile, about 150 MB, and sites can store more.
+# The browser's own state (startup cache, profile DBs, and any unmasked extensions when bwrap isn't available).
 STATE_CAP = 1024 * 1024 * 1024
-# Per-file limit on Zen's writes (RLIMIT_FSIZE): the cap, but at least what Zen writes into a new
-# profile (its startup cache and the policy's extensions reach about 30 MB per file). A download
-# that outruns the size watcher's polling stops here.
+# Per-file limit on Zen's writes (RLIMIT_FSIZE): the cap, or 64 MiB for Zen's own startup cache.
+# A download that outruns the size watcher's polling stops here.
 MIN_FILE_LIMIT = 64 * 1024 * 1024
 SIZE_POLL = 0.2
-IDLE_MINUTES = (1, 30, 240)
+IDLE_MINUTES = (1, 15, 240)
 MAX_MINUTES = (1, 240, 1440)
 BIDI_PORT_TIMEOUT = 30.0
 BIDI_START_COMMAND_TIMEOUT = 15.0
@@ -173,19 +174,59 @@ def _snapshot(source: Path, scratch: Path) -> bool:
     return stamps() == before
 
 
-def _one_container(rows: list[tuple], columns: list[str], domains: list[str]) -> list[tuple]:
-    """For each domain, keep the container it was last used in, as if it were no container.
+def _normalize_container(value: object) -> str | None:
+    """Normalize a requested container selector to 'default', 'userContextId=N', or None (auto)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise _invalid()
+    trimmed = value.strip()
+    if not trimmed:
+        raise _invalid()
+    if trimmed == "default":
+        return "default"
+    if trimmed.startswith("userContextId="):
+        trimmed = trimmed.removeprefix("userContextId=")
+    if re.fullmatch(r"[1-9][0-9]{0,8}", trimmed):
+        return f"userContextId={trimmed}"
+    raise _invalid()
 
-    A new profile opens pages outside any container, where cookies saved in one are not sent.
+
+def _excluded_vault_hosts(environ: Mapping[str, str]) -> frozenset[str]:
+    vw = _vault()
+    try:
+        return vw.vault_hosts(environ)
+    except vw.VaultError:
+        raise ZenError("excluded_domain", "Couldn't verify the password vault host exclusion.") from None
+
+
+def _check_not_vault_domain(domain: str, environ: Mapping[str, str]) -> None:
+    vw = _vault()
+    try:
+        excluded = vw.is_vault_host(domain, environ)
+    except vw.VaultError:
+        raise ZenError("excluded_domain", "Couldn't verify the password vault host exclusion.") from None
+    if excluded:
+        raise ZenError("excluded_domain", "Cookies for the password vault can't be copied.")
+
+
+def _one_container(
+    rows: list[tuple], columns: list[str], domains: list[str], *,
+    container: str | None = None, ambiguous: dict[str, list[str]] | None = None,
+) -> list[tuple]:
+    """For each domain, keep one container's cookies as if they were outside containers.
+
+    When ``container`` is None, picks the container last used for each domain and records any
+    domain with direct cookies in multiple containers into ``ambiguous`` (opaque ids only).
     Containers are never mixed: they can hold different accounts on the same site.
     """
     host, origin, used = (columns.index(name) for name in ("host", "originAttributes", "lastAccessed"))
 
     def split(row: tuple) -> tuple[str, str]:
         parts = [part for part in str(row[origin] or "").removeprefix("^").split("&") if part]
-        container = next((part for part in parts if part.startswith("userContextId=")), "")
-        rest = "&".join(part for part in parts if part != container)
-        return container, f"^{rest}" if rest else ""
+        cid = next((part for part in parts if part.startswith("userContextId=")), "")
+        rest = "&".join(part for part in parts if part != cid)
+        return cid, f"^{rest}" if rest else ""
 
     kept: dict[int, tuple] = {}
     # A domain under another requested one follows it, so overlapping requests can't mix containers.
@@ -198,23 +239,45 @@ def _one_container(rows: list[tuple], columns: list[str], domains: list[str]) ->
         # Partitioned cookies are often set by embeds on other sites, so they say little about the
         # sign-in. A tie goes to the pages outside any container ("" sorts first).
         direct = [match for match in matches if "partitionKey=" not in match[3]] or matches
-        latest = min(direct, key=lambda match: (-(match[1][used] or 0), match[2]))[2]
-        for index, row, container, rest in matches:
-            if container == latest:
+        if container is not None:
+            chosen = "" if container == "default" else container
+        else:
+            def container_key(cid: str) -> tuple[int, int, str]:
+                if not cid:
+                    return (0, 0, "")
+                suffix = cid.removeprefix("userContextId=")
+                return (1, int(suffix), cid) if suffix.isdigit() else (2, 0, cid)
+
+            distinct = sorted({match[2] for match in direct}, key=container_key)
+            if len(distinct) > 1 and ambiguous is not None:
+                ambiguous[domain] = [cid.removeprefix("userContextId=") if cid else "default" for cid in distinct]
+            chosen = min(direct, key=lambda match: (-(match[1][used] or 0), match[2]))[2]
+        for index, row, cid, rest in matches:
+            if cid == chosen:
                 kept[index] = (*row[:origin], rest, *row[origin + 1:])
     return [kept[index] for index in sorted(kept)]
 
 
-def copy_cookies(source: Path, dest: Path, domains: list[str]) -> int:
+def _is_excluded_cookie_host(host: object, excluded_hosts: Iterable[str]) -> bool:
+    return _vault().matches_vault_host(host, excluded_hosts)
+
+
+def copy_cookies(
+    source: Path, dest: Path, domains: list[str], *,
+    excluded_hosts: Iterable[str] = (), container: str | None = None,
+    ambiguous: dict[str, list[str]] | None = None,
+) -> int:
     """Copy the cookies of ``domains`` from a profile's cookies.sqlite into a new database.
 
     A running Zen keeps its cookie database in exclusive locking mode, so no SQLite reader can
     open it. The database and its journals are therefore copied into a private directory beside
     ``dest`` (retried if they change during the copy), checked, read into memory with SQLite's
     backup API, and deleted. Only the kept rows are written to ``dest``: no other cookie reaches
-    it, not even in free pages or a journal.
+    it, not even in free pages or a journal. Vault hosts in ``excluded_hosts`` are always dropped.
     """
     unreadable = ZenError("cookies_unreadable", "Couldn't read the source profile's cookies.")
+    chosen_container = _normalize_container(container)
+    excluded = tuple(excluded_hosts)
     source = Path(os.path.abspath(source))
     scratch = Path(tempfile.mkdtemp(prefix="cookie-source-", dir=dest.parent))
     memory = sqlite3.connect(":memory:")
@@ -247,8 +310,11 @@ def copy_cookies(source: Path, dest: Path, domains: list[str]) -> int:
                 raise unreadable
             version = int(memory.execute("PRAGMA user_version").fetchone()[0])
             host = columns.index("host")
-            rows = [row for row in memory.execute("SELECT * FROM moz_cookies") if host_in_domains(row[host], domains)]
-            rows = _one_container(rows, columns, domains)
+            rows = [
+                row for row in memory.execute("SELECT * FROM moz_cookies")
+                if host_in_domains(row[host], domains) and not _is_excluded_cookie_host(row[host], excluded)
+            ]
+            rows = _one_container(rows, columns, domains, container=chosen_container, ambiguous=ambiguous)
         except sqlite3.Error:
             raise unreadable from None
     finally:
@@ -394,6 +460,7 @@ def user_prefs(downloads: Path) -> dict[str, object]:
         "extensions.formautofill.creditCards.enabled": False,
         "browser.sessionstore.privacy_level": 2,
         "browser.sessionstore.resume_from_crash": False,
+        "places.history.enabled": False,
         "browser.cache.disk.enable": False,
         "browser.download.dir": str(downloads),
         "browser.download.folderList": 2,
@@ -425,7 +492,7 @@ def write_prefs(profile: Path, prefs: Mapping[str, object]) -> None:
 
 
 def redact_url(url: object) -> str:
-    """An address safe to print: no credentials, query values or fragment. Paths are kept."""
+    """An address safe to print: no credentials, query values, fragments, or token-like path segments."""
     if not isinstance(url, str) or not url:
         return ""
     try:
@@ -440,7 +507,7 @@ def redact_url(url: object) -> str:
     host = parts.hostname or ""
     netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port is not None else "")
     query = "&".join(f"{quote(key, safe='')}=" for key, _ in parse_qsl(parts.query, keep_blank_values=True))
-    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+    return urlunsplit((parts.scheme, netloc, _vault().redact_url_path(parts.path), query, ""))
 
 
 def allowed_navigation(url: object) -> bool:
@@ -738,12 +805,15 @@ class _Supervisor:
     def __init__(self, config: Mapping[str, object]) -> None:
         self.run_dir = Path(str(config["run_dir"]))
         self.domains = [validate_domain(domain) for domain in config["domains"]]
+        self.excluded_hosts = tuple(str(h).lower() for h in (config.get("excluded_hosts") or ()))
+        self.container = _normalize_container(config.get("container"))
         self.source = Path(str(config["source_profile"])) if config.get("source_profile") else None
         self.cap = int(config["cap_bytes"])
         self.idle = float(config["idle_seconds"])
         self.lifetime = float(config["max_seconds"])
         self.binary = Path(str(config.get("zen_binary") or ZEN_BINARY))
         self.sway_binary = Path(str(config.get("sway_binary") or SWAY_BINARY))
+        self.bwrap_binary = Path(str(config.get("bwrap_binary") or BWRAP_BINARY))
         self.headless = bool(config.get("headless", False))
         self.state: Path | None = None
         self.lock: int | None = None
@@ -755,19 +825,41 @@ class _Supervisor:
         self.listener: socket.socket | None = None
         self.context: str | None = None
         self.stop_reason: str | None = None
+        self.keep_artifacts = False
         self._stopping = threading.Event()
         self._watcher: threading.Thread | None = None
         self.started = time.monotonic()
         self.shots = 0
         self.cookies = 0
+        self.ambiguous_containers: dict[str, list[str]] = {}
 
     # Setup and teardown ---------------------------------------------------------------------
+
+    def _policies_masked(self) -> bool:
+        return ZEN_POLICIES_DIR.is_dir() and os.access(self.bwrap_binary, os.X_OK)
+
+    def _browser_command(self, profile: Path) -> list[str]:
+        command = [str(self.binary), "--no-remote", "--profile", str(profile),
+                   "--remote-debugging-port", "0", "about:blank"]
+        if self.headless:
+            command.insert(1, "--headless")
+        if self._policies_masked():
+            # Mask /etc/zen/policies so system-policy extensions (Violentmonkey, yt-dlp, etc.)
+            # are never downloaded into throwaway agent profiles.
+            return [str(self.bwrap_binary), "--die-with-parent", "--dev-bind", "/", "/",
+                    "--tmpfs", str(ZEN_POLICIES_DIR), "--", *command]
+        return command
 
     def launch(self) -> dict[str, object]:
         if not os.access(self.binary, os.X_OK):
             raise ZenError("zen_not_installed", f"Zen isn't installed at {self.binary}.")
         if not self.headless and not os.access(self.sway_binary, os.X_OK):
             raise ZenError("sway_not_installed", f"Sway isn't installed at {self.sway_binary}.")
+        excluded_hosts: set[str] = set(self.excluded_hosts)
+        if self.domains:
+            for domain in self.domains:
+                _check_not_vault_domain(domain, os.environ)
+            excluded_hosts |= _excluded_vault_hosts(os.environ)
         parent = state_parent()
         sweep(parent)
         self.state = Path(tempfile.mkdtemp(prefix="zen-", dir=parent))
@@ -783,15 +875,15 @@ class _Supervisor:
         if self.domains:
             if self.source is None:
                 raise ZenError("no_profile", "No source profile to copy cookies from.")
-            self.cookies = copy_cookies(self.source / "cookies.sqlite", profile / "cookies.sqlite", self.domains)
+            self.cookies = copy_cookies(
+                self.source / "cookies.sqlite", profile / "cookies.sqlite", self.domains,
+                excluded_hosts=excluded_hosts, container=self.container, ambiguous=self.ambiguous_containers,
+            )
         write_prefs(profile, user_prefs(downloads))
         log = os.open(self.run_dir / "zen.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
             wayland_display = None if self.headless else self._launch_compositor(log)
-            command = [str(self.binary), "--no-remote", "--profile", str(profile),
-                       "--remote-debugging-port", "0", "about:blank"]
-            if self.headless:
-                command.insert(1, "--headless")
+            command = self._browser_command(profile)
             self.proc = subprocess.Popen(
                 command,
                 env=browser_environment(self.state, os.environ, wayland_display=wayland_display),
@@ -819,11 +911,15 @@ class _Supervisor:
         _write_private(self.run_dir / "session.json", json.dumps({"state": str(self.state), "pid": os.getpid()}).encode())
         self._watcher = threading.Thread(target=self._watch_size, daemon=True)
         self._watcher.start()
-        return {
+        report: dict[str, object] = {
             "ok": True, "run_dir": str(self.run_dir), "context": self.context, "cookies": self.cookies,
             "downloads": str(downloads), "log": str(self.run_dir / "zen.log"), "cap_mb": self.cap // MiB,
             "idle_minutes": self.idle / 60, "max_minutes": self.lifetime / 60,
+            "policies_masked": self._policies_masked(),
         }
+        if self.ambiguous_containers:
+            report["ambiguous_containers"] = self.ambiguous_containers
+        return report
 
     def _launch_compositor(self, log: int) -> str:
         if not os.access(self.sway_binary, os.X_OK):
@@ -973,12 +1069,21 @@ class _Supervisor:
                 pass
         self._stop_compositor()
         os.chdir("/")
+        profile_deleted = True
         if self.state is not None:
             shutil.rmtree(self.state, ignore_errors=True)
+            profile_deleted = not self.state.exists()
         if self.lock is not None:
             os.close(self.lock)
+        if reason == "stopped" and not self.keep_artifacts:
+            with contextlib.suppress(OSError):
+                (self.run_dir / "zen.log").unlink(missing_ok=True)
+            shutil.rmtree(self.run_dir / "screenshots", ignore_errors=True)
         try:
-            _write_private(self.run_dir / "session.json", json.dumps({"stopped": reason}).encode())
+            _write_private(
+                self.run_dir / "session.json",
+                json.dumps({"stopped": reason, "profile_deleted": profile_deleted}).encode(),
+            )
         except OSError:
             pass
 
@@ -1052,7 +1157,7 @@ class _Supervisor:
         return [node for node in tree.get("contexts", []) if isinstance(node, dict) and isinstance(node.get("context"), str)]
 
     def _resolve(self, request: Mapping[str, object]) -> tuple[str, str]:
-        """The request's top-level context (default: the last one opened) and its full address."""
+        """The request's top-level context (default: the context last targeted by `open`) and its full address."""
         requested = request.get("context")
         tops = self._top_level()
         urls = {node["context"]: node.get("url") if isinstance(node.get("url"), str) else "" for node in tops}
@@ -1082,6 +1187,7 @@ class _Supervisor:
     # Operations: each takes the decoded request and returns the reply ------------------------
 
     def _op_stop(self, request: dict) -> dict:
+        self.keep_artifacts = request.get("keep_artifacts") is True
         return {"ok": True, "stopped": True}
 
     def _op_status(self, request: dict) -> dict:
@@ -1387,8 +1493,23 @@ def request(run_dir: Path, payload: Mapping[str, object], *, timeout: float = 90
     return reply
 
 
+def _inside_git_repo(path: Path) -> bool:
+    if (path / ".git").exists():
+        return True
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        real = probe.resolve(strict=True)
+    except OSError:
+        raise ZenError("run_dir_unusable", "The run directory's parent must exist and be writable.") from None
+    return any((ancestor / ".git").exists() for ancestor in (real, *real.parents))
+
+
 def _prepare_run_dir(path: Path) -> Path:
     path = Path(os.path.abspath(path))
+    if _inside_git_repo(path):
+        raise ZenError("run_dir_in_repo", "The run directory must be outside any git repository.")
     try:
         os.mkdir(path, 0o700)
         return path
@@ -1412,18 +1533,27 @@ def _daemon_command() -> list[str]:
 def start_session(
     run_dir: Path, *, domains: Iterable[str] = (), source_profile: Path | None = None, cap_mb: int = CAP_MB[1],
     idle_seconds: float = IDLE_MINUTES[1] * 60, max_seconds: float = MAX_MINUTES[1] * 60,
-    zen_binary: Path = ZEN_BINARY, sway_binary: Path = SWAY_BINARY, headless: bool = False,
+    zen_binary: Path = ZEN_BINARY, sway_binary: Path = SWAY_BINARY, bwrap_binary: Path = BWRAP_BINARY,
+    headless: bool = False, container: str | None = None,
     environ: Mapping[str, str] = os.environ,
 ) -> dict:
     """Start a session's supervisor in the background and return its readiness report."""
     kept = sorted({validate_domain(domain) for domain in domains})
+    chosen_container = _normalize_container(container)
+    excluded_hosts: list[str] = []
+    if kept:
+        for domain in kept:
+            _check_not_vault_domain(domain, environ)
+        excluded_hosts = sorted(_excluded_vault_hosts(environ))
     run_dir = _prepare_run_dir(run_dir)
     source = None
     if kept:
         source = Path(os.path.abspath(source_profile)) if source_profile else default_profile(environ)
-    config = {"run_dir": str(run_dir), "domains": kept, "source_profile": str(source) if source else None,
+    config = {"run_dir": str(run_dir), "domains": kept, "excluded_hosts": excluded_hosts,
+              "container": chosen_container, "source_profile": str(source) if source else None,
               "cap_bytes": cap_mb * MiB, "idle_seconds": idle_seconds, "max_seconds": max_seconds,
-              "zen_binary": str(zen_binary), "sway_binary": str(sway_binary), "headless": headless}
+              "zen_binary": str(zen_binary), "sway_binary": str(sway_binary), "bwrap_binary": str(bwrap_binary),
+              "headless": headless}
     proc = subprocess.Popen(_daemon_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, cwd="/")
     proc.stdin.write(json.dumps(config).encode())
@@ -1514,6 +1644,7 @@ def _build_parser() -> _SilentArgumentParser:
     start.add_argument("--domain", action="append", default=[],
                        help="Copy the user's cookies for this registrable domain and its subdomains. Repeatable.")
     start.add_argument("--source-profile", help="Zen profile to copy cookies from (default: Zen's default profile).")
+    start.add_argument("--container", help="Pin cookie copy to one Zen container: 'default' or a container id.")
     start.add_argument("--cap-mb", type=_bounded(int, CAP_MB[0], CAP_MB[2]), default=CAP_MB[1],
                        help=f"Stop the session once the run directory passes this size (default {CAP_MB[1]}).")
     start.add_argument("--idle-minutes", type=_bounded(int, IDLE_MINUTES[0], IDLE_MINUTES[2]), default=IDLE_MINUTES[1],
@@ -1522,7 +1653,9 @@ def _build_parser() -> _SilentArgumentParser:
                        help=f"Stop after this long in all (default {MAX_MINUTES[1]}).")
     start.add_argument("--headless", action="store_true",
                        help="Run Zen with --headless instead of a private Sway compositor.")
-    command("stop", "Stop the session and delete its profile.", context=False)
+    stopping = command("stop", "Stop the session, delete its profile, and prune logs and screenshots.", context=False)
+    stopping.add_argument("--keep-artifacts", action="store_true",
+                          help="Keep zen.log and screenshots/ after stopping.")
     command("status", "Report the session's age and size.", context=False)
     command("contexts", "List open pages, popups included, with their context ids.", context=False)
     opening = command("open", "Open an http(s) address (or about:blank) and wait for it to load.")
@@ -1565,7 +1698,7 @@ def _run(args: argparse.Namespace) -> dict:
     if args.command == "start":
         return start_session(run_dir, domains=args.domain, source_profile=args.source_profile, cap_mb=args.cap_mb,
                              idle_seconds=args.idle_minutes * 60, max_seconds=args.max_minutes * 60,
-                             headless=args.headless)
+                             headless=args.headless, container=args.container)
     if args.command == "fill":
         return fill(run_dir, args.item, (args.form, args.user_selector, args.password_selector, args.submit),
                     context=args.context)
@@ -1575,6 +1708,8 @@ def _run(args: argparse.Namespace) -> dict:
     for name in ("context", "url", "selector", "text", "value", "url_prefix", "timeout", "max_chars"):
         if getattr(args, name, None) is not None:
             payload[name] = getattr(args, name)
+    if args.command == "stop" and args.keep_artifacts:
+        payload["keep_artifacts"] = True
     timeout = (args.timeout + 30) if args.command == "wait" else 90.0
     reply = request(run_dir, payload, timeout=timeout)
     if args.command == "stop":
@@ -1583,14 +1718,15 @@ def _run(args: argparse.Namespace) -> dict:
 
 
 def _wait_until_stopped(run_dir: Path, timeout: float = 20.0) -> bool:
-    """Wait for the supervisor to finish its cleanup, which it records in session.json last."""
+    """Wait for the supervisor to finish cleanup and return whether the profile directory is gone."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            _session_state(run_dir)
-        except ZenError as error:
-            if error.reason == "session_stopped":
-                return True
+            info = json.loads((run_dir / "session.json").read_text()[:65536])
+        except (OSError, ValueError):
+            info = None
+        if isinstance(info, dict) and "stopped" in info:
+            return bool(info.get("profile_deleted", False))
         time.sleep(0.1)
     return False
 

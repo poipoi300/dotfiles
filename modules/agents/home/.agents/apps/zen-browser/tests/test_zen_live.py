@@ -1,9 +1,9 @@
 """Live tests: a real GUI Zen inside private headless Sway against a local HTTPS fixture on loopback.
 
 Every profile, cookie and vault item here is synthetic; nothing reads the user's own browser or
-vault, and the tests open no real site. Zen itself still fetches the extensions its system
-policy installs into each new profile. About 10 sessions, under a minute; skipped when Zen, Sway
-or openssl is missing.
+vault, and the tests open no real site. When bwrap is available, /etc/zen/policies is masked so
+no extensions are downloaded into the throwaway profile. About 10 sessions, under a minute;
+skipped when Zen, Sway or openssl is missing.
 """
 
 from __future__ import annotations
@@ -287,6 +287,19 @@ class LiveSessionTests(unittest.TestCase):
                     self.assertFalse(target.startswith(f"/run/user/{os.getuid()}"), target)
         pids = zen_pids(state / "profile")
         self.assertTrue(pids)
+        if zen.ZEN_POLICIES_DIR.is_dir() and os.access(zen.BWRAP_BINARY, os.X_OK):
+            self.assertTrue(self.session.ready.get("policies_masked"))
+            zen_bin_pids = [pid for pid in pids if (Path(f"/proc/{pid}/comm").read_text().strip() != "bwrap")]
+            self.assertTrue(zen_bin_pids)
+            for pid in zen_bin_pids:
+                mountinfo = Path(f"/proc/{pid}/mountinfo").read_text()
+                self.assertTrue(
+                    any(" /etc/zen/policies " in line and " - tmpfs " in line for line in mountinfo.splitlines()),
+                    f"Expected tmpfs masking /etc/zen/policies in pid {pid}",
+                )
+            ext_dir = state / "profile" / "extensions"
+            installed = list(ext_dir.glob("*.xpi")) if ext_dir.exists() else []
+            self.assertEqual(installed, [], "System-policy extensions must not install into agent profiles.")
         for pid in pids:
             environ = dict(line.split("=", 1) for line in
                            Path(f"/proc/{pid}/environ").read_bytes().decode().split("\0") if "=" in line)
@@ -438,8 +451,13 @@ class CleanupTests(unittest.TestCase):
 
     def test_stop_deletes_the_profile(self):
         session = _Session()
+        session.ok("screenshot")
+        self.assertTrue((session.run_dir / "zen.log").exists())
+        self.assertTrue((session.run_dir / "screenshots").exists())
         self.assertEqual(session.ok("stop"), {"ok": True, "stopped": True, "profile_deleted": True})
         self.assertFalse(session.state.exists())
+        self.assertFalse((session.run_dir / "zen.log").exists())
+        self.assertFalse((session.run_dir / "screenshots").exists())
         self.assert_gone(session, {"stopped"})
         code, reply = session.cli("status")
         self.assertEqual((code, reply["reason"]), (1, "session_stopped"))

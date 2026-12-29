@@ -27,10 +27,10 @@ zen wait --selector CSS             # or --url-prefix URL; --timeout SECONDS
 zen fill ITEM_ID --form CSS --user-selector CSS --password-selector CSS --submit CSS  # sign in from the vault
 zen contexts                        # pages and popups; act on one with --context ID
 zen screenshot                      # saved in screenshots/; the site's downloads land in downloads/
-zen stop                            # when done
+zen stop                            # stops the browser and prunes zen.log and screenshots/ (--keep-artifacts keeps them)
 ```
 
 - **Signed out after `start --domain`?** Use `fill`, with the id from `vw list --url URL`. If the site asks for the email first, `type` it and go on, then `fill` the password page.
-- **A texted code or a passkey** is the user's: ask for the code once, or ask them to sign in to the site in their own Zen and start again. If they can't, look for the same facts elsewhere, such as the site's mails.
+- **A texted code or a passkey** is the user's: ask them to sign in to the site in their own Zen and start again (once `zen put` lands, SMS codes will go via `request_secret` `delivery: "file"`). If they can't, look for the same facts elsewhere, such as the site's mails.
 - **After a `fill` timeout**, check the page before retrying: the form may have been submitted.
 - Sites that rotate their session cookie can sign the user's own browser out.
