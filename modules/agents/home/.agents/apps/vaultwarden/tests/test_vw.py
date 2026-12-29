@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -236,11 +237,16 @@ class VaultReadTests(unittest.TestCase):
         result = self.run_with(fake, lambda: vw.list_items(environ=self.env))
         self.assertEqual([item["id"] for item in result["items"]], [SHOP, MAIL, GUARDED])
         self.assertEqual(result["excluded"], 2)
+        self.assertTrue(all("user" not in item for item in result["items"]))
+        self.assertNotIn("agent", json.dumps(result))
         self.assertEqual(fake.calls, [["unlocked"], ["list", "--raw"]])
         found = self.run_with(FakeRbw(), lambda: vw.list_items(url="https://shop.example.test/x", environ=self.env))
         self.assertEqual([item["id"] for item in found["items"]], [SHOP])
         found = self.run_with(FakeRbw(), lambda: vw.list_items(search="PERSONAL", environ=self.env))
         self.assertEqual([item["id"] for item in found["items"]], [MAIL])
+        # Usernames stay private and are not leaked through search either.
+        found_user = self.run_with(FakeRbw(), lambda: vw.list_items(search="agent", environ=self.env))
+        self.assertEqual(found_user["items"], [])
 
     def test_default_server_hides_bitwarden_logins(self):
         self.write_config({"email": EMAIL})
@@ -299,6 +305,11 @@ class VaultReadTests(unittest.TestCase):
         other = _entry(MAIL, "Mail", "mail.example.test")
         self.assert_refused("rbw_failed", FakeRbw(get=other), lambda: vw.get_item(SHOP, environ=self.env))
         self.assert_refused("no_such_field", FakeRbw(), lambda: vw.get_item(SHOP, "uris", environ=self.env))
+        # Unknown-field errors must use fixed text and never enumerate custom field names.
+        with self.assertRaises(vw.VaultError) as caught:
+            self.run_with(FakeRbw(), lambda: vw.get_item(SHOP, "missing_field", environ=self.env))
+        self.assertEqual(caught.exception.reason, "no_such_field")
+        self.assertNotIn("PIN", caught.exception.message)
 
     def test_missing_setup_is_reported(self):
         os.remove(Path(self.env["XDG_CONFIG_HOME"]) / "rbw" / "config.json")
@@ -498,12 +509,19 @@ class VaultReadTests(unittest.TestCase):
 
     def test_list_strips_credentials_and_tokens_from_addresses(self):
         listing = _listing()
-        listing[0]["uris"] = ["http://admin:hunter2@192.168.1.1/x?token=s3cr3t#frag"]
+        listing[0]["uris"] = [
+            "http://admin:hunter2@192.168.1.1/x?token=s3cr3t#frag",
+            "https://shop.example.test/items/42/download-direct/99/a8F3k2P9xQ1mZ7vL0nR4tW6y?order=1",
+        ]
         with mock.patch(f"{__name__}._listing", return_value=listing):
             result = self.run_with(FakeRbw(), lambda: vw.list_items(environ=self.env))
-            self.assertEqual(result["items"][0]["uris"], ["http://192.168.1.1/x"])
+            self.assertEqual(result["items"][0]["uris"], [
+                "http://192.168.1.1/x",
+                "https://shop.example.test/items/42/download-direct/99/<redacted>",
+            ])
             self.assertNotIn("hunter2", json.dumps(result))
             self.assertNotIn("s3cr3t", json.dumps(result))
+            self.assertNotIn("a8F3k2P9xQ1mZ7vL0nR4tW6y", json.dumps(result))
             found = self.run_with(FakeRbw(), lambda: vw.list_items(search="hunter2", environ=self.env))
             self.assertEqual(found["items"], [])
         # Unencoded ?, # or / in a saved password makes the userinfo ambiguous: leave the address out.
@@ -977,6 +995,15 @@ class VaultReadTests(unittest.TestCase):
             SHOP, notes="a", append_notes="b", environ=self.env))
         self.assert_refused("invalid_arguments", FakeRbw(), lambda: vw.edit_item(
             SHOP, append_notes="", environ=self.env))
+        # Refusing empty values prevents /dev/null or blank inputs from wiping existing secrets or notes.
+        for empty_kwargs in ({"password": ""}, {"password": "   \n"}, {"notes": ""}, {"notes": "   \n"}, {"totp": ""}, {"totp": "  "}):
+            with self.subTest(empty_kwargs=empty_kwargs):
+                fake_empty = FakeRbw()
+                self.assert_refused("invalid_arguments", fake_empty, lambda kw=empty_kwargs: vw.edit_item(
+                    SHOP, environ=self.env, **kw))
+                self.assertEqual(fake_empty.calls, [])
+        self.assert_refused("invalid_arguments", FakeRbw(), lambda: vw.add_item(
+            "EmptyTotp", password="pw", totp="  ", environ=self.env))
         hash_entry = _entry(SHOP, "Shop", "https://www.shop.example.test/signin")
         hash_entry["notes"] = "# comment that rbw would drop"
         self.assert_refused("unsupported_notes", FakeRbw(get=hash_entry), lambda: vw.edit_item(
@@ -1093,6 +1120,68 @@ class VaultReadTests(unittest.TestCase):
         }
         self.assert_refused("unsupported_field", FakeRbw(get=note_entry, listing=note_listing), lambda: vw.edit_item(
             SHOP, totp=totp_uri, environ=self.env))
+
+
+    def test_vault_hosts_and_is_vault_host_match_official_and_configured_servers(self):
+        self.assertIn("vault.example.test", vw.vault_hosts(self.env))
+        for host in ("vault.example.test", "sub.vault.example.test", ".vault.example.test",
+                     "bitwarden.com", "vault.bitwarden.com", "bitwarden.eu", "my-vaultwarden.lan"):
+            with self.subTest(host=host):
+                self.assertTrue(vw.is_vault_host(host, self.env))
+        for host in ("shop.example.test", "example.test", "not-a-vault.test", ""):
+            with self.subTest(host=host):
+                self.assertFalse(vw.is_vault_host(host, self.env))
+        # Missing rbw config still enforces official Bitwarden hosts cleanly.
+        empty_env = {**self.env, "XDG_CONFIG_HOME": str(Path(self.tmp.name) / "no-config")}
+        self.assertTrue(vw.is_vault_host("vault.bitwarden.com", empty_env))
+        self.assertFalse(vw.is_vault_host("vault.example.test", empty_env))
+        # Unreadable parent directory (EACCES) must fail closed, never silently fall back.
+        locked_cfg = Path(self.tmp.name) / "locked-cfg"
+        (locked_cfg / "rbw").mkdir(parents=True)
+        (locked_cfg / "rbw" / "config.json").write_text(json.dumps({"email": EMAIL, "base_url": SERVER}))
+        (locked_cfg / "rbw").chmod(0o000)
+        try:
+            if os.geteuid() != 0:
+                with self.assertRaises(vw.VaultError) as caught:
+                    vw.vault_hosts({**self.env, "XDG_CONFIG_HOME": str(locked_cfg)})
+                self.assertEqual(caught.exception.reason, "unreadable_state")
+        finally:
+            (locked_cfg / "rbw").chmod(0o700)
+        # Broken config.json symlink must also fail closed, never fall back to official hosts only.
+        broken_cfg = Path(self.tmp.name) / "broken-cfg"
+        (broken_cfg / "rbw").mkdir(parents=True)
+        (broken_cfg / "rbw" / "config.json").symlink_to(broken_cfg / "missing.json")
+        with self.assertRaises(vw.VaultError) as caught:
+            vw.vault_hosts({**self.env, "XDG_CONFIG_HOME": str(broken_cfg)})
+        self.assertEqual(caught.exception.reason, "unreadable_state")
+        # Shared matcher handles IDNA/punycode, trailing dots, and alternate IPv4 spellings.
+        self.assertTrue(vw.matches_vault_host("vault.xn--bcher-kva.example", ["vault.bücher.example"]))
+        self.assertTrue(vw.matches_vault_host("vault.bücher.example.", ["vault.bücher.example"]))
+        self.assertTrue(vw.matches_vault_host("0x7f.0.0.1", ["127.0.0.1"]))
+
+    def test_redact_url_path_masks_tokens_and_preserves_routes(self):
+        fake_tok = "a8F3k2P9" + "xQ1mZ7vL" + "0nR4tW6y"
+        for path, expected in (
+            (f"/dl/{fake_tok}.zip", "/dl/<redacted>"),
+            (f"/dl/{fake_tok}==", "/dl/<redacted>"),
+            (f"/dl/{fake_tok}%3D%3D", "/dl/<redacted>"),
+            ("/dl/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123def456==", "/dl/<redacted>"),
+            ("/dl/" + "token=" + fake_tok, "/dl/<redacted>"),
+            ("/dl/" + "token=" + fake_tok + "==", "/dl/<redacted>"),
+            ("/download/550e8400-e29b-41d4-a716-446655440000", "/download/<redacted>"),
+            ("/dl/sk-proj-AbCdEf12-GhIjKl34-MnOpQr56", "/dl/<redacted>"),
+            ("/dl/a8F3k2P9-xQ1mZ7vL-0nR4tW6y", "/dl/<redacted>"),
+            ("/dl/ABCDEFGHIJKLMNOPQRSTUVWXYZ", "/dl/<redacted>"),
+            ("/api/CustomerAccountSettings", "/api/CustomerAccountSettings"),
+            ("/en/mens-classic-boxer-brief-solid-black-123456", "/en/mens-classic-boxer-brief-solid-black-123456"),
+            ("/dp/B07XJ8C8F5", "/dp/B07XJ8C8F5"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(vw.redact_url_path(path), expected)
+        # Linear-time guarantee: long lowercase prefix + non-matching suffix must finish instantly (no ReDoS).
+        started = time.monotonic()
+        self.assertEqual(vw.redact_url_path("/" + "a" * 60 + "-x"), "/" + "<redacted>")
+        self.assertLess(time.monotonic() - started, 0.5)
 
 
 if __name__ == "__main__":

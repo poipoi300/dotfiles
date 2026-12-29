@@ -470,8 +470,85 @@ def _simple_host(uri: object) -> str | None:
     return host.rstrip(".").lower() if host else None
 
 
+_UUID_SEGMENT = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_URL_FILE_EXT = re.compile(r"\.(?:tar\.gz|[a-z0-9]{2,5})$", re.IGNORECASE)
+# Unambiguous linear-time CamelCase / PascalCase matcher (every continuation starts with uppercase).
+_PASCAL_WORDS = re.compile(r"^(?:[a-z]{2,}|[A-Z][a-z]{2,})(?:[A-Z][a-z]{2,})*$")
+
+
+def _classify_token_value(raw: str) -> bool:
+    if len(raw) < 22:
+        return False
+    if raw.startswith("eyJ") and "." in raw and all(
+        re.fullmatch(r"[A-Za-z0-9_+/=-]+", part) for part in raw.split(".") if part
+    ):
+        return True
+    if _UUID_SEGMENT.fullmatch(raw):
+        return True
+    # Strip a trailing file extension when the stem itself has no dots (keeps JWTs above intact).
+    body = raw
+    if "." in body:
+        stem = _URL_FILE_EXT.sub("", body)
+        if stem != body and "." not in stem and len(stem) >= 20:
+            body = stem
+    body = body.rstrip("=")
+    if len(body) < 22:
+        return False
+    if re.fullmatch(r"[0-9a-fA-F]{24,}", body):
+        return True
+    if not re.fullmatch(r"[A-Za-z0-9_+/-]+", body):
+        return False
+    if re.fullmatch(r"[A-Z0-9]{24,}", body) and any("A" <= c <= "Z" for c in body):
+        return True
+    if _PASCAL_WORDS.fullmatch(body):
+        return False
+    chunks = [chunk for chunk in re.split(r"[-_]", body) if chunk]
+    mixed_chunks = [
+        chunk for chunk in chunks
+        if any("0" <= c <= "9" for c in chunk) and any(c.isalpha() for c in chunk)
+    ]
+    if sum(len(chunk) for chunk in mixed_chunks) >= 20:
+        return True
+    longest_run = max((len(chunk) for chunk in chunks), default=0)
+    if longest_run >= 32:
+        return True
+    if longest_run < 16:
+        return False
+    has_lower = sum("a" <= c <= "z" for c in body)
+    has_upper = sum("A" <= c <= "Z" for c in body)
+    has_digit = any("0" <= c <= "9" for c in body)
+    if has_digit and (has_lower > 0 or has_upper > 0):
+        return True
+    if has_lower >= 3 and has_upper >= 3:
+        # Irregular case transitions distinguish random base64 tokens from PascalCase route names.
+        switches = sum(1 for a, b in zip(body, body[1:]) if a.isalpha() and b.isalpha() and a.isupper() != b.isupper())
+        return switches >= 6 or bool(re.search(r"[A-Z]{2}[a-z]|[a-z][A-Z][A-Z]|[a-z][A-Z]$", body))
+    return False
+
+
+def _is_token_segment(segment: str) -> bool:
+    if not segment:
+        return False
+    decoded = unquote(segment)
+    if _classify_token_value(decoded):
+        return True
+    # Handle `key=value` path segments such as `/dl/token=<secret>` (including trailing base64 `=` padding).
+    if "=" in decoded:
+        key, _, value = decoded.partition("=")
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,24}", key) and _classify_token_value(value):
+            return True
+    return False
+
+
+def redact_url_path(path: str) -> str:
+    """Replace token-like path segments (including JWTs and capability UUIDs) with ``<redacted>``."""
+    if not path:
+        return path
+    return "/".join("<redacted>" if _is_token_segment(seg) else seg for seg in path.split("/"))
+
+
 def _display_uri(uri: str) -> str | None:
-    """A saved address without userinfo, query or fragment, or None when they can't be told apart.
+    """A saved address without userinfo, query, fragment or token-like path segments, or None when ambiguous.
 
     An unencoded ``?``, ``#`` or ``/`` in a saved password ends the authority early and leaves the
     rest of the password, and its ``@``, in the path, query or fragment.
@@ -483,7 +560,7 @@ def _display_uri(uri: str) -> str | None:
         return None
     if "@" in parts.path + parts.query + parts.fragment:
         return None
-    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], redact_url_path(parts.path), "", ""))
 
 
 def _leaf_strings(value: object) -> Iterator[str]:
@@ -556,6 +633,73 @@ def _password_candidates(text: str) -> set[str]:
     return {candidate for candidate in candidates if _utf16_length(candidate) >= _MIN_MASTER_PASSWORD}
 
 
+def _server_hosts_from_config(config: Mapping[str, object]) -> set[str]:
+    hosts: set[str] = set()
+    for key in _SERVER_KEYS:
+        value = config.get(key)
+        if value is None:
+            continue
+        try:
+            host = urlsplit(value.strip()).hostname if isinstance(value, str) else None
+        except ValueError:
+            host = None
+        if not host:
+            raise _unreadable_state()
+        hosts.add(host.rstrip(".").lower())
+    return hosts
+
+
+def vault_hosts(environ: Mapping[str, str] = os.environ) -> frozenset[str]:
+    """Official Bitwarden hosts plus any server hosts configured in rbw's config.json.
+
+    Returns only the official hosts when rbw isn't configured yet, and fails closed if
+    config.json or its parent directory is unreadable or contains a malformed server URL.
+    """
+    hosts = set(_OFFICIAL_VAULT_HOSTS)
+    config_path = _xdg_home(environ, "XDG_CONFIG_HOME", ".config") / _profile_dir(environ) / "config.json"
+    try:
+        config = _load_state(config_path)
+    except VaultError as error:
+        if error.reason == "not_configured":
+            try:
+                os.lstat(config_path)
+            except FileNotFoundError:
+                return frozenset(hosts)
+            except OSError:
+                raise _unreadable_state() from None
+            # The path exists as a broken symlink (lstat succeeded, open raised FileNotFoundError): fail closed.
+            raise _unreadable_state() from None
+        raise
+    if not isinstance(config, Mapping):
+        raise _unreadable_state()
+    hosts |= _server_hosts_from_config(config)
+    return frozenset(hosts)
+
+
+def matches_vault_host(host: object, hosts: Iterable[str]) -> bool:
+    """Whether ``host`` matches any vault host in ``hosts`` (or Bitwarden/Vaultwarden names), across IDNA/IPv4/dot spellings."""
+    if not isinstance(host, str):
+        return False
+    name = host.strip().lstrip(".").rstrip(".")
+    if not name:
+        return False
+    folded = _fold(name).lstrip(".").rstrip(".")
+    letters = re.sub(r"[^0-9a-z]", "", folded)
+    if "vaultwarden" in letters or "bitwarden" in letters:
+        return True
+    name_forms = _host_forms(name) | _host_forms(folded)
+    for vault_host in hosts:
+        for form in _host_forms(vault_host):
+            if any(candidate == form or candidate.endswith("." + form) for candidate in name_forms):
+                return True
+    return False
+
+
+def is_vault_host(host: object, environ: Mapping[str, str] = os.environ) -> bool:
+    """Whether ``host`` is a Bitwarden/Vaultwarden host or a subdomain of one."""
+    return matches_vault_host(host, vault_hosts(environ))
+
+
 class _Vault:
     """The parts of rbw's config and local cache that decide what agents may read."""
 
@@ -570,18 +714,8 @@ class _Vault:
         self.email = email
         base_url = config.get("base_url")
         server = base_url if isinstance(base_url, str) and base_url else "default"
-        forms = set().union(*(_host_forms(host) for host in _OFFICIAL_VAULT_HOSTS))
-        for key in _SERVER_KEYS:
-            value = config.get(key)
-            if value is None:
-                continue
-            try:
-                host = urlsplit(value.strip()).hostname if isinstance(value, str) else None
-            except ValueError:
-                host = None
-            if not host:
-                raise _unreadable_state()
-            forms |= _host_forms(host)
+        configured_hosts = set(_OFFICIAL_VAULT_HOSTS) | _server_hosts_from_config(config)
+        forms = set().union(*(_host_forms(host) for host in configured_hosts))
         # A vault host counts wherever it appears as a whole host name: in the item name, a URI,
         # a regex URI or a mangled one. Over-matching only hides an item.
         self._vault_host = re.compile("|".join(
@@ -735,11 +869,17 @@ def _host_related(host: str, other: str) -> bool:
 def list_items(
     *, search: str | None = None, url: str | None = None, environ: Mapping[str, str] = os.environ,
 ) -> dict[str, object]:
-    """List items agents may read, without any secret values."""
+    """List items agents may read, without secrets or usernames."""
     vault = _Vault(environ)
     items = _listed_items()
     visible = [
-        {**item, "uris": [shown for uri in item["uris"] if (shown := _display_uri(uri)) is not None]}
+        {
+            "id": item["id"],
+            "name": item["name"],
+            "folder": item["folder"],
+            "type": item["type"],
+            "uris": [shown for uri in item["uris"] if (shown := _display_uri(uri)) is not None],
+        }
         for item in items if not vault.excluded(item["name"], item["uris"])
     ]
     excluded = len(items) - len(visible)
@@ -748,7 +888,7 @@ def list_items(
         visible = [
             item for item in visible
             if any(needle in value.casefold() for value in (
-                *(item[key] for key in ("name", "user", "folder") if isinstance(item[key], str)),
+                *(item[key] for key in ("name", "folder") if isinstance(item[key], str)),
                 *item["uris"],
             ))
         ]
@@ -822,12 +962,7 @@ def _field_value(entry: Mapping[str, object], field: str, now: float) -> dict[st
             if isinstance(item, Mapping) and item.get("name") == field
         ]
         if len(custom) != 1:
-            names = sorted(
-                {"notes", "totp", *(key for key in data if key != "uris")}
-                | {item["name"] for item in entry.get("fields") or ()
-                   if isinstance(item, Mapping) and isinstance(item.get("name"), str)}
-            )
-            raise VaultError("no_such_field", "This item has no such field. Fields: " + ", ".join(names) + ".")
+            raise VaultError("no_such_field", "This item has no such field.")
         value = custom[0]
     if not isinstance(value, str) or not value:
         raise VaultError("field_empty", "That field is empty on this item.")
@@ -1104,8 +1239,9 @@ def _validate_totp_for_write(totp: str) -> str:
     if not isinstance(totp, str) or "\0" in totp or "\n" in totp or "\r" in totp:
         raise VaultError("invalid_arguments", "TOTP secret must be a single-line string without null bytes.")
     trimmed = totp.strip()
-    if trimmed:
-        totp_code(trimmed, 0)
+    if not trimmed:
+        raise VaultError("invalid_arguments", "TOTP secret cannot be empty.")
+    totp_code(trimmed, 0)
     return trimmed
 
 
@@ -1207,6 +1343,10 @@ def edit_item(
     item_id = _item_id(item_id)
     if notes is not None and append_notes is not None:
         raise VaultError("invalid_arguments", "Cannot combine notes and append_notes.")
+    if password is not None and (not isinstance(password, str) or not password.strip()):
+        raise VaultError("invalid_arguments", "Field value cannot be empty.")
+    if notes is not None and (not isinstance(notes, str) or not notes.strip()):
+        raise VaultError("invalid_arguments", "Field value cannot be empty.")
     if append_notes is not None and (not isinstance(append_notes, str) or not append_notes.strip()):
         raise VaultError("invalid_arguments", "append_notes must be non-empty.")
     if password is None and notes is None and append_notes is None and totp is None:
@@ -1231,7 +1371,7 @@ def edit_item(
             raise _unreadable_output()
         existing_notes = raw_notes
         if notes is not None:
-            final_notes = notes if notes != "" else None
+            final_notes = notes
         elif append_notes is not None:
             trimmed_existing = existing_notes.rstrip("\r\n") if existing_notes else ""
             trimmed_append = append_notes.lstrip("\r\n")
@@ -1414,8 +1554,8 @@ def _build_parser() -> _SilentArgumentParser:
     parser = _SilentArgumentParser(prog="vw.py", description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True, parser_class=_SilentArgumentParser)
     subparsers.add_parser("status", help="Check whether rbw is installed and unlocked.")
-    listing = subparsers.add_parser("list", help="List readable items without secrets.")
-    listing.add_argument("--search", help="Keep items whose name, user, folder or URI contains this text.")
+    listing = subparsers.add_parser("list", help="List readable items without secrets or usernames.")
+    listing.add_argument("--search", help="Keep items whose name, folder or URI contains this text.")
     listing.add_argument("--url", help="Keep items saved for this site or a parent or child domain of it.")
     getting = subparsers.add_parser("get", help="Print one field of one item.")
     getting.add_argument("id", help="The item's id from `list`.")
