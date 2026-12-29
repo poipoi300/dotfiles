@@ -15,6 +15,9 @@ from unittest import mock
 AGENTS = Path(os.path.abspath(__file__)).parents[1]
 APPS = AGENTS / "apps"
 APPS_SKILL = AGENTS / "skills" / "apps"
+SCRIPTS_SKILL = AGENTS / "skills" / "app-scripts"
+# `tool --password "$(vw get ...)"` puts the value in the process list, where every program can read it.
+SECRET_IN_ARGUMENT = re.compile(r"\$\(\s*(?:vw get|rbw|secret-tool lookup|cat [^)]*(?:secret|token|password|key))\b", re.IGNORECASE)
 sys.path.insert(0, str(AGENTS / "hooks"))
 import app_router
 
@@ -115,8 +118,21 @@ class AppManifestTests(unittest.TestCase):
                                env={**os.environ, "HOME": str(AGENTS.parent)})
         self.assertIn("## App `zen-browser`", shown.stdout)
 
+    def test_no_playbook_puts_a_secret_in_a_command_argument(self):
+        for leak in ('zen type CSS "$(vw get ID --field totp)"', 'tool --token "$(cat ~/token.txt)"', '--key "$(secret-tool lookup a b)"'):
+            with self.subTest(leak=leak):
+                self.assertRegex(leak, SECRET_IN_ARGUMENT)
+        for path in sorted([*APPS.glob("*/*.md"), *(AGENTS / "skills").glob("*/APP.md")]):
+            with self.subTest(file=str(path)):
+                self.assertIsNone(SECRET_IN_ARGUMENT.search(path.read_text(encoding="utf-8")),
+                                  "Hand the value over as the app-scripts skill describes.")
+
+    def test_the_apps_skill_leads_to_the_contract_for_handling_secrets(self):
+        text = (APPS_SKILL / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("](../app-scripts/SKILL.md)", text)
+
     def test_relative_markdown_links_resolve(self):
-        files = [APPS_SKILL / "SKILL.md", *sorted(APPS.glob("*/APP.md"))]
+        files = [APPS_SKILL / "SKILL.md", SCRIPTS_SKILL / "SKILL.md", *sorted(APPS.glob("*/APP.md"))]
         for path in files:
             text = path.read_text(encoding="utf-8")
             for target in re.findall(r"\]\(([^)]+)\)", text):

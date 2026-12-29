@@ -15,7 +15,8 @@ import unittest
 from unittest import mock
 
 SCRIPTS = Path(os.path.abspath(__file__)).parents[1] / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+sys.path[:0] = [str(SCRIPTS), str(SCRIPTS.parents[2] / "skills/app-scripts/scripts")]
+import leakcheck
 import vw
 
 
@@ -840,6 +841,30 @@ class VaultReadTests(unittest.TestCase):
         script = "import sys; sys.stdout.write(' '.join(sys.argv[1:]))"
         proc = cli("exec", SHOP, "--env", "P=password", "--", sys.executable, "-I", "-c", script, "--", "--env")
         self.assertEqual((proc.returncode, proc.stdout), (0, "-- --env"))
+
+    def test_exec_feeds_a_program_on_stdin_without_the_secret_showing_anywhere_else(self):
+        secret = leakcheck.canary()
+        entry = _entry(SHOP, "Shop", "https://www.shop.example.test")
+        entry["data"]["password"] = secret
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "rbw"
+        fake.write_text(
+            f"#!{sys.executable} -IB\nimport json, sys\n"
+            f"listing = {_listing()!r}\nentry = {entry!r}\n"
+            "answers = {'list': listing, 'get': entry}\n"
+            "print(json.dumps(answers[sys.argv[1]]) if sys.argv[1] in answers else '')\n"
+        )
+        fake.chmod(0o755)
+        tool = leakcheck.recorder(bin_dir, "docker")
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS / "vw.py"), "exec", SHOP, "--env", "P=password", "--",
+             "sh", "-c", 'printf %s "$P" | env -u P docker login registry.example.test -u agent --password-stdin'],
+            env={**self.env, "PATH": f"{bin_dir}:{os.environ['PATH']}"}, stdin=subprocess.DEVNULL,
+            capture_output=True, check=False, timeout=60)
+        (call,) = tool.calls()
+        self.assertEqual((proc.returncode, call["stdin"]), (0, secret))
+        self.assertEqual(leakcheck.find(secret, stdout=proc.stdout, stderr=proc.stderr, argv=call["argv"], env=call["env"]), [])
 
     def test_add_item_writes_login_via_piped_stdin_without_echoing_secrets(self):
         fake = FakeRbw()

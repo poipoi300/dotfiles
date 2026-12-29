@@ -17,7 +17,7 @@ When a task needs the user's account on a site that has no playbook, open `zen-b
 ## Keeping apps current
 
 - App playbooks and scripts are living tools. When one helps less than it could with the task at hand, or handles a secret less safely than it could, improve it in the same session, with tests for scripts. If the change is too large for the session, file an issue in the dotfiles repo instead.
-- Prefer scripts that hand a secret straight to the program that consumes it, such as a git credential helper or an environment variable for a child process, over printing it for the agent to copy.
+- **Load the `app-scripts` skill** ([SKILL.md](../app-scripts/SKILL.md)) before writing or changing a script, or a playbook line, that signs in or handles a secret or personal detail. It defines how a value goes from its store to the program that uses it without the agent seeing it, for web, command-line and desktop apps.
 - When a site or app surprises you (its sign-in steps, two-factor prompts, popups, rate limits or broken flows), record the fact and the working route in that app's `APP.md`. If no app exists for it yet, create one as `## Adding an app` describes.
 
 ## Adding an app
@@ -29,4 +29,5 @@ When a task needs the user's account on a site that has no playbook, open `zen-b
 - `requires` names other playbooks the agent will need. A playbook whose steps run in `zen-browser` lists it before `password-manager`.
 - Apps that sign in require `password-manager`, never a specific manager: `~/.agents/apps/config.toml` names it (`password_manager = "<app id>"`).
 - `accounts/<account>.toml` holds per-account deltas only (`id`, `label`, HTTPS `url`, `vault_item`, `vault_folder`, `[triggers]`, extra `preferences`, `procedures`, `settings`). Private accounts go in `dotfiles-private/modules/agents-private/home/.agents/apps/<id>/accounts/`.
+- A command that needs a secret or personal detail takes a reference, never the value (`app-scripts`).
 - Never commit secrets, session cookies, personal emails or student identifiers. Validate: `python3 -I -B -m unittest discover -s ~/.agents/tests -p test_app_manifests.py`.

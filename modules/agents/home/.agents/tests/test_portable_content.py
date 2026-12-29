@@ -135,7 +135,7 @@ class InstalledContentTests(unittest.TestCase):
             "systematic-debugging", "system-changes", "vcs", "council", "correct", "bro",
             "benchmark-checklist", "hillclimb", "statechart", "create-verification-skill",
             "maintain-verification-skill", "thanos-snap", "batch-loop", "pr-loop", "issue-loop",
-            "poi-mode", "thread-triage",
+            "poi-mode", "thread-triage", "app-scripts",
         )
         for name in names:
             if not (SKILLS / name).is_dir():
