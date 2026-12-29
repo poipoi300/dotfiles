@@ -1,7 +1,17 @@
-"""Stdlib-only manifest loader, playbook hints for prompts and tool calls, and cooperative rbw shell guardrail."""
+"""Stdlib-only manifest loader, playbook hints for prompts and tool calls, and cooperative rbw shell guardrail.
+
+Run as a script, it reads shell text on stdin and prints what the rbw guardrail decides, without running
+any of it. Text in a quoted heredoc is data to the guardrail, so test cases pass the live hook unchanged:
+
+    python3 -I -B ~/.agents/hooks/app_router.py --lines <<'EOF'
+    rbw get example
+    rbw unlocked
+    EOF
+"""
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -87,7 +97,9 @@ RBW_DENY_MESSAGE = (
     "Direct rbw command blocked by the cooperative secret-exposure guardrail. "
     "Use `vw` instead: `vw status` for the lock state, `vw list` to find an item, `vw exec` to hand a program a secret, "
     "`vw get <id>` to read one field, and `vw add`/`vw edit` to write items (`playbook vaultwarden`). "
-    "Only the user runs `rbw config set`, `rbw login`, and `rbw unlock`, in their own terminal."
+    "Only the user runs `rbw config set`, `rbw login`, and `rbw unlock`, in their own terminal. "
+    "To test this guard itself, pass the command as text: `python3 -I -B ~/.agents/hooks/app_router.py <<'EOF'` "
+    "prints its verdict and runs nothing."
 )
 
 # `~/.local/bin/playbook` runs the `apps` skill's `apps.py`, which prints playbooks through `render_playbooks`.
@@ -1504,3 +1516,19 @@ def route_tool(provider: str, payload: dict, root: Path) -> ToolRoute:
     should_stop = recorded and bool(stops)
     _append_log(root, _log_row(provider, "tool", key, decision, hints, stopped=should_stop))
     return ToolRoute(_format_hints(hints, stops), should_stop)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print the rbw guardrail's verdict on shell text from stdin; never run or log it."""
+    parser = argparse.ArgumentParser(description="Show what the rbw guardrail decides for shell text on stdin. Runs nothing.")
+    parser.add_argument("--lines", action="store_true", help="Judge each line as its own command.")
+    args = parser.parse_args(argv)
+    text = sys.stdin.read()
+    for command in filter(str.strip, text.splitlines() if args.lines else [text]):
+        denied = guard_secret_command({"tool_name": "Bash", "cwd": os.getcwd(), "tool_input": {"command": command}})
+        print(json.dumps({"verdict": "deny" if denied else "allow", "command": command}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

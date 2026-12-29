@@ -470,6 +470,39 @@ class GuardAndMatchingTests(unittest.TestCase):
             with self.subTest(allowed=cmd):
                 self.assertIsNone(app_router.guard_secret_command({"tool_name": "Bash", "tool_input": {"command": cmd}}))
 
+    def test_guard_verdicts_can_be_read_through_the_live_guard(self):
+        script = HOOKS / "app_router.py"
+
+        def bash(command: str) -> dict:
+            return {"tool_name": "Bash", "tool_input": {"command": command}}
+
+        cases = {"rbw get x": "deny", "bash -c 'rbw get x'": "deny", "rbw unlocked": "allow", "echo ok": "allow"}
+        call = f"python3 -I -B {script} --lines <<'EOF'\n" + "\n".join(cases) + "\nEOF"
+        self.assertIsNone(app_router.guard_secret_command(bash(call)))
+        with tempfile.TemporaryDirectory() as folder:
+            ran = Path(folder) / "ran"
+            fake = _write(Path(folder) / "rbw", f"#!/bin/sh\ntouch {ran}\n")
+            fake.chmod(0o755)
+            env = {**os.environ, "PATH": f"{folder}:{os.environ['PATH']}"}
+            shown = subprocess.run(["bash", "-c", call], capture_output=True, text=True, check=True, env=env)
+            whole = subprocess.run([sys.executable, "-I", "-B", str(script)], input="cat <<EOF\n$(rbw get x)\nEOF\n",
+                                   capture_output=True, text=True, check=True, env=env)
+            self.assertFalse(ran.exists())
+        rows = [json.loads(line) for line in shown.stdout.splitlines()]
+        self.assertEqual({row["command"]: row["verdict"] for row in rows}, cases)
+        self.assertEqual(json.loads(whole.stdout)["verdict"], "deny")
+
+        # The entry point earns no exemption: a read beside it, fed into it or passed to it stays denied.
+        for command in (
+            f"{call}\nrbw get x",
+            f"rbw get x | python3 -I -B {script}",
+            f'python3 -I -B {script} <<< "$(rbw get x)"',
+            f"python3 -I -B {script} <<EOF\n$(rbw get x)\nEOF",
+            f"python3 -I -B {script} 'rbw get x'",
+        ):
+            with self.subTest(denied=command):
+                self.assertEqual(app_router.guard_secret_command(bash(command)), app_router.RBW_DENY_MESSAGE)
+
     def test_shell_url_extraction_and_non_url_flags(self):
         def route(cmd: str) -> app_router.ToolRoute:
             return app_router.route_tool("claude", {"tool_name": "Bash", "tool_input": {"command": cmd}}, self.root)

@@ -14,6 +14,14 @@ What agents need to act is in [APP.md](APP.md).
   - `rbw unlock` (needed once after each boot; prompts through the configured `pinentry` binary; raw stdin redirection does not supply the passphrase)
 - The user set `pinentry` to `pinentry-tty` so login and unlock work from a terminal alone, including T3's terminal on a phone.
 - On hooked providers (Claude Code, Codex, Antigravity, Grok), `PreToolUse` runs a cooperative allowlist guardrail blocking direct `rbw` commands that print secrets, trigger login/unlock, or dump config, so reads go through `vw.py`. It is not a security sandbox against arbitrary subprocesses while `rbw-agent` is unlocked, and providers without shared hooks (OpenCode, Zed) do not run it.
+- To see what that guardrail decides for a command, pass the command as text in a quoted heredoc. This runs nothing, and needs no exemption, because the guardrail reads such text as data. `--lines` judges each line separately:
+
+  ```sh
+  python3 -I -B ~/.agents/hooks/app_router.py --lines <<'EOF'
+  rbw get example
+  rbw unlocked
+  EOF
+  ```
 
 ## What `vw.py` checks
 
