@@ -1,7 +1,7 @@
 +++
 id = "google-cloud"
 description = "Google Cloud API keys (Gemini API, Maps)"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = ["aistudio.google.com/apikey", "gcloud services api-keys", "console.cloud.google.com/apis/credentials"]

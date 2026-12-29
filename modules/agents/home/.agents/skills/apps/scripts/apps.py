@@ -61,7 +61,7 @@ def main(argv: list[str], *, root: Path = AGENTS) -> int:
     targets = _targets(argv, manifests)
     if targets is None:
         available = ", ".join(sorted(manifests))
-        print(f"Unknown app or account in {' '.join(argv)!r}. Available: {available}", file=sys.stderr)
+        print(f"Unknown app or account. Available: {available}", file=sys.stderr)
         return 2
     print(app_router.render_playbooks(manifests, targets))
     return 0

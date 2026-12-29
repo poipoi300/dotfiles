@@ -115,12 +115,13 @@ class AppsCliTests(unittest.TestCase):
         self.assertIn("### Account `solo`", out)
 
     def test_unknown_ids_fail_with_the_available_list(self):
-        for target in ("nope", "portal/nope", "../etc"):
+        for target in ("nope", "portal/nope", "../etc", "dummy-secret-arg"):
             with self.subTest(target=target):
                 code, out, err = _run(self.root, target)
                 self.assertEqual(code, 2)
                 self.assertEqual(out, "")
                 self.assertIn("Unknown app", err)
+                self.assertNotIn(target, err)
                 self.assertIn("bank, mesh, plain, portal, vaultwarden", err)
 
 

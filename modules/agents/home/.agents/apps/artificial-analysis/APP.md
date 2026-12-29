@@ -1,7 +1,7 @@
 +++
 id = "artificial-analysis"
 description = "Artificial Analysis data API keys"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = ["artificial analysis api key", "artificialanalysis api key"]

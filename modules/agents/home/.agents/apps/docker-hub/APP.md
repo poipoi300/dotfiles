@@ -1,7 +1,7 @@
 +++
 id = "docker-hub"
 description = "Docker Hub personal access tokens"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = ["docker hub access token", "docker hub access tokens", "docker hub token", "docker hub pat"]

@@ -73,7 +73,7 @@ _CONTROL_KEYWORDS = frozenset({
 })
 _URL_RUNNER_BINARIES = frozenset({
     "curl", "wget", "http", "xh", "lynx", "w3m", "playwright",
-    "chromium", "chromium-browser", "google-chrome", "firefox", "zen-browser", "brave",
+    "chromium", "chromium-browser", "google-chrome", "firefox", "zen-browser", "zen", "vw", "brave",
     "xdg-open", "python", "python3", "uv", "node", "bun", "deno",
 })
 _NON_URL_VALUE_FLAGS = frozenset({
@@ -664,6 +664,19 @@ def _parse_normalized_commands(command: str, cwd: Path | None) -> list[list[str]
     return commands
 
 
+def _extract_host_value(text: str) -> set[str]:
+    hosts = _extract_hosts_from_text(text)
+    if hosts:
+        return hosts
+    trimmed = text.strip()
+    if not trimmed or "://" in trimmed or any(ch.isspace() for ch in trimmed):
+        return set()
+    try:
+        return {normalize_url_host(f"https://{trimmed}")}
+    except ManifestError:
+        return set()
+
+
 def _extract_shell_urls(argv: list[str]) -> set[str]:
     if not argv or Path(argv[0]).name not in _URL_RUNNER_BINARIES:
         return set()
@@ -676,13 +689,13 @@ def _extract_shell_urls(argv: list[str]) -> set[str]:
             after_double_dash = True
             index += 1
             continue
-        if not after_double_dash and token == "--url":
+        if not after_double_dash and token in ("--url", "--domain"):
             if index + 1 < len(argv):
-                hosts.update(_extract_hosts_from_text(argv[index + 1]))
+                hosts.update(_extract_host_value(argv[index + 1]))
             index += 2
             continue
-        if not after_double_dash and token.startswith("--url="):
-            hosts.update(_extract_hosts_from_text(token.partition("=")[2]))
+        if not after_double_dash and (token.startswith("--url=") or token.startswith("--domain=")):
+            hosts.update(_extract_host_value(token.partition("=")[2]))
             index += 1
             continue
         if not after_double_dash and token in _NON_URL_VALUE_FLAGS:
@@ -1414,14 +1427,15 @@ def reset_session(provider: str, payload: dict, root: Path) -> None:
 
 
 def _claim_hints(root: Path, key: str, hints: list[HintTarget], *, strong: bool,
-                 prompt_key: str | None = None) -> tuple[list[HintTarget], bool]:
+                 prompt_key: str | None = None,
+                 stop_ids: frozenset[str] = frozenset()) -> tuple[list[HintTarget], bool]:
     """Return the hints this session hasn't had and record them, and whether the prompt only repeats the last one.
 
     A strong match is shown even after a keyword match named the same playbook. A refused browser call counts
-    on its own, so naming the panel in a prompt doesn't use up its refusal.
+    on its own, so naming the panel or site in a prompt doesn't use up its refusal.
     """
     def kind(hint: HintTarget) -> str:
-        return "stopped" if hint.reason == _REASONS["tool"] else "strong" if strong else "weak"
+        return "stopped" if hint.reason == _REASONS["tool"] or hint.target_id in stop_ids else "strong" if strong else "weak"
 
     with (open_private_dir(root, "hooks", "state", create=True, tighten_from=2) as state_fd,
           locked_file(state_fd, SESSIONS_LOCK),
@@ -1483,6 +1497,7 @@ def route_tool(provider: str, payload: dict, root: Path) -> ToolRoute:
     hosts: set[str] = set()
     binaries: set[str] = set()
     tools: set[str] = set()
+    preview: str | None = None
     if payload.get("tool_name") == "Bash":
         tool_input = payload.get("tool_input")
         if not isinstance(tool_input, dict) or not isinstance(tool_input.get("command"), str):
@@ -1501,11 +1516,18 @@ def route_tool(provider: str, payload: dict, root: Path) -> ToolRoute:
     if decision.tier != "exact":
         return ToolRoute("", False)
     hints = _route_hints(manifests, decision)
+    # A matched app that requires zen-browser gets its own browser-panel stop, so an earlier
+    # stop on a public page doesn't let an authenticated site slip into T3's panel silently.
+    app_stop_ids = frozenset(
+        hint.target_id for hint in hints
+        if preview in tools and hint.reason != _REASONS["tool"]
+        and "zen-browser" in manifests[hint.target_id.partition("/")[0]].requires
+    )
     key = _session_hash(provider, payload)
     recorded = False
     if key is not None:
         try:
-            hints, _ = _claim_hints(root, key, hints, strong=True)
+            hints, _ = _claim_hints(root, key, hints, strong=True, stop_ids=app_stop_ids)
             recorded = True
         except (OSError, TimeoutError):
             pass
@@ -1513,6 +1535,11 @@ def route_tool(provider: str, payload: dict, root: Path) -> ToolRoute:
         return ToolRoute("", False)
     stops = [stop for hint in hints if hint.reason == _REASONS["tool"]
              and (stop := manifests[hint.target_id.partition("/")[0]].stop)]
+    if not stops and any(hint.target_id in app_stop_ids for hint in hints):
+        stops = [
+            stop for manifest in manifests.values()
+            if preview in manifest.triggers.tools and (stop := manifest.stop)
+        ]
     should_stop = recorded and bool(stops)
     _append_log(root, _log_row(provider, "tool", key, decision, hints, stopped=should_stop))
     return ToolRoute(_format_hints(hints, stops), should_stop)

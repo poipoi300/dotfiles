@@ -1,7 +1,7 @@
 +++
 id = "alpaca"
 description = "Alpaca brokerage API keys (paper and live)"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = ["alpaca api key", "alpaca api keys", "app.alpaca.markets"]

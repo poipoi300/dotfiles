@@ -509,6 +509,10 @@ class GuardAndMatchingTests(unittest.TestCase):
 
         self.assertTrue(route('curl "https://cegep-rimouski.omnivox.ca/Login"').context)
         self.assertTrue(route("curl --url https://cegep-rimouski.omnivox.ca/Login").context)
+        self.assertTrue(route("zen start --domain cegep-rimouski.omnivox.ca").context)
+        self.assertTrue(route("zen open https://cegep-rimouski.omnivox.ca/Login").context)
+        self.assertTrue(route("vw list --url cegep-rimouski.omnivox.ca").context)
+        self.assertTrue(route("vw list --url=https://cegep-rimouski.omnivox.ca/Login").context)
         for inert in (
             'curl -A "https://cegep-rimouski.omnivox.ca/" https://example.com',
             'curl -H "Referer: https://cegep-rimouski.omnivox.ca/" https://example.com',
@@ -810,6 +814,32 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         opened = {"session_id": "s-named", "tool_name": "mcp__t3-code__preview_open", "tool_input": {"url": "https://shop.example"}}
         self.assertTrue(app_router.route_tool("claude", opened, self.root).should_deny)
         self.assertEqual(app_router.route_tool("claude", opened, self.root), app_router.ToolRoute("", False))
+
+    def test_zen_requiring_site_still_stops_t3_panel_after_an_earlier_public_page_stop(self):
+        _seed_browser_app(self.root)
+        _write(self.root / "apps/zen-browser/APP.md",
+               '+++\nid = "zen-browser"\ndescription = "Private Zen"\n+++\nZen body.\n')
+        _write(self.root / "apps/shop/APP.md",
+               '+++\nid = "shop"\ndescription = "Shop"\nrequires = ["zen-browser"]\n'
+               '[triggers]\ndomains = ["shop.example"]\n+++\nShop body.\n')
+        pub = {"session_id": "s-zen", "tool_name": "mcp__t3-code__preview_open", "tool_input": {"url": "https://docs.example"}}
+        shop = {"session_id": "s-zen", "tool_name": "mcp__t3-code__preview_open", "tool_input": {"url": "https://shop.example/orders"}}
+        # Public page spends the generic panel stop and succeeds on retry.
+        self.assertTrue(app_router.route_tool("claude", pub, self.root).should_deny)
+        self.assertEqual(app_router.route_tool("claude", pub, self.root), app_router.ToolRoute("", False))
+        # Switching to an authenticated zen-browser app stops again with the browser-choice reason.
+        shop_first = app_router.route_tool("claude", shop, self.root)
+        self.assertTrue(shop_first.should_deny)
+        self.assertIn("Use the other browser.", shop_first.context)
+        self.assertIn("- `shop` (site match): Shop", shop_first.context)
+        # Explicit retry after user confirmation still works.
+        self.assertEqual(app_router.route_tool("claude", shop, self.root), app_router.ToolRoute("", False))
+        # Loopback pages never get browser-panel stops even if an app lists localhost.
+        _write(self.root / "apps/localapp/APP.md",
+               '+++\nid = "localapp"\ndescription = "Local"\nrequires = ["zen-browser"]\n'
+               '[triggers]\ndomains = ["localhost"]\n+++\nLocal body.\n')
+        local = {"session_id": "s-zen", "tool_name": "mcp__t3-code__preview_open", "tool_input": {"url": "http://localhost:8080/"}}
+        self.assertFalse(app_router.route_tool("claude", local, self.root).should_deny)
 
     def test_antigravity_gets_a_tool_hint_at_its_next_step_and_never_at_stop(self):
         shell = {"hookEventName": "PreToolUse", "conversationId": "ag-h", "cwd": str(self.home),

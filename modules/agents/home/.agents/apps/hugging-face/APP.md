@@ -1,7 +1,7 @@
 +++
 id = "hugging-face"
 description = "Hugging Face access tokens"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = ["hugging face access token", "hugging face access tokens", "huggingface.co/settings/tokens"]

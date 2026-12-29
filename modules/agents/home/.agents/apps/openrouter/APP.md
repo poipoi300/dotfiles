@@ -1,7 +1,7 @@
 +++
 id = "openrouter"
 description = "OpenRouter API keys"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = ["openrouter management key", "openrouter management keys", "openrouter.ai/settings/keys"]

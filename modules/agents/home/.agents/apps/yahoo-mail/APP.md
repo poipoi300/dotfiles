@@ -15,6 +15,6 @@ zen start --domain yahoo.com --domain yahoo.ca     # signed in, with no code to 
 zen open 'https://mail.yahoo.com/n/search/keyword=WORDS' && zen text    # WORDS url-encoded
 ```
 
-- Sign-in at https://login.yahoo.com asks for the user name, then the password. It may then ask to confirm a phone shown with only a few digits visible, by typing the digits it hides. The full number is on the vault's Identity item.
-- The SMS code arrives on the user's phone, so ask for it. The page splits it over six boxes, `#verify-code-0` to `#verify-code-5`; typing the whole code into the first box fills them all. Tick `#rememberTSVSession` to skip the code next time.
-- Message rows are `[data-test-id="message-list-item"]`. In the T3 browser panel, open one with `element.click()` from `preview_evaluate`, then read the body from the page text; pointer clicks on the list can miss while the T3 window is hidden.
+- Sign-in at https://login.yahoo.com asks for the user name, then the password (two-step: see `zen-browser` and `app-scripts`). It may then ask to confirm hidden digits of the user's phone number; don't read personal phone numbers into agent context — hand that step to the user until `zen put` covers identity fields.
+- The SMS code arrives on the user's phone: until `zen put` supports `file:` refs, let the user sign in to Yahoo Mail in their own Zen and re-start with `--domain yahoo.com` (or enter that step directly). Tick `#rememberTSVSession` to skip the code next time.
+- Message rows are `[data-test-id="message-list-item"]`. Open one with `zen click '[data-test-id="message-list-item"]'` (or a narrower selector) and read the body with `zen text`.

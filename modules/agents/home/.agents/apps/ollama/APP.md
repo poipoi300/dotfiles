@@ -1,7 +1,7 @@
 +++
 id = "ollama"
 description = "Ollama.com API keys and device keys"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = ["ollama device key", "ollama.com/settings"]

@@ -1,7 +1,7 @@
 +++
 id = "npm"
 description = "npm registry access tokens"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = ["npm access token", "npm access tokens", "npmjs.com/settings"]

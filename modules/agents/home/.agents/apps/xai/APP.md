@@ -1,7 +1,7 @@
 +++
 id = "xai"
 description = "xAI (Grok) API keys"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = ["xai management key", "xai management keys"]

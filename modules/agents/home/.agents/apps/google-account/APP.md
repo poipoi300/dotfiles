@@ -1,7 +1,7 @@
 +++
 id = "google-account"
 description = "Google Account OAuth grants, app passwords and sessions"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = [

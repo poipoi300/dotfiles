@@ -1,7 +1,7 @@
 +++
 id = "anthropic"
 description = "Anthropic API keys and claude.ai sessions"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = ["anthropic admin key", "anthropic admin keys", "claude.ai sessions"]

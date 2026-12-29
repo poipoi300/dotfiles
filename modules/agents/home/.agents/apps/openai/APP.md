@@ -1,7 +1,7 @@
 +++
 id = "openai"
 description = "OpenAI API keys and ChatGPT sessions"
-requires = ["password-manager"]
+requires = ["zen-browser", "password-manager"]
 
 [triggers]
 exact = ["openai admin key", "openai admin keys", "platform.openai.com/api-keys", "chatgpt sessions"]
