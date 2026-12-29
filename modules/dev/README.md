@@ -10,7 +10,7 @@ Rust comes from rustup (`rustup default stable`). The shared [rust-cache module]
 per-workspace `build-dir` (`{cargo-cache-home}/build/{workspace-path-hash}`). `sccache.service`
 runs the cache server in a clean cgroup (`40 GiB` disk cap in its `home/.config/sccache/config`),
 `rust-cache-gc.timer` prunes superseded build hashes/incremental sessions and enforces a
-global LRU cap (`35/25 GiB`, tightening under low disk space) while also recovering wedged
+global LRU cap (`35/25 GiB`, `120/90 GiB` with 200 GiB free, tightening under low disk space) while also recovering wedged
 `sccache` jobserver slots, and `home/.config/nextest/config.toml` enables bounded run
 recording (`256 MiB`) for fast `-R latest` failure reruns.
 

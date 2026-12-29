@@ -328,6 +328,9 @@ class RustCacheGcTests(unittest.TestCase):
         Usage = namedtuple("Usage", ["total", "used", "free"])
         with patch.object(gc.shutil, "disk_usage", return_value=Usage(500 * gc.GIB, 200 * gc.GIB, 300 * gc.GIB)):
             _, hi, lo = gc.compute_effective_budget(self.home, 35.0, 25.0)
+            self.assertEqual((hi, lo), (gc.ROOMY_DISK_HIGH_GIB, gc.ROOMY_DISK_LOW_GIB))
+        with patch.object(gc.shutil, "disk_usage", return_value=Usage(500 * gc.GIB, 380 * gc.GIB, 120 * gc.GIB)):
+            _, hi, lo = gc.compute_effective_budget(self.home, 35.0, 25.0)
             self.assertEqual((hi, lo), (35.0, 25.0))
         with patch.object(gc.shutil, "disk_usage", return_value=Usage(500 * gc.GIB, 440 * gc.GIB, 60 * gc.GIB)):
             _, hi, lo = gc.compute_effective_budget(self.home, 35.0, 25.0)

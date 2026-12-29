@@ -46,6 +46,11 @@ LOCK_NAMES = (".cargo-build-lock", ".cargo-lock", ".cargo-artifact-lock")
 
 DEFAULT_HIGH_GIB = 35.0
 DEFAULT_LOW_GIB = 25.0
+# One checkout of a large workspace builds 16 GiB of tests. With room on the disk several
+# of them stay, or each build repeats what the last cleaning threw away.
+ROOMY_DISK_FREE_GIB = 200.0
+ROOMY_DISK_HIGH_GIB = 120.0
+ROOMY_DISK_LOW_GIB = 90.0
 LOW_DISK_FREE_GIB = 80.0
 LOW_DISK_HIGH_GIB = 15.0
 LOW_DISK_LOW_GIB = 10.0
@@ -629,7 +634,7 @@ def compute_effective_budget(
     high_gib: float,
     low_gib: float,
 ) -> tuple[float, float, float]:
-    """Tighten cache caps automatically if root/home disk free space is low."""
+    """Fit the cache caps to the free space of the home disk."""
     free_gib = shutil.disk_usage(home).free / GIB
     eff_high = high_gib
     eff_low = low_gib
@@ -639,6 +644,9 @@ def compute_effective_budget(
     elif free_gib < LOW_DISK_FREE_GIB:
         eff_high = min(eff_high, LOW_DISK_HIGH_GIB)
         eff_low = min(eff_low, LOW_DISK_LOW_GIB)
+    elif free_gib >= ROOMY_DISK_FREE_GIB:
+        eff_high = max(eff_high, ROOMY_DISK_HIGH_GIB)
+        eff_low = max(eff_low, ROOMY_DISK_LOW_GIB)
     return free_gib, eff_high, min(eff_low, eff_high)
 
 
