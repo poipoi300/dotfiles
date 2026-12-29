@@ -6,6 +6,7 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -70,39 +71,49 @@ class AppManifestTests(unittest.TestCase):
             with self.subTest(prompt=prompt):
                 self.assertEqual(app_router.select_candidates(manifests, prompt, None).tier, "none")
 
-    def test_signed_in_sites_lead_to_the_users_own_browser(self):
+    def test_a_signed_in_site_is_hinted_by_name_and_leads_to_the_users_own_browser(self):
+        with mock.patch.object(app_router, "_append_log"):  # this root is the real one once deployed
+            hint = app_router.route_prompt("claude", {"prompt": "Can you search my amazon orders for a boxer?"}, AGENTS)
+        self.assertRegex(hint, r"(?m)^- `amazon` \(name match\): ")
+        self.assertLess(len(hint), 400)
         manifests = app_router.validate_all(APPS, skills_root=AGENTS / "skills")
-        decision = app_router.select_candidates(manifests, "Can you search my amazon orders for a boxer?", None)
-        self.assertEqual([app for app, _ in app_router._expand_requires(manifests, decision.full_targets)],
-                         ["amazon", "zen-browser", "vaultwarden"])
+        self.assertIn("\n- `zen-browser`: ", app_router.render_playbooks(manifests, [("amazon", None)]))
         for prompt in ("Copy the build to Amazon S3", "Which Amazon Linux image is this?"):
             with self.subTest(prompt=prompt):
                 self.assertEqual(app_router.select_candidates(manifests, prompt, None).tier, "weak")
         self.assertEqual(app_router.select_candidates(
             manifests, "", None, hosts={"docs.aws.amazon.com"}, exact_only=True).tier, "none")
 
-    def test_opening_any_site_in_the_t3_panel_names_the_other_browser_first(self):
-        def opened(url: str) -> str:
-            call = {"tool_name": "mcp__t3-code__preview_open", "tool_input": {"url": url}}
-            with mock.patch.object(app_router, "_append_log"):  # this root is the real one once deployed
-                return app_router.route_tool("claude", call, AGENTS).context
-
+    def test_opening_any_site_in_the_t3_panel_says_which_browser_to_use(self):
         # Without a playbook, with one that needs only the password manager, and with one that needs Zen.
-        for url in ("https://bills.example/account", "https://console.anthropic.com", "https://www.amazon.ca"):
+        for url, site in (("https://bills.example/account", None), ("https://console.anthropic.com", "anthropic"),
+                          ("https://www.amazon.ca", "amazon")):
             with self.subTest(url=url):
-                context = opened(url)
-                self.assertIn("apps.py zen-browser", context[:1000])
-                self.assertLessEqual(len(context), app_router.MAX_RENDER_CHARS)
-        self.assertTrue(opened("https://bills.example/account").startswith("[App router · t3-browser]\n"))
-        self.assertIn("App `anthropic`", opened("https://console.anthropic.com"))
+                call = {"tool_name": "mcp__t3-code__preview_open", "tool_input": {"url": url}}
+                with mock.patch.object(app_router, "_append_log"):
+                    context = app_router.route_tool("claude", call, AGENTS).context
+                self.assertIn("use the `zen-browser` playbook instead", context)
+                self.assertLess(len(context), 1000)
+                if site:
+                    self.assertIn(f"- `{site}` (site match): ", context)
 
-    def test_every_playbook_fits_what_providers_show(self):
+    def test_every_playbook_stays_a_short_list_of_commands(self):
         manifests = app_router.validate_all(APPS, skills_root=AGENTS / "skills")
         for app_id in manifests:
             with self.subTest(app=app_id):
-                text = app_router.render_playbooks(manifests, [(app_id, None)])
-                self.assertLessEqual(len(text), app_router.MAX_RENDER_CHARS,
-                                     "Move background to a REFERENCE.md beside the playbook and link it.")
+                self.assertLessEqual(len(app_router.render_playbooks(manifests, [(app_id, None)])), 2500,
+                                     "Move background to a REFERENCE.md beside the playbook.")
+
+    def test_short_commands_run_the_scripts_they_name(self):
+        commands = AGENTS.parent / ".local/bin"
+        for name in ("playbook", "zen", "vw", "keyprobe", "blender-cli"):
+            with self.subTest(command=name):
+                self.assertTrue(os.access(commands / name, os.X_OK))
+                (target,) = re.findall(r'"\$HOME/([^"]+)"', (commands / name).read_text(encoding="utf-8"))
+                self.assertTrue((AGENTS.parent / target).is_file())
+        shown = subprocess.run([str(commands / "playbook"), "zen-browser"], capture_output=True, text=True, check=True,
+                               env={**os.environ, "HOME": str(AGENTS.parent)})
+        self.assertIn("## App `zen-browser`", shown.stdout)
 
     def test_relative_markdown_links_resolve(self):
         files = [APPS_SKILL / "SKILL.md", *sorted(APPS.glob("*/APP.md"))]

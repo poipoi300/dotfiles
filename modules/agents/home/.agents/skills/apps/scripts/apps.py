@@ -35,7 +35,7 @@ def _list(root: Path, manifests: dict[str, app_router.AppManifest]) -> str:
 
     apps = [line(m) for _, m in sorted(manifests.items()) if not m.is_skill]
     skills = [line(m) for _, m in sorted(manifests.items()) if m.is_skill]
-    sections = [f"Password manager: {manager}", "Apps (run apps.py <id>... for playbooks):", *apps]
+    sections = [f"Password manager: {manager}", "Apps (run playbook <id>... to read them):", *apps]
     if skills:
         sections += ["Skills with playbooks:", *skills]
     return "\n".join(sections)

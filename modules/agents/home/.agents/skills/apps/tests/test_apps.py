@@ -66,7 +66,7 @@ class AppsCliTests(unittest.TestCase):
         self.assertNotIn("hidden@example.invalid", out)
         _, out, _ = _run(self.root, "bank")
         self.assertIn("Bank body.", out)
-        self.assertIn("Matching accounts (disambiguate before acting):", out)
+        self.assertIn("Accounts (choose one before acting):", out)
         self.assertIn("- `bank/joint`: Joint account", out)
         self.assertIn("- `bank/solo`: Solo account", out)
         _, out, _ = _run(self.root, "bank/solo")
@@ -83,6 +83,31 @@ class AppsCliTests(unittest.TestCase):
         _, out, _ = _run(self.root, "portal", "vaultwarden")
         self.assertIn("Vault body.", out)
         self.assertNotIn("- `vaultwarden`", out)
+
+    def test_playbooks_past_the_cap_are_named_instead(self):
+        for name in ("aa", "bb", "cc"):
+            _write(self.root / f"apps/{name}/APP.md", f'+++\nid = "{name}"\ndescription = "Tool {name}"\n+++\n{name * 1500}\n')
+        _, out, _ = _run(self.root, "aa", "bb", "cc")
+        self.assertLessEqual(len(out), apps.app_router.MAX_RENDER_CHARS)
+        self.assertIn("bb" * 1500, out)
+        self.assertNotIn("cc" * 1500, out)
+        self.assertIn("open it with `playbook <id>`:\n- `cc`: Tool cc", out)
+
+    def test_an_account_past_the_cap_is_named_with_its_app(self):
+        _write(self.root / "apps/aa/APP.md", f'+++\nid = "aa"\ndescription = "Tool aa"\n+++\n{"a" * 7450}\n')
+        _, out, _ = _run(self.root, "aa", "bank/solo")
+        self.assertIn("- `bank/solo`: Solo account", out)
+        self.assertNotIn("- `bank`:", out)
+
+    def test_one_playbook_over_the_cap_is_still_printed(self):
+        body = "h" * apps.app_router.MAX_RENDER_CHARS
+        _write(self.root / "apps/huge/APP.md", f'+++\nid = "huge"\ndescription = "Huge"\n+++\n{body}\n')
+        self.assertIn(body, _run(self.root, "huge")[1])
+
+    def test_a_stop_text_opens_its_own_playbook(self):
+        _write(self.root / "apps/panel/APP.md",
+               '+++\nid = "panel"\ndescription = "Panel"\nstop = "Use the other browser."\n[triggers]\ntools = ["preview_open"]\n+++\nPanel body.\n')
+        self.assertIn("Use the other browser.\n\nPanel body.", _run(self.root, "panel")[1])
 
     def test_an_app_named_twice_prints_once(self):
         _, out, _ = _run(self.root, "bank", "bank/solo")

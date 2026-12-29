@@ -643,20 +643,20 @@ def _read_antigravity_design_items(dir_fd: int, filename: str) -> list[dict[str,
     valid: list[dict[str, str]] = []
     for item in raw_items:
         if (isinstance(item, dict)
-                and item.get("kind") in ("finding", "ack")
+                and item.get("kind") in ("finding", "ack", "hint")
                 and isinstance(item.get("text"), str)
                 and item["text"].strip()):
             valid.append({"kind": item["kind"], "text": item["text"]})
     return valid
 
 
-def _enqueue_antigravity_design(session_id: object, text: str) -> None:
-    """Persist per-edit design feedback for delivery on the next Antigravity PreInvocation."""
+def _enqueue_antigravity_design(session_id: object, text: str, *, kind: str | None = None) -> None:
+    """Persist per-edit design feedback, or a playbook hint, for delivery on the next Antigravity PreInvocation."""
     if not isinstance(session_id, str) or not session_id.strip() or not text.strip():
         return
     _, queue_path = _antigravity_design_paths(session_id)
     filename = queue_path.name
-    kind = "ack" if ANTIGRAVITY_DESIGN_CLEAN_ACK in text else "finding"
+    kind = kind or ("ack" if ANTIGRAVITY_DESIGN_CLEAN_ACK in text else "finding")
     with _antigravity_design_lock(create=True) as dir_fd:
         try:
             existing = os.lstat(filename, dir_fd=dir_fd)
@@ -668,9 +668,10 @@ def _enqueue_antigravity_design(session_id: object, text: str) -> None:
         entry = {"kind": kind, "text": text}
         if entry not in items:
             items.append(entry)
-        items = items[-ANTIGRAVITY_DESIGN_MAX_ITEMS:]
-        while len(items) > 1 and sum(len(item["text"]) for item in items) > ANTIGRAVITY_DESIGN_MAX_CHARS:
-            items.pop(0)
+        while len(items) > ANTIGRAVITY_DESIGN_MAX_ITEMS or (
+                len(items) > 1 and sum(len(item["text"]) for item in items) > ANTIGRAVITY_DESIGN_MAX_CHARS):
+            # The oldest feedback goes first: a hint is short and is never sent again.
+            items.pop(next((index for index, item in enumerate(items) if item["kind"] != "hint"), 0))
         temp_name = f".{filename}.{uuid.uuid4().hex[:8]}.tmp"
         temp_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
         temp_created = False
@@ -807,6 +808,12 @@ def dispatch_antigravity(payload: dict) -> dict:
         routed = _safe_route_tool("antigravity", shaped)
         if routed is not None and routed.should_deny and routed.context:
             return _deny_reply("antigravity", routed.context)
+        if routed is not None and routed.context:
+            # This event can only refuse a call, so the hint waits for the agent's next step.
+            try:
+                _enqueue_antigravity_design(shaped.get("session_id"), routed.context, kind="hint")
+            except (OSError, TimeoutError, ValueError):
+                pass
         return {}
     if event == "PostToolUse":
         if shaped.get("tool_name") == "Bash":

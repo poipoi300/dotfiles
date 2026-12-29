@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import json
 import os
 from pathlib import Path
@@ -94,9 +95,10 @@ repos = []
     return root
 
 
-def _seed_browser_app(root: Path, *, tools: str = '["preview_open", "preview_navigate"]') -> None:
+def _seed_browser_app(root: Path, *, tools: str = '["preview_open", "preview_navigate"]', stop: str = "Use the other browser.") -> None:
+    line = f'stop = "{stop}"\n' if stop else ""
     _write(root / "apps/panel/APP.md",
-           f'+++\nid = "panel"\ndescription = "Browser panel"\n[triggers]\ntools = {tools}\n+++\nPanel body.\n')
+           f'+++\nid = "panel"\ndescription = "Browser panel"\n{line}[triggers]\ntools = {tools}\n+++\nPanel body.\n')
 
 
 class RouterSkillTests(unittest.TestCase):
@@ -121,8 +123,7 @@ class RouterSkillTests(unittest.TestCase):
         )
         _write(
             self.root / "skills/vector-guide/SKILL.md",
-            '---\nname: vector-guide\ndescription: Auto-injected by the router hook on vector matches. '
-            'Load manually only when editing vectors and the playbook is not already in context.\n'
+            '---\nname: vector-guide\ndescription: Use for vector work.\n'
             '---\nRead the [vector playbook](APP.md).\n',
         )
         _write(
@@ -169,15 +170,17 @@ class RouterSkillTests(unittest.TestCase):
 
                 self.assertEqual(submit("Review the workflow"), "")
                 self.assertEqual(submit("Review model.mesh"), "")
-                hint = submit("Find a mesh guide")
-                self.assertIn("~/.agents/skills/mesh-guide/APP.md", hint)
-                self.assertIn("~/.agents/skills/vector-guide/APP.md", hint)
-                self.assertNotIn("procedure", hint)
+                self.assertEqual(submit("Find a mesh guide"), "\n".join([
+                    "[App router]",
+                    "These playbooks may be useful. Open the ones you need with `playbook <id>`:",
+                    "- `mesh-guide` (keyword match): Use for mesh work.",
+                    "- `vector-guide` (keyword match): Use for vector work.",
+                ]))
                 self.assertEqual(submit("Find a mesh guide"), "")
-                full = submit("Use mesh-cli")
-                self.assertIn("~/.agents/skills/mesh-guide/APP.md", full)
-                self.assertIn("Synthetic mesh procedure.", full)
-                self.assertNotIn("Synthetic vector procedure.", full)
+                named = submit("Use mesh-cli")
+                self.assertIn("- `mesh-guide` (name match): Use for mesh work.", named)
+                self.assertNotIn("vector-guide", named)
+                self.assertNotIn("procedure", named)
                 self.assertEqual(submit("Try mesh-cli again"), "")
 
     def test_instructions_t3_code_puts_before_a_prompt_do_not_route(self):
@@ -190,8 +193,8 @@ class RouterSkillTests(unittest.TestCase):
     def test_tool_activation_and_prompt_share_session_state(self):
         payload = {"session_id": "tool-first", "tool_name": "Bash", "tool_input": {"command": "mesh-cli --help"}}
         routed = app_router.route_tool("codex", payload, self.root)
-        self.assertIn("Synthetic mesh procedure.", routed.context)
-        self.assertTrue(routed.should_deny)
+        self.assertIn("- `mesh-guide` (its command): Use for mesh work.", routed.context)
+        self.assertFalse(routed.should_deny)
         self.assertEqual(app_router.route_prompt("codex", {**payload, "prompt": "mesh-cli"}, self.root), "")
 
     def test_existing_app_wins_an_id_collision(self):
@@ -201,9 +204,8 @@ class RouterSkillTests(unittest.TestCase):
             '[triggers]\nexact = ["mesh-cli"]\n+++\n\nExisting app body.\n',
         )
         full = app_router.route_prompt("claude", {"prompt": "mesh-cli"}, self.root)
-        self.assertIn("~/.agents/apps/mesh-guide/APP.md", full)
-        self.assertIn("Existing app body.", full)
-        self.assertNotIn("Synthetic mesh procedure.", full)
+        self.assertIn("- `mesh-guide` (name match): Existing app.", full)
+        self.assertNotIn("Use for mesh work.", full)
 
     def test_invalid_skill_repo_trigger_leaves_valid_routes_available(self):
         for repo in ("~router-nonexistent-fixture-user/project", r"/tmp/\u0000"):
@@ -216,7 +218,7 @@ class RouterSkillTests(unittest.TestCase):
                 with self.assertRaisesRegex(app_router.ManifestError, "repository trigger"):
                     app_router.validate_all(self.root / "apps", skills_root=self.root / "skills")
                 full = app_router.route_prompt("claude", {"prompt": "mesh-cli"}, self.root)
-                self.assertIn("Synthetic mesh procedure.", full)
+                self.assertIn("- `mesh-guide` (name match)", full)
 
     def test_opted_in_skill_requires_a_trigger(self):
         _write(
@@ -425,8 +427,8 @@ class GuardAndMatchingTests(unittest.TestCase):
                 reason = app_router.guard_secret_command({"tool_name": "Bash", "tool_input": {"command": cmd}})
                 self.assertIsNotNone(reason)
                 assert reason is not None
-                self.assertIn("vaultwarden/scripts/vw.py", reason)
-                self.assertIn("`get <id>`", reason)
+                self.assertIn("`vw list`", reason)
+                self.assertIn("`vw get <id>`", reason)
                 self.assertIn("rbw unlock", reason)
                 self.assertNotIn("get_login", reason)
                 self.assertNotIn("fill-login", reason)
@@ -496,8 +498,7 @@ class GuardAndMatchingTests(unittest.TestCase):
         for payload in payloads:
             with self.subTest(payload=payload):
                 routed = app_router.route_tool("claude", payload, self.root)
-                self.assertIn("App `omnivox`", routed.context)
-                self.assertIn("- `vaultwarden`: Vault status helper", routed.context)
+                self.assertIn("- `omnivox/cegep-rimouski` (site match): College portal", routed.context)
                 self.assertNotIn("hidden-student@example.invalid", routed.context)
 
     def test_tool_trigger_fires_for_any_site_but_not_this_machine(self):
@@ -512,7 +513,8 @@ class GuardAndMatchingTests(unittest.TestCase):
         for tool, arguments in opened:
             with self.subTest(tool=tool, arguments=arguments):
                 routed = app_router.route_tool("claude", {"tool_name": tool, "tool_input": arguments}, self.root)
-                self.assertIn("App `panel`", routed.context)
+                self.assertIn("Use the other browser.\n", routed.context)
+                self.assertIn("- `panel` (browser panel): Browser panel", routed.context)
         local = [
             {}, {"url": ""}, {"url": "about:blank"}, {"target": {"kind": "environment-port", "port": 5173}},
             *({"url": url} for url in (
@@ -532,6 +534,13 @@ class GuardAndMatchingTests(unittest.TestCase):
         _seed_browser_app(self.root, tools='["preview_act"]')
         with self.assertRaisesRegex(app_router.ManifestError, "preview_act"):
             app_router.validate_all(self.root / "apps")
+
+    def test_a_tool_trigger_needs_the_text_that_explains_the_refusal(self):
+        for stop, tools in (("", '["preview_open"]'), ("Use the other browser.", "[]")):
+            with self.subTest(stop=stop, tools=tools):
+                _seed_browser_app(self.root, stop=stop, tools=tools)
+                with self.assertRaisesRegex(app_router.ManifestError, "need each other"):
+                    app_router.validate_all(self.root / "apps")
 
     def test_requirements_render_in_declared_order(self):
         _write(self.root / "apps/shop/APP.md",
@@ -553,23 +562,22 @@ class SessionStateAndDispatchTests(unittest.TestCase):
     def test_session_dedupe_agent_isolation_reset_and_antigravity_mapping(self):
         p1 = {"session_id": "s1", "prompt": "check homework", "cwd": str(self.home)}
         hint = app_router.route_prompt("claude", p1, self.root)
-        self.assertIn("Possible app playbooks:", hint)
+        self.assertIn("- `omnivox` (keyword match): College portal", hint)
         self.assertEqual(app_router.route_prompt("claude", p1, self.root), "")
-        # Exact prompt after weak hint still delivers full card and names what it requires, omitting vault_user.
+        # A name match after a keyword match is shown again, with the account it names, omitting vault_user.
         p2 = {"session_id": "s1", "prompt": "open rimouski", "cwd": str(self.home)}
         full = app_router.route_prompt("claude", p2, self.root)
-        self.assertIn("App `omnivox`", full)
-        self.assertIn("- `vaultwarden`: Vault status helper", full)
-        self.assertNotIn("Use vw.py status.", full)
+        self.assertIn("- `omnivox/cegep-rimouski` (name match): College portal", full)
+        self.assertNotIn("Shared portal body.", full)
         self.assertNotIn("hidden-student@example.invalid", full)
         self.assertEqual(app_router.route_prompt("claude", p2, self.root), "")
         # Subagent with distinct agent_id still gets its own copy.
         sub = app_router.route_prompt("claude", {**p2, "agent_id": "child-1"}, self.root)
-        self.assertIn("App `omnivox`", sub)
+        self.assertIn("`omnivox/cegep-rimouski`", sub)
         # Compaction/clear resets session dedupe.
         app_router.reset_session("claude", {"session_id": "s1"}, self.root)
         after_compact = app_router.route_prompt("claude", p2, self.root)
-        self.assertIn("App `omnivox`", after_compact)
+        self.assertIn("`omnivox/cegep-rimouski`", after_compact)
         # Antigravity last_user_input + repeated prompt honoring changed cwd + suppressed duplicate telemetry.
         repo = (self.home / "course-repo").resolve()
         repo.mkdir()
@@ -584,7 +592,7 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         app_router.route_prompt("antigravity", {"session_id": "ag1", "last_user_input": f"submit {secret_sentinel}", "cwd": str(self.home), "invocationNum": 2}, self.root)
         self.assertEqual(len(log_path.read_text(encoding="utf-8").splitlines()), 1)
         changed_cwd = app_router.route_prompt("antigravity", {"session_id": "ag1", "last_user_input": f"submit {secret_sentinel}", "cwd": str(repo), "invocationNum": 3}, self.root)
-        self.assertIn("App `omnivox`", changed_cwd)
+        self.assertIn("- `omnivox/cegep-rimouski` (this repository)", changed_cwd)
         log_text = log_path.read_text(encoding="utf-8")
         self.assertNotIn(secret_sentinel, log_text)
         self.assertNotIn(str(repo), log_text)
@@ -601,7 +609,9 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         stale_time = time.time() - app_router.SESSION_RETENTION_SECONDS - 100
         os.utime(old_file, (stale_time, stale_time))
 
-        payload = {"session_id": "s-perm", "tool_name": "Bash", "tool_input": {"command": "rbw unlocked"}}
+        _seed_browser_app(self.root)
+        opened = {"tool_name": "mcp__t3-code__preview_open", "tool_input": {"url": "https://shop.example"}}
+        payload = {"session_id": "s-perm", **opened}
         first = app_router.route_tool("claude", payload, self.root)
         self.assertTrue(first.should_deny)
         self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
@@ -619,10 +629,10 @@ class SessionStateAndDispatchTests(unittest.TestCase):
                 with mock.patch.object(app_router, "LOCK_TIMEOUT_SECONDS", 0.05):
                     timed_out = app_router.route_tool("claude", {**payload, "session_id": "s-busy"}, self.root)
         self.assertFalse(timed_out.should_deny)
-        self.assertIn("App `vaultwarden`", timed_out.context)
+        self.assertIn("- `panel` (browser panel)", timed_out.context)
 
         # Missing session_id fails open without denying.
-        no_sid = app_router.route_tool("claude", {"tool_name": "Bash", "tool_input": {"command": "rbw unlocked"}}, self.root)
+        no_sid = app_router.route_tool("claude", opened, self.root)
         self.assertFalse(no_sid.should_deny)
 
         # Unsafe-mode session file causes fail-open (no deny).
@@ -659,7 +669,7 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         sym_route = app_router.route_tool("claude", {**payload, "session_id": "s-sym"}, self.root)
         self.assertFalse(sym_route.should_deny)
 
-    def test_parallel_distinct_tool_updates_preserve_both_injected_ids(self):
+    def test_parallel_distinct_tool_updates_preserve_both_hints(self):
         p_vw = {"session_id": "s-par", "tool_name": "Bash", "tool_input": {"command": "rbw unlocked"}}
         _write(
             self.root / "apps/alpha/APP.md",
@@ -675,34 +685,32 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             f1, f2 = pool.submit(worker, p_vw), pool.submit(worker, p_al)
             r1, r2 = f1.result(), f2.result()
-        self.assertTrue(r1.should_deny and r2.should_deny)
+        self.assertIn("- `vaultwarden` (its command)", r1.context)
+        self.assertIn("- `alpha` (its command)", r2.context)
         key = app_router._session_hash("claude", p_vw)
         saved = json.loads((self.root / "hooks/state" / app_router.SESSIONS_DIR / f"{key}.json").read_text(encoding="utf-8"))
-        self.assertEqual(saved["injected"], ["alpha", "vaultwarden"])
+        self.assertEqual(saved["strong"], ["alpha", "vaultwarden"])
 
     def test_native_dispatch_codex_rtk_antigravity_merge_and_grok_compat(self):
         rtk_reply = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                             "updatedInput": {"command": "rtk rbw unlocked"}}}
         with mock.patch.object(native, "ROOT", self.root), \
              mock.patch.object(native, "budget", None), \
-             mock.patch.object(native.behavior, "rewrite_shell", return_value=rtk_reply), \
+             mock.patch.object(native.behavior, "rewrite_shell", side_effect=lambda _: copy.deepcopy(rtk_reply)), \
              mock.patch.object(native, "_mid_session_budget", return_value="[Budget]"):
-            # One-shot deny on Codex carries no updatedInput.
-            denied = native.dispatch("codex", {"hook_event_name": "PreToolUse", "session_id": "cx1",
-                                               "tool_name": "Bash", "tool_input": {"command": "rbw unlocked"}})
-            spec = denied["hookSpecificOutput"]
-            self.assertEqual(spec["permissionDecision"], "deny")
-            self.assertNotIn("updatedInput", spec)
-            # Retry preserves RTK updatedInput and budget context.
-            retried = native.dispatch("codex", {"hook_event_name": "PreToolUse", "session_id": "cx1",
-                                                "tool_name": "Bash", "tool_input": {"command": "rbw unlocked"}})
-            self.assertEqual(retried["hookSpecificOutput"]["updatedInput"]["command"], "rtk rbw unlocked")
-            self.assertIn("[Budget]", retried["hookSpecificOutput"]["additionalContext"])
+            # A hint on a shell command never refuses it, and keeps RTK's updatedInput and the budget context.
+            call = {"hook_event_name": "PreToolUse", "session_id": "cx1", "tool_name": "Bash", "tool_input": {"command": "rbw unlocked"}}
+            hinted = native.dispatch("codex", call)["hookSpecificOutput"]
+            self.assertEqual(hinted["updatedInput"]["command"], "rtk rbw unlocked")
+            self.assertIn("- `vaultwarden` (its command)", hinted["additionalContext"])
+            self.assertIn("[Budget]", hinted["additionalContext"])
+            again = native.dispatch("codex", call)["hookSpecificOutput"]
+            self.assertEqual(again["additionalContext"], "[Budget]")
             # Fail-open (missing session_id) preserves RTK updatedInput + non-blocking additionalContext + budget.
             fail_open = native.dispatch("codex", {"hook_event_name": "PreToolUse",
                                                   "tool_name": "Bash", "tool_input": {"command": "rbw unlocked"}})
             self.assertEqual(fail_open["hookSpecificOutput"]["updatedInput"]["command"], "rtk rbw unlocked")
-            self.assertIn("App `vaultwarden`", fail_open["hookSpecificOutput"]["additionalContext"])
+            self.assertIn("- `vaultwarden` (its command)", fail_open["hookSpecificOutput"]["additionalContext"])
             self.assertIn("[Budget]", fail_open["hookSpecificOutput"]["additionalContext"])
             # Router exception preserves RTK updatedInput and budget context.
             with mock.patch.object(app_router, "route_tool", side_effect=RuntimeError("boom")):
@@ -723,7 +731,7 @@ class SessionStateAndDispatchTests(unittest.TestCase):
                                                  "cwd": str(self.home), "lastUserInput": "open rimouski"})
             self.assertEqual(len(ag["injectSteps"]), 2)
             self.assertEqual(ag["injectSteps"][0]["systemMessage"]["systemMessage"], "[Budget]")
-            self.assertIn("App `omnivox`", ag["injectSteps"][1]["systemMessage"]["systemMessage"])
+            self.assertIn("`omnivox/cegep-rimouski` (name match)", ag["injectSteps"][1]["systemMessage"]["systemMessage"])
             # Antigravity PreToolUse fail-open without conversationId prints zero bytes.
             ag_fail = native.dispatch("antigravity", {"hookEventName": "PreToolUse", "cwd": str(self.home),
                                                       "toolCall": {"id": "t1", "name": "run_command",
@@ -740,7 +748,7 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")
 
-    def test_first_browser_call_is_answered_with_the_playbook_once_per_session(self):
+    def test_first_browser_call_is_stopped_with_the_reason_once_per_session(self):
         _seed_browser_app(self.root)
         arguments = {"url": "https://shop.example/orders"}
         shared = {"hook_event_name": "PreToolUse", "session_id": "b1",
@@ -756,9 +764,42 @@ class SessionStateAndDispatchTests(unittest.TestCase):
                     reply = first.get("hookSpecificOutput") or first
                     self.assertEqual(reply.get("permissionDecision") or reply.get("decision"), "deny")
                     reason = reply.get("permissionDecisionReason") or reply.get("reason")
-                    self.assertIn("Panel body.", reason)
-                    self.assertIn(app_router.RETRY_SUFFIX, reason)
+                    self.assertTrue(reason.startswith("[App router]\nUse the other browser.\nThese playbooks may be useful."))
+                    self.assertNotIn("Panel body.", reason)
                     self.assertEqual(native.dispatch(provider, payload), {})
+
+    def test_naming_the_panel_in_a_prompt_does_not_use_up_its_stop(self):
+        _seed_browser_app(self.root)
+        text = (self.root / "apps/panel/APP.md").read_text(encoding="utf-8")
+        _write(self.root / "apps/panel/APP.md", text.replace("[triggers]\n", '[triggers]\nexact = ["browser panel"]\n'))
+        prompt = {"session_id": "s-named", "prompt": "check my bill in the browser panel", "cwd": str(self.home)}
+        self.assertIn("- `panel` (name match)", app_router.route_prompt("claude", prompt, self.root))
+        opened = {"session_id": "s-named", "tool_name": "mcp__t3-code__preview_open", "tool_input": {"url": "https://shop.example"}}
+        self.assertTrue(app_router.route_tool("claude", opened, self.root).should_deny)
+        self.assertEqual(app_router.route_tool("claude", opened, self.root), app_router.ToolRoute("", False))
+
+    def test_antigravity_gets_a_tool_hint_at_its_next_step_and_never_at_stop(self):
+        shell = {"hookEventName": "PreToolUse", "conversationId": "ag-h", "cwd": str(self.home),
+                 "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": "rbw unlocked"}}}
+        step = {"hookEventName": "PreInvocation", "conversationId": "ag-h", "cwd": str(self.home), "lastUserInput": "go"}
+        with mock.patch.object(native, "ROOT", self.root), \
+             mock.patch.object(native, "budget", None), \
+             mock.patch.object(native, "_run_design_hook", return_value={}), \
+             mock.patch.object(native, "_mid_session_budget", return_value=None):
+            self.assertEqual(native.dispatch("antigravity", shell), {})
+            (delivered,) = native.dispatch("antigravity", step)["injectSteps"]
+            self.assertIn("- `vaultwarden` (its command)", delivered["systemMessage"]["systemMessage"])
+            self.assertEqual(native.dispatch("antigravity", step), {})
+            # Design feedback that fills the queue pushes out older feedback, never the hint.
+            native.dispatch("antigravity", {**shell, "conversationId": "ag-full"})
+            for number in range(native.ANTIGRAVITY_DESIGN_MAX_ITEMS + 2):
+                native._enqueue_antigravity_design("ag-full", f"finding {number}")
+            queued = native._drain_antigravity_design("ag-full")
+            self.assertEqual(len(queued), native.ANTIGRAVITY_DESIGN_MAX_ITEMS)
+            self.assertEqual(queued[0]["kind"], "hint")
+            native.dispatch("antigravity", {**shell, "conversationId": "ag-stop"})
+            stop = {"hookEventName": "Stop", "conversationId": "ag-stop", "cwd": str(self.home), "terminationReason": "NO_TOOL_CALL"}
+            self.assertEqual(native.dispatch("antigravity", stop), {})
 
     def test_unquoted_heredoc_literal_quotes_do_not_hide_rbw_substitution(self):
         # Single quotes and apostrophes are literal inside unquoted heredoc bodies.
@@ -917,70 +958,7 @@ class SessionStateAndDispatchTests(unittest.TestCase):
             {"session_id": "s-bad-url", "prompt": "check https://[::1 and omnivox", "cwd": str(self.home)},
             self.root,
         )
-        self.assertIn("App `omnivox`", injected)
-
-    def test_password_manager_is_named_until_the_session_has_its_playbook(self):
-        _write(self.root / "apps/shop/APP.md", '+++\nid = "shop"\ndescription = "Shop"\nrequires = ["password-manager"]\n[triggers]\nexact = ["shopapp"]\n+++\nShop\n')
-        _write(self.root / "apps/bank/APP.md", '+++\nid = "bank"\ndescription = "Bank"\nrequires = ["password-manager"]\n[triggers]\nexact = ["bankapp"]\n+++\nBank\n')
-        first = app_router.route_prompt("claude", {"session_id": "s-pm", "prompt": "open shopapp", "cwd": str(self.home)}, self.root)
-        self.assertIn("App `shop`", first)
-        self.assertIn(f"`{app_router.LOAD_COMMAND} <id>`:\n- `vaultwarden`: Vault status helper", first)
-        vault = app_router.route_prompt("claude", {"session_id": "s-pm", "prompt": "check vaultwarden", "cwd": str(self.home)}, self.root)
-        self.assertIn("Use vw.py status.", vault)
-        second = app_router.route_prompt("claude", {"session_id": "s-pm", "prompt": "open bankapp", "cwd": str(self.home)}, self.root)
-        self.assertIn("App `bank`", second)
-        self.assertNotIn("vaultwarden", second)
-
-    def test_playbooks_past_the_cap_are_named_and_delivered_on_the_next_match(self):
-        for name in ("aa", "bb", "cc"):
-            _write(self.root / f"apps/{name}/APP.md",
-                   f'+++\nid = "{name}"\ndescription = "Tool {name}"\n[triggers]\nexact = ["{name}-tool"]\n+++\n{name * 1500}\n')
-        prompt = {"session_id": "s-cap", "prompt": "use aa-tool, bb-tool and cc-tool", "cwd": str(self.home)}
-        first = app_router.route_prompt("claude", prompt, self.root)
-        self.assertLessEqual(len(first), app_router.MAX_RENDER_CHARS)
-        self.assertTrue(first.startswith("[App router · aa, bb]\n"))
-        self.assertIn("bb" * 1500, first)
-        self.assertNotIn("cc" * 1500, first)
-        self.assertIn("- `cc`: Tool cc", first)
-        second = app_router.route_prompt("claude", prompt, self.root)
-        self.assertTrue(second.startswith("[App router · cc]\n"))
-        self.assertIn("cc" * 1500, second)
-        self.assertEqual(app_router.route_prompt("claude", prompt, self.root), "")
-
-    def test_an_account_past_the_cap_is_named_even_when_the_session_has_its_app(self):
-        _write(self.root / "apps/aa/APP.md",
-               f'+++\nid = "aa"\ndescription = "Tool aa"\n[triggers]\nexact = ["aa-tool"]\n+++\n{"a" * 7000}\n')
-        _write(self.root / "apps/portal/APP.md", '+++\nid = "portal"\ndescription = "Portal"\n+++\nPortal body.\n')
-        for name in ("one", "two"):
-            _write(self.root / f"apps/portal/accounts/{name}.toml",
-                   f'id = "{name}"\nlabel = "Account {name}"\nprocedures = ["{name * 200}"]\n[triggers]\nexact = ["portal {name}"]\n')
-        both = {"session_id": "s-acct", "prompt": "aa-tool with portal two", "cwd": str(self.home)}
-        fresh = app_router.route_prompt("claude", {**both, "session_id": "s-fresh"}, self.root)
-        app_router.route_prompt("claude", {**both, "prompt": "open portal one"}, self.root)
-        later = app_router.route_prompt("claude", both, self.root)
-        for text in (fresh, later):
-            self.assertIn("a" * 7000, text)
-            self.assertNotIn("two" * 200, text)
-            self.assertIn("- `portal/two`: Account two", text)
-            self.assertNotIn("- `portal`:", text)
-        self.assertIn("two" * 200, app_router.route_prompt("claude", both, self.root))
-
-    def test_a_tool_call_matching_more_than_fits_ends_after_each_playbook_arrived(self):
-        for name in ("aa", "bb"):
-            _write(self.root / f"apps/{name}/APP.md",
-                   f'+++\nid = "{name}"\ndescription = "Tool {name}"\n[triggers]\nbinaries = ["{name}-cli"]\n+++\n{name * 2500}\n')
-        call = {"session_id": "s-tool-cap", "tool_name": "Bash", "tool_input": {"command": "aa-cli && bb-cli"}}
-        routes = [app_router.route_tool("claude", call, self.root) for _ in range(3)]
-        self.assertEqual([route.should_deny for route in routes], [True, True, False])
-        self.assertIn("aa" * 2500, routes[0].context)
-        self.assertIn("- `bb`: Tool bb", routes[0].context)
-        self.assertIn("bb" * 2500, routes[1].context)
-
-    def test_one_playbook_over_the_cap_is_still_delivered(self):
-        _write(self.root / "apps/huge/APP.md",
-               f'+++\nid = "huge"\ndescription = "Huge"\n[triggers]\nexact = ["huge-tool"]\n+++\n{"h" * app_router.MAX_RENDER_CHARS}\n')
-        text = app_router.route_prompt("claude", {"session_id": "s-huge", "prompt": "huge-tool", "cwd": str(self.home)}, self.root)
-        self.assertIn("h" * app_router.MAX_RENDER_CHARS, text)
+        self.assertIn("`omnivox/cegep-rimouski`", injected)
 
     def test_live_routing_excludes_apps_with_missing_or_cyclic_requires(self):
         shutil.rmtree(self.root / "apps/vaultwarden")
@@ -991,7 +969,7 @@ class SessionStateAndDispatchTests(unittest.TestCase):
         self.assertEqual(list(loaded), ["solo"])
         self.assertEqual(app_router.route_prompt("claude", {"session_id": "s-dep", "prompt": "open omnivox", "cwd": str(self.home)}, self.root), "")
         self.assertEqual(app_router.route_prompt("claude", {"session_id": "s-dep", "prompt": "open cyca", "cwd": str(self.home)}, self.root), "")
-        self.assertIn("App `solo`", app_router.route_prompt("claude", {"session_id": "s-dep", "prompt": "open soloapp", "cwd": str(self.home)}, self.root))
+        self.assertIn("`solo`", app_router.route_prompt("claude", {"session_id": "s-dep", "prompt": "open soloapp", "cwd": str(self.home)}, self.root))
 
 
 if __name__ == "__main__":

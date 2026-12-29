@@ -20,7 +20,7 @@ CASE_ROOT = Path("/routing-fixture")
 sys.path.insert(0, str(HERE.parents[1] / "home" / ".agents" / "hooks"))
 
 from app_router import (  # noqa: E402
-    AppManifest, RouteDecision, _render_injection, normalize_text,
+    AppManifest, RouteDecision, normalize_text, render_playbooks,
     select_candidates, validate_all,
 )
 
@@ -189,11 +189,13 @@ def route(manifests: dict[str, AppManifest], case: Case, policy: Policy,
     prediction = model.predict(case, policy.cutoff) if model is not None and eligible else None
     routed = labels if prediction is None else labels | (prediction & eligible)
     targets = decision.full_targets if routed == labels else addition_targets(routed)
-    tail, _, hinted = _render_injection(
-        manifests, targets, set(), list(decision.hint_targets),
-        tier=decision.tier,
-    )
-    return RoutingResult(routed, frozenset(target_label(manifests, label) for label in hinted), tail, prediction)
+    pasted = {f"{app}/{account}" if account else app for app, account in targets}
+    hints = [hint for hint in decision.hint_targets if hint.target_id not in pasted]
+    # The experiment measured pasted playbooks, so this still does, although the hook now sends only hints.
+    # `render_playbooks` lists the accounts of a matched app itself.
+    lines = [f"- {hint.target_id}: {hint.description}" for hint in hints if decision.tier == "weak"]
+    tail = "\n".join([render_playbooks(manifests, targets), *lines])
+    return RoutingResult(routed, frozenset(target_label(manifests, hint.target_id) for hint in hints), tail, prediction)
 
 
 def measure_bytes(value: str) -> int:

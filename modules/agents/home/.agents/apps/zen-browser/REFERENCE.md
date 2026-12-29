@@ -2,12 +2,24 @@
 
 What agents need to act is in [APP.md](APP.md).
 
+- `zen` is `python3 -I -B ~/.agents/apps/zen-browser/scripts/zen.py`. Every command takes `--run-dir DIR`, or reads it from `ZEN_RUN_DIR`; `start` wants a new or empty one. It holds `downloads/`, `screenshots/`, `zen.log` and `session.json`, all private to the user.
+- `start` also takes `--headless`, `--source-profile PATH`, `--cap-mb N`, `--idle-minutes N` and `--max-minutes N`. `text` takes `--max-chars N`. `status` reports the session's age and sizes.
+- **Output:** each command prints one JSON object. Addresses are printed without credentials, query values or fragments; paths stay. Nothing prints cookies or field values, and there is no command to run page scripts. A malformed CSS selector fails at once with `invalid_selector`.
+- **Popups:** `contexts` lists open pages; popups have `"popup": true`. Page commands act on the page last opened unless given `--context <id>`. `click` sends a real pointer click, so popup blockers let it open windows.
 - **Isolation:** By default `zen.py` starts a private headless Sway compositor (`WLR_BACKENDS=headless`, `xwayland disable`, `1280x800`, `gles2` with `pixman` fallback) inside the session's private `XDG_RUNTIME_DIR`, then launches real GUI Zen (`MOZ_ENABLE_WAYLAND=1`, `GDK_BACKEND=wayland`) against only that private Wayland socket — never touching the user's display, `DISPLAY`, `NIRI_SOCKET`, `SWAYSOCK`, D-Bus, crash reports, core dumps or sound (ALSA's default device is a null sink and PulseAudio points nowhere). Passing `--headless` launches Zen with `--headless` and `MOZ_HEADLESS=1` without Sway. Its profile is a fresh 0700 directory under `$TMPDIR/zen-agent-<uid>/`.
 - **Cleanup:** `stop` (which waits until the profile is deleted), 30 idle minutes, 4 hours in all, a signal or a crash of the supervisor all kill Zen and its private Sway compositor and delete the profile. If the supervisor is killed with SIGKILL, Zen dies via `PR_SET_PDEATHSIG` and Sway dies via a pipe-EOF guard (since `/usr/bin/sway`'s file capability clears `PR_SET_PDEATHSIG` on `execve`), and the next `start` deletes the leftover state.
 - **Extensions:** Zen's system policy (`browser` module) installs the user's extensions from addons.mozilla.org into every new profile, about 150 MB, over the first seconds. They start signed out.
 - **Size caps:** `--cap-mb` (default 512) caps the run directory and 1 GiB caps the browser state; both are checked five times a second. No single file Zen writes can pass the cap or 64 MiB, whichever is larger. Past a cap the session stops (`size_cap`).
-- **Cookies:**
+- **Cookies:** `start --domain example.com` copies the user's cookies for that domain and its subdomains from Zen's default profile (or `--source-profile`). Without `--domain` the browser starts signed out of everything.
+  - Cookies saved in a Zen container work too: for each domain, `start` copies only the container it was last used in, or the pages outside containers. To use another account, the user opens the site in its container first.
+  - Pass the site's registrable domain. Only common shared suffixes (`co.uk`, `github.io`, ...) are refused: no public suffix list ships here.
+  - Session cookies (no expiry) can't be copied, so sites that sign in with them start signed out.
   - A running Zen keeps its cookie database locked, so `start` copies it with its journal into the new profile, checks it, keeps the named domains' rows, and deletes the copy. A supervisor killed with SIGKILL during that copy leaves it for the next `start` to delete.
   - Copying all cookies isn't offered (`poipoi300/dotfiles#54`).
+- **`fill`** signs in with a vault item's user name and password, read through `vw.py`'s checks (`fill_login`) in the calling process, whose environment reaches `rbw-agent` as `vw.py` requires. It fills only a page that is:
+  - a top-level page whose address, without a `#` fragment, the item is saved for, as with `git-credential`;
+  - one form holding the user name field (text or email), the password field and a submit button, posting to the same HTTPS origin.
+- For a two-step sign-in (email page, then password page), `type` the user name on the first page; `fill` then works on the second if its form also holds the user name, as Amazon's does. Password pages without it and script-only forms don't match (`poipoi300/dotfiles#54`).
 - `fill` sets the values from a sandbox the page's scripts can't reach, checks the form again after the page's input handlers ran, and only then submits.
+- `open` on a download link returns once the download starts; a file still being written has a `.part` twin. Downloads are named by the site.
 - **Not a boundary:** while a session runs, any process of the user can drive it or read its profile. Other users can't drive the control socket (it checks the peer), and once started the supervisor holds Zen's only WebDriver BiDi session, until Zen is dead. In the moment between Zen opening its loopback port and the supervisor taking that session, another local user could connect first (`poipoi300/dotfiles#54`).

@@ -1500,10 +1500,12 @@ def _bounded(kind: type, low: float, high: float) -> Callable[[str], object]:
 def _build_parser() -> _SilentArgumentParser:
     parser = _SilentArgumentParser(prog="zen.py", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_SilentArgumentParser)
+    default_run_dir = os.environ.get("ZEN_RUN_DIR") or None
 
     def command(name: str, help_text: str, *, context: bool = True) -> argparse.ArgumentParser:
         sub = commands.add_parser(name, help=help_text)
-        sub.add_argument("--run-dir", required=True, help="The session's run directory, as given to start.")
+        sub.add_argument("--run-dir", required=not default_run_dir, default=default_run_dir,
+                         help="The session's run directory, as given to start (default: $ZEN_RUN_DIR).")
         if context:
             sub.add_argument("--context", type=_context_id, help="A page's context id from `contexts` (default: the last opened).")
         return sub

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Build, audit and render in headless Blender (the `blender-modeling` playbook).
+exec "$HOME/.agents/skills/blender-modeling/scripts/blender-cli" "$@"

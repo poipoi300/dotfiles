@@ -1,4 +1,4 @@
-"""Stdlib-only manifest loader, tiered app router, and cooperative rbw shell guardrail."""
+"""Stdlib-only manifest loader, playbook hints for prompts and tool calls, and cooperative rbw shell guardrail."""
 
 from __future__ import annotations
 
@@ -42,8 +42,8 @@ _RBW_WORD_RE = re.compile(r"\brbw\b")
 _RBW_TOKEN_RE = re.compile(r"(?:^|[\s/'\"=])rbw(?:$|[\s'\"])")
 _COMBINING_CATEGORY = "Mn"
 
-_APP_KEYS = frozenset({"id", "description", "requires", "triggers", "account_defaults"})
-_SKILL_KEYS = frozenset({"id", "description", "triggers"})
+_APP_KEYS = frozenset({"id", "description", "requires", "triggers", "stop", "account_defaults"})
+_SKILL_KEYS = frozenset({"id", "description", "triggers", "stop"})
 _APP_TRIGGER_KEYS = frozenset({"exact", "weak", "domains", "binaries", "repos", "tools"})
 _ACCOUNT_TRIGGER_KEYS = frozenset({"exact", "weak", "domains", "repos"})
 _ACCOUNT_DEFAULTS_KEYS = frozenset({"preferences", "procedures", "settings"})
@@ -85,17 +85,15 @@ _RBW_PROSE_ALLOW = frozenset({
 
 RBW_DENY_MESSAGE = (
     "Direct rbw command blocked by the cooperative secret-exposure guardrail. "
-    "Use `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py` instead: `status` for the lock state, "
-    "`list` to find an item, `get <id>` to read one field, and `add`/`edit` to write items. "
+    "Use `vw` instead: `vw status` for the lock state, `vw list` to find an item, `vw exec` to hand a program a secret, "
+    "`vw get <id>` to read one field, and `vw add`/`vw edit` to write items (`playbook vaultwarden`). "
     "Only the user runs `rbw config set`, `rbw login`, and `rbw unlock`, in their own terminal."
 )
-RETRY_SUFFIX = "App playbook injected for this session; follow it and retry the call if still needed."
 
-# Providers cut long text, and what they cut is what the agent never reads. Claude Code shows the first
-# 2,000 characters of an injection over 10,000, Codex the ends of one over 2,500 tokens, and Antigravity
-# the last 8,000 characters of a command's output, such as that of the `apps` skill's `apps.py`.
+# `~/.local/bin/playbook` runs the `apps` skill's `apps.py`, which prints playbooks through `render_playbooks`.
+# Antigravity shows an agent only the last 8,000 characters of a command's output.
+OPEN_COMMAND = "playbook"
 MAX_RENDER_CHARS = 7_500
-LOAD_COMMAND = "python3 -I -B ~/.agents/skills/apps/scripts/apps.py"
 
 SESSION_RETENTION_SECONDS = 7 * 86400
 LOG_ROTATE_BYTES = 2 * 1024 * 1024
@@ -160,6 +158,7 @@ class AppManifest:
     body: str
     path: Path
     is_skill: bool = False
+    stop: str | None = None
 
     @property
     def display_path(self) -> str:
@@ -171,7 +170,7 @@ class AppManifest:
 class HintTarget:
     target_id: str
     description: str
-    display_path: str
+    reason: str = "keyword match"
 
 
 @dataclass(frozen=True)
@@ -180,6 +179,7 @@ class RouteDecision:
     full_targets: tuple[tuple[str, str | None], ...]
     hint_targets: tuple[HintTarget, ...]
     signals: tuple[str, ...]
+    reasons: tuple[str, ...] = ()  # why each full target matched
 
 
 @dataclass(frozen=True)
@@ -396,6 +396,9 @@ def _load_app_dir(app_dir: Path, *, is_skill: bool = False) -> AppManifest:
     for dep in requires:
         _validate_id(dep, dep, "requires target")
     triggers = _parse_triggers(table.get("triggers"), _APP_TRIGGER_KEYS, f"{manifest_path}.triggers")
+    stop = _optional_str(table.get("stop"), f"{manifest_path}.stop")
+    if (stop is None) != (not triggers.tools):
+        raise ManifestError(f"{manifest_path}: 'stop' and tool triggers need each other: the text is why the call was refused")
     if is_skill and triggers == TriggerSet():
         raise ManifestError(f"{manifest_path}: routed skills need at least one trigger")
     defaults_raw = table.get("account_defaults")
@@ -430,6 +433,7 @@ def _load_app_dir(app_dir: Path, *, is_skill: bool = False) -> AppManifest:
         body=body,
         path=manifest_path,
         is_skill=is_skill,
+        stop=stop,
     )
 
 
@@ -884,7 +888,6 @@ def _account_hint(manifest: AppManifest, account: AccountSpec) -> HintTarget:
     return HintTarget(
         target_id=f"{manifest.id}/{account.id}",
         description=f"{account.label} ({account.url})" if account.url else account.label,
-        display_path=f"~/.agents/apps/{manifest.id}/accounts/{account.id}.toml",
     )
 
 
@@ -892,8 +895,12 @@ def _app_hint(manifest: AppManifest) -> HintTarget:
     return HintTarget(
         target_id=manifest.id,
         description=manifest.description,
-        display_path=manifest.display_path,
     )
+
+
+_REASONS = {
+    "exact": "name match", "domain": "site match", "repo": "this repository", "binary": "its command", "tool": "browser panel",
+}
 
 
 def select_candidates(
@@ -918,6 +925,7 @@ def select_candidates(
     tool_set = set(tools)
 
     full_targets: list[tuple[str, str | None]] = []
+    reasons: list[str] = []
     exact_hints: list[HintTarget] = []
     weak_hints: list[HintTarget] = []
     exact_signals: list[str] = []
@@ -941,6 +949,7 @@ def select_candidates(
             app_signals.append("app.tool")
 
         matched_accounts: list[str] = []
+        acct_reasons: list[str] = []
         for account_id in sorted(manifest.accounts):
             account = manifest.accounts[account_id]
             acct_signals: list[str] = []
@@ -954,10 +963,14 @@ def select_candidates(
                 acct_signals.append("account.repo")
             if acct_signals:
                 matched_accounts.append(account_id)
+                acct_reasons.extend(acct_signals)
                 exact_signals.extend(acct_signals)
 
         if app_signals:
             exact_signals.extend(app_signals)
+        if app_signals or matched_accounts:
+            signal = "app.tool" if "app.tool" in app_signals else (app_signals or acct_reasons)[0]
+            reasons.append(_REASONS[signal.partition(".")[2]])
 
         if len(matched_accounts) == 1:
             full_targets.append((app_id, matched_accounts[0]))
@@ -985,13 +998,12 @@ def select_candidates(
                         weak_hints.append(_account_hint(manifest, account))
 
     if full_targets:
-        # The choice of browser goes before the site's own playbook, which may name a way to use one.
-        full_targets.sort(key=lambda target: not tool_set.intersection(manifests[target[0]].triggers.tools))
         return RouteDecision(
             tier="exact",
             full_targets=tuple(full_targets),
             hint_targets=tuple(exact_hints),
             signals=_dedupe_order(exact_signals),
+            reasons=tuple(reasons),
         )
     if weak_hints:
         return RouteDecision(
@@ -1079,93 +1091,81 @@ def _format_defaults_block(manifest: AppManifest) -> str:
     return "\n".join(lines)
 
 
-def _render_playbook(manifest: AppManifest, account_id: str | None, already_injected: set[str]) -> tuple[str, list[str]]:
-    """Return one playbook's text and the ids it delivers, leaving out what the session already has."""
+def _render_playbook(manifest: AppManifest, account_id: str | None, *, with_body: bool) -> str:
     parts: list[str] = []
-    ids: list[str] = []
-    if manifest.id not in already_injected:
+    if with_body:
         parts.append(f"## {'Skill' if manifest.is_skill else 'App'} `{manifest.id}` (`{manifest.display_path}`)")
         if account_id is None:
             parts.append(_format_defaults_block(manifest))
-        parts.append(manifest.body)
-        ids.append(manifest.id)
-    account = manifest.accounts.get(account_id) if account_id is not None else None
-    if account is not None and f"{manifest.id}/{account_id}" not in already_injected:
-        parts.append(_format_account_block(account))
-        ids.append(f"{manifest.id}/{account_id}")
-    return "\n\n".join(filter(None, parts)), ids
+        parts += [manifest.stop or "", manifest.body]
+    if account_id is not None:
+        parts.append(_format_account_block(manifest.accounts[account_id]))
+    return "\n\n".join(filter(None, parts))
 
 
-def _render_injection(
-    manifests: dict[str, AppManifest],
-    targets: Iterable[tuple[str, str | None]],
-    already_injected: set[str],
-    hints: list[HintTarget],
-    *,
-    tier: str,
-) -> tuple[str, list[str], list[str]]:
-    """Render the targets' playbooks, and name the ones they require instead of pasting them.
+def render_playbooks(manifests: dict[str, AppManifest], targets: Iterable[tuple[str, str | None]]) -> str:
+    """Render playbooks for ``(app, account)`` targets, and name the ones they require.
 
+    An app named without an account gets its only account, or a list of its accounts to choose from.
     Playbooks past ``MAX_RENDER_CHARS`` are named too, last ones first, so providers cut nothing.
     """
-    expanded = _expand_requires(manifests, targets)
-    chosen = set(targets)
-    playbooks: list[tuple[tuple[str, str | None], str, list[str]]] = []
-    delivered = set(already_injected)
+    chosen: list[tuple[str, str | None]] = []
+    choices: list[HintTarget] = []
+    for app_id, account_id in targets:
+        accounts = manifests[app_id].accounts if account_id is None else {}
+        chosen.append((app_id, next(iter(accounts)) if len(accounts) == 1 else account_id))
+        if len(accounts) > 1:
+            choices += [_account_hint(manifests[app_id], accounts[a]) for a in sorted(accounts)]
+    expanded = _expand_requires(manifests, chosen)
+    playbooks: list[tuple[tuple[str, str | None], str]] = []
     for app_id, account_id in expanded:
         if (app_id, account_id) in chosen:
-            text, ids = _render_playbook(manifests[app_id], account_id, delivered)
-            if text:
-                playbooks.append(((app_id, account_id), text, ids))
-                delivered.update(ids)
+            with_body = all(app_id != done for (done, _), _ in playbooks)
+            if with_body or account_id is not None:
+                playbooks.append(((app_id, account_id), _render_playbook(manifests[app_id], account_id, with_body=with_body)))
 
-    def assemble(count: int) -> tuple[str, list[str], list[str]]:
-        emitted_ids = [target_id for _, _, ids in playbooks[:count] for target_id in ids]
-        covered = already_injected | set(emitted_ids)
-        dropped = {target for target, _, _ in playbooks[count:]}
-        dropped_apps = {app_id for app_id, _ in dropped}
+    def assemble(count: int) -> str:
+        shown = [target for target, _ in playbooks[:count]]
+        dropped = [target for target, _ in playbooks[count:]]
+        known_apps = {app_id for app_id, _ in chosen}
         named = [
             _account_hint(manifests[app_id], manifests[app_id].accounts[account_id]) if account_id else _app_hint(manifests[app_id])
-            for app_id, account_id in expanded if count and (
-                (app_id, account_id) in dropped
-                or ((app_id, account_id) not in chosen and app_id not in covered | dropped_apps))
+            for app_id, account_id in expanded
+            if (app_id, account_id) in dropped or app_id not in known_apps
         ]
-        sections = [text for _, text, _ in playbooks[:count]]
-        if named:
-            sections.append("\n".join([
-                f"These playbooks go with the above. Before using what one covers, load it with `{LOAD_COMMAND} <id>`:",
-                *(f"- `{hint.target_id}`: {hint.description}" for hint in named),
-            ]))
-        shown_hints = [hint for hint in hints if hint.target_id not in covered]
-        if shown_hints:
-            heading = "Matching accounts (disambiguate before acting):" if tier == "exact" else "Possible app playbooks:"
-            sections.append("\n".join([
-                heading, *(f"- `{h.target_id}`: {h.description} (read `{h.display_path}`)" for h in shown_hints)]))
-        if not sections:
-            return "", [], []
-        hinted_ids = [hint.target_id for hint in shown_hints]
-        return f"[App router · {', '.join(emitted_ids or hinted_ids)}]\n" + "\n\n".join(sections), emitted_ids, hinted_ids
+        shown_ids = {f"{app_id}/{account_id}" for app_id, account_id in shown}
+        sections = [text for _, text in playbooks[:count]]
+        for heading, hints in (
+            (f"These playbooks go with the above. Before using what one covers, open it with `{OPEN_COMMAND} <id>`:", named),
+            ("Accounts (choose one before acting):", [hint for hint in choices if hint.target_id not in shown_ids]),
+        ):
+            if hints:
+                sections.append("\n".join([heading, *(f"- `{hint.target_id}`: {hint.description}" for hint in hints)]))
+        return "\n\n".join(sections)
 
     count = len(playbooks)
-    while count > 1 and len(assemble(count)[0]) > MAX_RENDER_CHARS:
+    while count > 1 and len(assemble(count)) > MAX_RENDER_CHARS:
         count -= 1
     return assemble(count)
 
 
-def render_playbooks(manifests: dict[str, AppManifest], targets: Iterable[tuple[str, str | None]]) -> str:
-    """Render playbooks for ``(app, account)`` targets as the hook does, without session dedupe.
+def _route_hints(manifests: dict[str, AppManifest], decision: RouteDecision) -> list[HintTarget]:
+    if decision.tier != "exact":
+        return list(decision.hint_targets)
+    return [
+        HintTarget(f"{app_id}/{account_id}" if account_id else app_id, manifests[app_id].description, reason)
+        for (app_id, account_id), reason in zip(decision.full_targets, decision.reasons, strict=True)
+    ]
 
-    An app named without an account gets its only account, or a list of its accounts to choose from.
-    """
-    chosen: list[tuple[str, str | None]] = []
-    hints: list[HintTarget] = []
-    for app_id, account_id in targets:
-        manifest = manifests.get(app_id)
-        accounts = sorted(manifest.accounts) if manifest is not None and account_id is None else []
-        chosen.append((app_id, accounts[0] if len(accounts) == 1 else account_id))
-        if len(accounts) > 1:
-            hints += [_account_hint(manifest, manifest.accounts[a]) for a in accounts]
-    return _render_injection(manifests, chosen, set(), hints, tier="exact")[0]
+
+def _format_hints(hints: list[HintTarget], notes: Iterable[str] = ()) -> str:
+    if not hints:
+        return ""
+    return "\n".join([
+        "[App router]", *notes,
+        f"These playbooks may be useful. Open the ones you need with `{OPEN_COMMAND} <id>`:",
+        *(f"- `{hint.target_id}` ({hint.reason}): {hint.description}" for hint in hints),
+    ])
 
 
 def _check_private_dir_fd(fd: int, *, tighten: bool) -> None:
@@ -1346,18 +1346,18 @@ def _append_log(root: Path, row: dict) -> None:
 
 
 def _log_row(provider: str, event: str, session_key: str | None, decision: RouteDecision,
-             injected: list[str], hinted: list[str]) -> dict:
+             hints: list[HintTarget], *, stopped: bool = False) -> dict:
     matched = [f"{a}/{b}" if b else a for a, b in decision.full_targets] or [h.target_id for h in decision.hint_targets]
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "at": time.time(),
         "provider": provider,
         "event": event,
         "session_hash": session_key,
         "tier": decision.tier,
         "matched": matched,
-        "injected": injected,
-        "hinted": hinted,
+        "hinted": [hint.target_id for hint in hints],
+        "stopped": stopped,
         "signals": list(decision.signals),
     }
 
@@ -1383,7 +1383,7 @@ def _open_child_private_dir(parent_fd: int, name: str, *, create: bool, tighten:
 
 
 def reset_session(provider: str, payload: dict, root: Path) -> None:
-    """Clear injected/hinted dedupe state for a compacted or cleared session."""
+    """Forget which hints a compacted or cleared session has had."""
     key = _session_hash(provider, payload)
     if key is None:
         return
@@ -1401,8 +1401,40 @@ def reset_session(provider: str, payload: dict, root: Path) -> None:
         return
 
 
+def _claim_hints(root: Path, key: str, hints: list[HintTarget], *, strong: bool,
+                 prompt_key: str | None = None) -> tuple[list[HintTarget], bool]:
+    """Return the hints this session hasn't had and record them, and whether the prompt only repeats the last one.
+
+    A strong match is shown even after a keyword match named the same playbook. A refused browser call counts
+    on its own, so naming the panel in a prompt doesn't use up its refusal.
+    """
+    def kind(hint: HintTarget) -> str:
+        return "stopped" if hint.reason == _REASONS["tool"] else "strong" if strong else "weak"
+
+    with (open_private_dir(root, "hooks", "state", create=True, tighten_from=2) as state_fd,
+          locked_file(state_fd, SESSIONS_LOCK),
+          _open_child_private_dir(state_fd, SESSIONS_DIR, create=True) as sessions_fd):
+        state = read_private_dir_json(sessions_fd, f"{key}.json") or {}
+        had = {name: {item for item in state.get(name) or [] if isinstance(item, str)} for name in ("strong", "weak", "stopped")}
+        seen = {**had, "weak": had["strong"] | had["weak"]}
+        new = [hint for hint in hints if hint.target_id not in seen[kind(hint)]]
+        last_key = state.get("last_prompt_key")
+        repeated = not new and prompt_key is not None and prompt_key == last_key
+        if new or (prompt_key is not None and not repeated):
+            for hint in new:
+                had[kind(hint)].add(hint.target_id)
+            write_private_dir_json(sessions_fd, f"{key}.json", {
+                "schema_version": 2,
+                "updated_at": time.time(),
+                **{name: sorted(ids) for name, ids in had.items()},
+                "last_prompt_key": last_key if prompt_key is None else prompt_key,
+            })
+        _prune_sessions(sessions_fd, time.time())
+    return new, repeated
+
+
 def route_prompt(provider: str, payload: dict, root: Path) -> str:
-    """Route a user prompt (or Antigravity PreInvocation ``last_user_input``) to app context or hints."""
+    """Name the playbooks a user prompt (or Antigravity PreInvocation ``last_user_input``) matches."""
     manifests = load_manifests(root / "apps", skills_root=root / "skills")
     if not manifests:
         return ""
@@ -1412,56 +1444,26 @@ def route_prompt(provider: str, payload: dict, root: Path) -> str:
                          flags=re.DOTALL)
     cwd = _resolve_cwd(payload)
     decision = select_candidates(manifests, prompt_text, cwd)
+    hints = _route_hints(manifests, decision)
     key = _session_hash(provider, payload)
-    cwd_text = cwd.as_posix() if cwd is not None else ""
-    prompt_key = hashlib.sha256(f"{prompt_text}\0{cwd_text}".encode("utf-8")).hexdigest()
-
-    if key is None:
-        text, emitted_ids, emitted_hints = _render_injection(
-            manifests, decision.full_targets, set(), list(decision.hint_targets), tier=decision.tier,
-        )
-        _append_log(root, _log_row(provider, "prompt", None, decision, emitted_ids, emitted_hints))
-        return text
-
-    should_log = True
-    try:
-        with open_private_dir(root, "hooks", "state", create=True, tighten_from=2) as state_fd:
-            with locked_file(state_fd, SESSIONS_LOCK):
-                with _open_child_private_dir(state_fd, SESSIONS_DIR, create=True) as sessions_fd:
-                    state = read_private_dir_json(sessions_fd, f"{key}.json") or {}
-                    injected = {item for item in state.get("injected", []) if isinstance(item, str)}
-                    hinted = {item for item in state.get("hinted", []) if isinstance(item, str)}
-                    unseen_hints = [h for h in decision.hint_targets if h.target_id not in hinted]
-                    text, emitted_ids, emitted_hints = _render_injection(
-                        manifests, decision.full_targets, injected, unseen_hints, tier=decision.tier,
-                    )
-                    last_key = state.get("last_prompt_key")
-                    if not emitted_ids and not emitted_hints and last_key == prompt_key:
-                        should_log = False
-                    else:
-                        new_state = {
-                            "schema_version": 1,
-                            "updated_at": time.time(),
-                            "injected": sorted(injected | set(emitted_ids)),
-                            "hinted": sorted(hinted | set(emitted_hints)),
-                            "last_prompt_key": prompt_key,
-                        }
-                        write_private_dir_json(sessions_fd, f"{key}.json", new_state)
-                    _prune_sessions(sessions_fd, time.time())
-    except (OSError, TimeoutError):
-        text, emitted_ids, emitted_hints = _render_injection(
-            manifests, decision.full_targets, set(), list(decision.hint_targets), tier=decision.tier,
-        )
-
-    if should_log:
-        _append_log(root, _log_row(provider, "prompt", key, decision, emitted_ids, emitted_hints))
-    return text
+    repeated = False
+    if key is not None:
+        cwd_text = cwd.as_posix() if cwd is not None else ""
+        prompt_key = hashlib.sha256(f"{prompt_text}\0{cwd_text}".encode("utf-8")).hexdigest()
+        try:
+            hints, repeated = _claim_hints(root, key, hints, strong=decision.tier == "exact", prompt_key=prompt_key)
+        except (OSError, TimeoutError):
+            pass  # a repeated hint is better than none
+    if not repeated:
+        _append_log(root, _log_row(provider, "prompt", key, decision, hints))
+    return _format_hints(hints)
 
 
 def route_tool(provider: str, payload: dict, root: Path) -> ToolRoute:
-    """Best-effort one-shot PreToolUse injection for registered shell binaries, URL hosts, or browser tools.
+    """Name the playbooks a tool call matches, once per session: registered shell binaries, URL hosts, or browser tools.
 
     A browser tool counts only when it opens a page beyond this machine: a local dev server needs no sign-in.
+    Its playbook's ``stop`` text refuses that first call, unless the session can't record that it did.
     """
     manifests = load_manifests(root / "apps", skills_root=root / "skills")
     if not manifests:
@@ -1469,15 +1471,11 @@ def route_tool(provider: str, payload: dict, root: Path) -> ToolRoute:
     hosts: set[str] = set()
     binaries: set[str] = set()
     tools: set[str] = set()
-    tool_name = payload.get("tool_name")
-    if tool_name == "Bash":
+    if payload.get("tool_name") == "Bash":
         tool_input = payload.get("tool_input")
         if not isinstance(tool_input, dict) or not isinstance(tool_input.get("command"), str):
             return ToolRoute("", False)
-        commands = _parse_normalized_commands(tool_input["command"], _resolve_cwd(payload))
-        if not commands:
-            return ToolRoute("", False)
-        for argv in commands:
+        for argv in _parse_normalized_commands(tool_input["command"], _resolve_cwd(payload)) or ():
             binaries.add(Path(argv[0]).name)
             hosts.update(_extract_shell_urls(argv))
     else:
@@ -1490,42 +1488,19 @@ def route_tool(provider: str, payload: dict, root: Path) -> ToolRoute:
     decision = select_candidates(manifests, "", None, hosts=hosts, binaries=binaries, tools=tools, exact_only=True)
     if decision.tier != "exact":
         return ToolRoute("", False)
+    hints = _route_hints(manifests, decision)
     key = _session_hash(provider, payload)
-    if key is None:
-        text, emitted_ids, emitted_hints = _render_injection(
-            manifests, decision.full_targets, set(), list(decision.hint_targets), tier="exact",
-        )
-        _append_log(root, _log_row(provider, "tool", None, decision, emitted_ids, emitted_hints))
-        return ToolRoute(text, False)
-
-    persisted = False
-    try:
-        with open_private_dir(root, "hooks", "state", create=True, tighten_from=2) as state_fd:
-            with locked_file(state_fd, SESSIONS_LOCK):
-                with _open_child_private_dir(state_fd, SESSIONS_DIR, create=True) as sessions_fd:
-                    state = read_private_dir_json(sessions_fd, f"{key}.json") or {}
-                    injected = {item for item in state.get("injected", []) if isinstance(item, str)}
-                    hinted = {item for item in state.get("hinted", []) if isinstance(item, str)}
-                    unseen_hints = [h for h in decision.hint_targets if h.target_id not in hinted]
-                    text, emitted_ids, emitted_hints = _render_injection(
-                        manifests, decision.full_targets, injected, unseen_hints, tier="exact",
-                    )
-                    if not emitted_ids and not emitted_hints:
-                        return ToolRoute("", False)
-                    new_state = {
-                        "schema_version": 1,
-                        "updated_at": time.time(),
-                        "injected": sorted(injected | set(emitted_ids)),
-                        "hinted": sorted(hinted | set(emitted_hints)),
-                        "last_prompt_key": state.get("last_prompt_key"),
-                    }
-                    write_private_dir_json(sessions_fd, f"{key}.json", new_state)
-                    persisted = True
-                    _prune_sessions(sessions_fd, time.time())
-    except (OSError, TimeoutError):
-        text, emitted_ids, emitted_hints = _render_injection(
-            manifests, decision.full_targets, set(), list(decision.hint_targets), tier="exact",
-        )
-
-    _append_log(root, _log_row(provider, "tool", key, decision, emitted_ids, emitted_hints))
-    return ToolRoute(f"{text}\n\n{RETRY_SUFFIX}" if persisted and text else text, persisted and bool(text))
+    recorded = False
+    if key is not None:
+        try:
+            hints, _ = _claim_hints(root, key, hints, strong=True)
+            recorded = True
+        except (OSError, TimeoutError):
+            pass
+    if not hints:
+        return ToolRoute("", False)
+    stops = [stop for hint in hints if hint.reason == _REASONS["tool"]
+             and (stop := manifests[hint.target_id.partition("/")[0]].stop)]
+    should_stop = recorded and bool(stops)
+    _append_log(root, _log_row(provider, "tool", key, decision, hints, stopped=should_stop))
+    return ToolRoute(_format_hints(hints, stops), should_stop)

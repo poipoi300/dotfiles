@@ -4,13 +4,14 @@ What agents need to act is in [APP.md](APP.md).
 
 ## Setup
 
+- `vw` is `python3 -I -B ~/.agents/apps/vaultwarden/scripts/vw.py`. Git helpers use the full command, so they also work where `~/.local/bin` isn't on `PATH`.
 - Uses `rbw` (`rbw-poipoi` local build from upstream 1.15.0 with the Vaultwarden 1.37 `encryptedFor` fix and `rbw edit --totp`) connected to the user's configured Vaultwarden account.
 - The user runs setup, login and unlock in their own terminal, so the master password and `pinentry` prompts never pass through an agent:
   - `rbw config set base_url <url>`
   - `rbw config set email <email>`
   - `rbw config set lock_timeout 2592000` (30 days: the vault stays unlocked until reboot or logout)
   - `rbw login`
-  - `rbw unlock` (prompts through the configured `pinentry` binary; raw stdin redirection does not supply the passphrase)
+  - `rbw unlock` (needed once after each boot; prompts through the configured `pinentry` binary; raw stdin redirection does not supply the passphrase)
 - The user set `pinentry` to `pinentry-tty` so login and unlock work from a terminal alone, including T3's terminal on a phone.
 - On hooked providers (Claude Code, Codex, Antigravity, Grok), `PreToolUse` runs a cooperative allowlist guardrail blocking direct `rbw` commands that print secrets, trigger login/unlock, or dump config, so reads go through `vw.py`. It is not a security sandbox against arbitrary subprocesses while `rbw-agent` is unlocked, and providers without shared hooks (OpenCode, Zed) do not run it.
 
@@ -23,6 +24,7 @@ What agents need to act is in [APP.md](APP.md).
 - also skip or refuse items that look like Vaultwarden's own login, in every command: names like Vaultwarden or Bitwarden in any spelling, and any address on a Bitwarden host or a host of the server `rbw` logs in to, in any IDNA, IPv6 or numeric IPv4 spelling a browser accepts;
 - read and edit items by their exact id, and check that `rbw` returned that item;
 - refuse items with master password re-prompt, since reading or editing them opens `pinentry`. The user can turn re-prompt off on an item to share it.
+- `add` and `edit` take secrets as `--password-file` or `--password-env`, `--notes-file` or `--notes-env`, `--totp-file` or `--totp-env`, or `--stdin-json`; `edit` also takes `--append-notes-file` and `--append-notes-env`, and `add` takes `--folder`. They never print a secret back.
 - `add` also checks metadata (`name`, `username`, `folder`, `uris`) against the master password. `--totp-*` validates the TOTP spec before writing to the native Login authenticator key field (`rbw edit --totp`). `--*-env` variables are stripped from `rbw`'s child environment before writing.
 - Notes containing `#`-prefixed lines are refused because `rbw`'s parser drops them, which would lose data silently. Only Login and Secure Note items can be edited. Deletion (`rbw remove`) stays intentionally unavailable to agents.
 - `list` shows each saved address without its user, password, query or fragment, and leaves out addresses where those can't be told apart, such as a saved password with an unencoded `/`, `?` or `#`.
@@ -34,8 +36,12 @@ What agents need to act is in [APP.md](APP.md).
 
 ## Handing secrets to programs
 
-- `git-credential` answers only `get`, and only for the item's user name if git names one. For any other site or user it prints nothing, so git moves on to its next helper. `store` and `erase` do nothing, so the vault stays the only copy. Its own errors (`locked`, `excluded` and the like) go to stderr as JSON.
+- Set the git helper for the one host, from the repository, and run git with `GIT_TERMINAL_PROMPT=0`. An item with no user name sends only the password: put the user name in the remote URL.
+- `git-credential` answers only `get`, only for an HTTPS host the item's saved addresses allow, and only for the item's user name if git names one. For any other site or user it prints nothing, so git moves on to its next helper. `store` and `erase` do nothing, so the vault stays the only copy. Its own errors (`locked`, `excluded` and the like) go to stderr as JSON.
+- `exec` replaces itself with the command. Use it where the program reads the variable itself, or let a shell inside the command expand it, as in `-- sh -c 'curl -u "$U:$P" https://...'`.
 - `exec` names fields as `get` does. Its own errors go to stderr as JSON with exit status 125, or 126 if the command can't start and 127 if it isn't found. Otherwise the status is the command's.
+- These keep secrets out of an agent's context when used as intended; they are not a boundary: a command that prints the variable shows the secret.
+- `get --field totp` returns the current authenticator code and the seconds it stays valid.
 
 ## Troubleshooting
 

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Find leaked API keys and check which still work (the `key-rotation` playbook).
+exec python3 -I -B "$HOME/.agents/apps/key-rotation/scripts/keyprobe.py" "$@"

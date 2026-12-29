@@ -593,6 +593,14 @@ class CliTests(unittest.TestCase):
                 self.assertEqual((code, report["reason"]), (1, "invalid_arguments"))
                 self.assertNotIn("dummy-secret", json.dumps(report))
 
+    def test_run_dir_can_come_from_the_environment(self):
+        with mock.patch.dict(zen.os.environ, {"ZEN_RUN_DIR": str(self.root)}):
+            self.assertEqual(self.run_cli("contexts")[1], self.run_cli("contexts", "--run-dir", str(self.root))[1])
+            self.assertNotEqual(self.run_cli("contexts")[1]["reason"], "invalid_arguments")
+        with mock.patch.dict(zen.os.environ):
+            zen.os.environ.pop("ZEN_RUN_DIR", None)
+            self.assertEqual(self.run_cli("contexts")[1]["reason"], "invalid_arguments")
+
     def test_start_checks_domains_and_run_dir_before_launching(self):
         with mock.patch.object(zen.subprocess, "Popen") as launched:
             code, report = self.run_cli("start", "--run-dir", str(self.root / "r"), "--domain", "co.uk")

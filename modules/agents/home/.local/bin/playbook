@@ -1,0 +1,3 @@
+#!/bin/sh
+# Print app and site playbooks, or list them (the `apps` skill).
+exec python3 -I -B "$HOME/.agents/skills/apps/scripts/apps.py" "$@"

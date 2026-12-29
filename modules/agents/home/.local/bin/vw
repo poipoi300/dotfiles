@@ -1,0 +1,3 @@
+#!/bin/sh
+# Use the password vault without exposing the master password (the `vaultwarden` playbook).
+exec python3 -I -B "$HOME/.agents/apps/vaultwarden/scripts/vw.py" "$@"
