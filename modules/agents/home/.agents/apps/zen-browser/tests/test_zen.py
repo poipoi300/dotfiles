@@ -422,6 +422,7 @@ class UrlTests(unittest.TestCase):
     def test_printed_urls_drop_credentials_query_values_and_fragments(self):
         cases = {
             "https://user:pw@x.test:8443/a/b?code=abc&state=xyz#access_token=t": "https://x.test:8443/a/b?code=&state=",
+            "https://x.test/cb?" + "X" * 160 + "=": "https://x.test/cb?<redacted>=",
             "https://x.test/cb?token": "https://x.test/cb?token=",
             "https://x.test/": "https://x.test/",
             "https://x.test/items/42/download-direct/99/a8F3k2P9xQ1mZ7vL0nR4tW6y?order=1":

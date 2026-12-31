@@ -36,7 +36,7 @@ import tempfile
 import threading
 import time
 from typing import NoReturn
-from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 import sqlite3
 
 # abspath, not resolve(): keep the deployed ~/.agents paths across arcus per-file symlinks.
@@ -506,7 +506,11 @@ def redact_url(url: object) -> str:
         return f"{parts.scheme}:" if parts.scheme else ""
     host = parts.hostname or ""
     netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port is not None else "")
-    query = "&".join(f"{quote(key, safe='')}=" for key, _ in parse_qsl(parts.query, keep_blank_values=True))
+    # Some portals put an opaque verification string in the query *name*.
+    query = "&".join(
+        f"{key}=" if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}", key) else "<redacted>="
+        for key, _ in parse_qsl(parts.query, keep_blank_values=True)
+    )
     return urlunsplit((parts.scheme, netloc, _vault().redact_url_path(parts.path), query, ""))
 
 
