@@ -438,6 +438,32 @@ class UploadTests(unittest.TestCase):
             })
 
 
+class NamedProfileTests(unittest.TestCase):
+    def test_profile_conflicts_fail_before_import_or_launch(self):
+        for opts in (dict(source_profile=Path("/unused")), dict(container="default"),
+                     dict(domains=["example.test"])):
+            with tempfile.TemporaryDirectory() as tmp:
+                run = Path(tmp) / "run"
+                with self.assertRaises(zen.ZenError) as err:
+                    zen.start_session(run, profile_name="shop", zen_binary=Path("/unused"), **opts)
+                self.assertEqual(err.exception.reason, "profile_conflict")
+                self.assertFalse(run.exists())
+
+    def test_private_directory_and_invalid_names(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, XDG_STATE_HOME=tmp):
+            for name in ("", ".", "..", "/outside", "a/b", "two words", "x" * 64):
+                with self.assertRaises(zen.ZenError):
+                    zen._named_profile(name)
+            profile = zen._named_profile("shop.example")
+            self.assertEqual(profile.stat().st_mode & 0o777, 0o700)
+            (profile.parent / "link").symlink_to(profile)
+            with self.assertRaises(zen.ZenError):
+                zen._named_profile("link")
+            profile.chmod(0o755)
+            with self.assertRaises(zen.ZenError):
+                zen._named_profile("shop.example")
+
+
 class UrlTests(unittest.TestCase):
     def test_printed_urls_drop_credentials_query_values_and_fragments(self):
         cases = {

@@ -449,6 +449,26 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(wait_for(lambda: not zen_pids(session.state / "profile") and not sway_pids(session.state),
                                   timeout=10), True)
 
+    def test_named_profile_survives_restart_and_stays_separate(self):
+        with mock.patch.dict(os.environ, XDG_STATE_HOME=str(ROOT / "private")):
+            first = _Session(profile_name="store", headless=True)
+            try:
+                first.ok("open", url("/setcookie"))
+                with self.assertRaises(zen.ZenError) as busy:
+                    _Session(profile_name="store", headless=True)
+                self.assertEqual(busy.exception.reason, "profile_busy")
+                self.assertFalse(first.ok("stop")["profile_deleted"])
+                self.assertFalse(first.state.exists())
+            finally:
+                first.stop()
+            for name, expected in [("store", "names:sid"), ("mail", "names:none"), (None, "names:none")]:
+                session = _Session(profile_name=name, headless=True)
+                try:
+                    session.ok("open", url("/cookie"))
+                    self.assertEqual(session.ok("text", "--selector", "#names")["text"], expected)
+                finally:
+                    session.stop()
+
     def test_stop_deletes_the_profile(self):
         session = _Session()
         session.ok("screenshot")

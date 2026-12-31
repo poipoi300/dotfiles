@@ -14,11 +14,11 @@ binaries = ["zen-bin"]
 
 Details: `~/.agents/apps/zen-browser/REFERENCE.md`.
 
-One private Zen window per task, on an invisible screen of its own (`start --headless`: no window at all). Set `ZEN_RUN_DIR` in each shell call to the session's own new folder, such as one in the task's scratch folder.
+For account work, reuse the agent profile named after the app playbook (otherwise the site’s main domain). Add a stable account alias for multiple accounts. Never use emails or IDs. All agents on this machine share these profiles, one run per profile at a time. If busy, wait for the owner to finish. Use a fresh ZEN_RUN_DIR per run. Use plain `zen start` for disposable tests.
 
 ```sh
 export ZEN_RUN_DIR=NEW_FOLDER
-zen start --domain example.com      # brings the user's sign-in for that site; repeat --domain for more
+zen start --profile example.com    # reuse Zen’s persistent site data, even with --headless
 zen open URL && zen text            # go to a page and read it; one part: --selector CSS
 zen inputs                          # forms, fields and buttons, with their selectors
 zen type CSS TEXT && zen click CSS  # never a password: the text passes through you
@@ -30,7 +30,5 @@ zen screenshot                      # saved in screenshots/; the site's download
 zen stop                            # stops the browser and prunes zen.log and screenshots/ (--keep-artifacts keeps them)
 ```
 
-- **Signed out after `start --domain`?** Use `fill`, with the id from `vw list --url URL`. If the site asks for the email first, `type` it and go on, then `fill` the password page.
-- **A texted code or a passkey** is the user's: ask them to sign in to the site in their own Zen and start again (once `zen put` lands, SMS codes will go via `request_secret` `delivery: "file"`). If they can't, look for the same facts elsewhere, such as the site's mails.
-- **After a `fill` timeout**, check the page before retrying: the form may have been submitted.
-- Sites that rotate their session cookie can sign the user's own browser out.
+- Check sign-in before filling. Use the matching item from `vw list --url URL`. After a timeout, check the page before retrying. Let the user complete any required verification privately.
+- Keep named profiles separate from desktop cookie imports. A site can still expire a login. Stop the run normally so Zen saves its data.

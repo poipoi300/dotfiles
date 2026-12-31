@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Private Zen for agents: one throwaway GUI browser per run in a private Sway compositor, driven over WebDriver BiDi.
 
-``start`` launches Zen in a fresh 0700 profile inside a private headless Sway compositor (or
+``start`` launches Zen in a disposable or named 0700 profile inside a private headless Sway compositor (or
 ``--headless`` without Sway) with a private runtime directory, copies only the cookies of the
 domains it is given, and leaves a supervisor holding the browser's only BiDi session. The other
 commands ask that supervisor to open pages, read text, list form controls, click, type, select,
@@ -530,6 +530,24 @@ def allowed_navigation(url: object) -> bool:
 # --- Session state directories ----------------------------------------------------------------
 
 
+def _named_profile(name: str) -> Path:
+    """Return a private agent-owned directory, separate from desktop Zen."""
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", name):
+        raise ZenError("invalid_profile", "Use a short lowercase app name starting with a letter or digit.")
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    if not base.is_absolute():
+        raise ZenError("unsafe_state_dir", "The state path must be absolute.")
+    root = base / "zen-agent-profiles"
+    if _inside_git_repo(root / name):
+        raise ZenError("unsafe_state_dir", "Agent profiles must be outside version control.")
+    for directory in (root, root / name):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ZenError("unsafe_state_dir", "Agent profiles must be private directories owned by this user.")
+    return root / name
+
+
 def state_parent(base: Path | None = None) -> Path:
     """The per-user directory holding every session's private state; created 0700, checked."""
     parent = Path(tempfile.gettempdir() if base is None else base) / f"zen-agent-{os.getuid()}"
@@ -811,6 +829,9 @@ class _Supervisor:
         self.domains = [validate_domain(domain) for domain in config["domains"]]
         self.excluded_hosts = tuple(str(h).lower() for h in (config.get("excluded_hosts") or ()))
         self.container = _normalize_container(config.get("container"))
+        self.profile_name = config.get("profile_name")
+        self.saved_profile: Path | None = None
+        self.profile_lock: int | None = None
         self.source = Path(str(config["source_profile"])) if config.get("source_profile") else None
         self.cap = int(config["cap_bytes"])
         self.idle = float(config["idle_seconds"])
@@ -849,7 +870,7 @@ class _Supervisor:
             command.insert(1, "--headless")
         if self._policies_masked():
             # Mask /etc/zen/policies so system-policy extensions (Violentmonkey, yt-dlp, etc.)
-            # are never downloaded into throwaway agent profiles.
+            # are never downloaded into agent profiles.
             return [str(self.bwrap_binary), "--die-with-parent", "--dev-bind", "/", "/",
                     "--tmpfs", str(ZEN_POLICIES_DIR), "--", *command]
         return command
@@ -874,6 +895,17 @@ class _Supervisor:
             os.mkdir(self.state / name, 0o700)
         (self.state / "alsa.conf").write_text(ALSA_CONFIG)
         profile = self.state / "profile"
+        if self.profile_name is not None:
+            if self.domains or self.source or self.container is not None:
+                raise ZenError("profile_conflict", "Named profiles cannot import desktop browser state.")
+            profile = _named_profile(self.profile_name)
+            self.profile_lock = os.open(profile, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(self.profile_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ZenError("profile_busy", "This app profile is already open. Wait until it closes.") from None
+            self.saved_profile = profile
+            (profile / "WebDriverBiDiServer.json").unlink(missing_ok=True)
         downloads = self.run_dir / "downloads"
         os.makedirs(downloads, 0o700, exist_ok=True)
         if self.domains:
@@ -921,6 +953,8 @@ class _Supervisor:
             "idle_minutes": self.idle / 60, "max_minutes": self.lifetime / 60,
             "policies_masked": self._policies_masked(),
         }
+        if self.saved_profile is not None:
+            report["profile"] = self.profile_name
         if self.ambiguous_containers:
             report["ambiguous_containers"] = self.ambiguous_containers
         return report
@@ -1017,8 +1051,11 @@ class _Supervisor:
             time.sleep(0.02)
         raise ZenError("start_failed", "Zen didn't start its WebDriver BiDi server. See zen.log in the run directory.")
 
+    def _state_size(self) -> int:
+        return _tree_size(self.state) + (_tree_size(self.saved_profile) if self.saved_profile else 0)
+
     def _over_cap(self) -> bool:
-        return _tree_size(self.run_dir) > self.cap or _tree_size(self.state) > STATE_CAP
+        return _tree_size(self.run_dir) > self.cap or self._state_size() > STATE_CAP
 
     def _watch_size(self) -> None:
         while not self._stopping.is_set() and self.state is not None:
@@ -1065,6 +1102,11 @@ class _Supervisor:
             self.listener.close()
         # Zen goes first: a BiDi session ends when its connection closes, and a live browser
         # without a session would take a new one from any local user.
+        if self.saved_profile is not None and self.session is not None and self.proc is not None:
+            # Let Zen flush its own persistent site data before process teardown.
+            with contextlib.suppress(Exception):
+                self.session.command("browser.close", {}, timeout=4.0)
+            _wait_zombie(self.proc, 4.0)
         self._stop_group(self.proc)
         if self.session is not None:
             try:
@@ -1077,6 +1119,9 @@ class _Supervisor:
         if self.state is not None:
             shutil.rmtree(self.state, ignore_errors=True)
             profile_deleted = not self.state.exists()
+        if self.profile_lock is not None:
+            os.close(self.profile_lock)
+            profile_deleted = False
         if self.lock is not None:
             os.close(self.lock)
         if reason == "stopped" and not self.keep_artifacts:
@@ -1197,7 +1242,7 @@ class _Supervisor:
     def _op_status(self, request: dict) -> dict:
         return {"ok": True, "context": self.context, "age_seconds": round(time.monotonic() - self.started),
                 "run_dir_bytes": _tree_size(self.run_dir), "cap_bytes": self.cap,
-                "state_bytes": _tree_size(self.state), "state_cap_bytes": STATE_CAP}
+                "state_bytes": self._state_size(), "state_cap_bytes": STATE_CAP}
 
     def _op_contexts(self, request: dict) -> dict:
         return {"ok": True, "contexts": [
@@ -1560,10 +1605,12 @@ def start_session(
     run_dir: Path, *, domains: Iterable[str] = (), source_profile: Path | None = None, cap_mb: int = CAP_MB[1],
     idle_seconds: float = IDLE_MINUTES[1] * 60, max_seconds: float = MAX_MINUTES[1] * 60,
     zen_binary: Path = ZEN_BINARY, sway_binary: Path = SWAY_BINARY, bwrap_binary: Path = BWRAP_BINARY,
-    headless: bool = False, container: str | None = None,
+    headless: bool = False, container: str | None = None, profile_name: str | None = None,
     environ: Mapping[str, str] = os.environ,
 ) -> dict:
     """Start a session's supervisor in the background and return its readiness report."""
+    if profile_name is not None and (domains or source_profile is not None or container is not None):
+        raise ZenError("profile_conflict", "Named profiles cannot import desktop browser state.")
     kept = sorted({validate_domain(domain) for domain in domains})
     chosen_container = _normalize_container(container)
     excluded_hosts: list[str] = []
@@ -1579,7 +1626,7 @@ def start_session(
               "container": chosen_container, "source_profile": str(source) if source else None,
               "cap_bytes": cap_mb * MiB, "idle_seconds": idle_seconds, "max_seconds": max_seconds,
               "zen_binary": str(zen_binary), "sway_binary": str(sway_binary), "bwrap_binary": str(bwrap_binary),
-              "headless": headless}
+              "headless": headless, "profile_name": profile_name}
     proc = subprocess.Popen(_daemon_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True, cwd="/")
     proc.stdin.write(json.dumps(config).encode())
@@ -1669,6 +1716,7 @@ def _build_parser() -> _SilentArgumentParser:
     start = command("start", "Start a private GUI Zen (in private Sway) in a new or empty run directory.", context=False)
     start.add_argument("--domain", action="append", default=[],
                        help="Copy the user's cookies for this registrable domain and its subdomains. Repeatable.")
+    start.add_argument("--profile", dest="profile_name", help="Reuse this private agent profile across restarts.")
     start.add_argument("--source-profile", help="Zen profile to copy cookies from (default: Zen's default profile).")
     start.add_argument("--container", help="Pin cookie copy to one Zen container: 'default' or a container id.")
     start.add_argument("--cap-mb", type=_bounded(int, CAP_MB[0], CAP_MB[2]), default=CAP_MB[1],
@@ -1679,7 +1727,7 @@ def _build_parser() -> _SilentArgumentParser:
                        help=f"Stop after this long in all (default {MAX_MINUTES[1]}).")
     start.add_argument("--headless", action="store_true",
                        help="Run Zen with --headless instead of a private Sway compositor.")
-    stopping = command("stop", "Stop the session, delete its profile, and prune logs and screenshots.", context=False)
+    stopping = command("stop", "Stop the session, delete disposable state, and prune logs and screenshots.", context=False)
     stopping.add_argument("--keep-artifacts", action="store_true",
                           help="Keep zen.log and screenshots/ after stopping.")
     command("status", "Report the session's age and size.", context=False)
@@ -1728,7 +1776,7 @@ def _run(args: argparse.Namespace) -> dict:
     if args.command == "start":
         return start_session(run_dir, domains=args.domain, source_profile=args.source_profile, cap_mb=args.cap_mb,
                              idle_seconds=args.idle_minutes * 60, max_seconds=args.max_minutes * 60,
-                             headless=args.headless, container=args.container)
+                             headless=args.headless, container=args.container, profile_name=args.profile_name)
     if args.command == "fill":
         return fill(run_dir, args.item, (args.form, args.user_selector, args.password_selector, args.submit),
                     context=args.context)

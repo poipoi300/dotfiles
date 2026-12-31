@@ -14,7 +14,7 @@ domains = ["amazon.ca", "www.amazon.ca", "amazon.com", "www.amazon.com"]
 
 ```sh
 export ZEN_RUN_DIR=NEW_FOLDER
-zen start --domain amazon.ca          # amazon.com is a separate store with its own cookies
+zen start --profile amazon.ca          # amazon.com is a separate store with its own cookies
 zen open 'https://www.amazon.ca/your-orders/search?search=WORDS' && zen text    # WORDS url-encoded
 # Landed on /ap/signin: not signed in to Amazon in Zen. USER and ITEM_ID come from `vw list --url https://www.amazon.ca`.
 zen type '#ap_email_login' USER && zen click '#ap_login_form input[type="submit"]' && zen wait --selector '#ap_password'
