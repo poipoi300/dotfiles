@@ -98,7 +98,7 @@ _CHECK_LOGIN_FORM = r"""
             !(user instanceof HTMLInputElement) || !["text", "email"].includes(user.type) ||
             !(password instanceof HTMLInputElement) || password.type !== "password" ||
             !(submit instanceof HTMLButtonElement || submit instanceof HTMLInputElement) ||
-            submit.type !== "submit" ||
+            (submit.type !== "submit" && !(submit instanceof HTMLInputElement && submit.type === "image")) ||
             [user, password, submit].some(control => control.form !== form)) return false;
 
         // Named inputs can shadow form.action, form.method, and form.getAttribute.

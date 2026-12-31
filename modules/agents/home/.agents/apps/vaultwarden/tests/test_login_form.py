@@ -103,6 +103,7 @@ class ChromiumFixtureTests(unittest.TestCase):
     def test_effective_form_destination_method_and_ownership(self):
         cases = (
             ("ordinary POST", FORM, True),
+            ("image submit", FORM.replace('<button id="submit" type="submit">Continue</button>', '<input id="submit" type="image">'), True),
             ("clobbering names", FORM.replace("<input id=\"user\">", """
                 <input id="user" name="action"><input name="method"><input name="getAttribute">
             """), True),
@@ -157,6 +158,19 @@ class ChromiumFixtureTests(unittest.TestCase):
                         selectors=SELECTORS, evaluate=page.main_frame.evaluate,
                     ), accepted)
                     self.assertEqual(requests, [("GET", LOGIN)])
+
+            fixtures[LOGIN] = FORM.replace(
+                '<button id="submit" type="submit">Continue</button>', '<input id="submit" type="image">',
+            )
+            page.goto(LOGIN, timeout=5_000)
+            with page.expect_request("https://login.example.test/session", timeout=5_000) as submitted:
+                self.assertTrue(page.evaluate(vw.FILL_LOGIN_FORM, {
+                    "origin": "https://login.example.test", "url": LOGIN, "selectors": SELECTORS,
+                    "username": "demo", "password": "synthetic",
+                }))
+            self.assertEqual(submitted.value.method, "POST")
+            page.close()
+            page = context.new_page()
 
             for frame_url, sandbox, accepted in ((FRAME, "", True), (OUTSIDE, "", False), (FRAME, "sandbox", False)):
                 with self.subTest(frame_url=frame_url, sandbox=sandbox):
