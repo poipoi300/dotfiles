@@ -3,6 +3,6 @@ category    = "apps"
 requires    = []
 
 [packages]
-pacman = ["yt-dlp", "yt-dlp-ejs", "python"]
+pacman = ["gallery-dl", "yt-dlp", "yt-dlp-ejs", "python"]
 aur    = ["zen-browser-bin"]
 local  = ["yt-dlp-firefox-host"]
