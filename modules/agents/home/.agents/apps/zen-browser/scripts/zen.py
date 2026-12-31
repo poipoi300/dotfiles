@@ -1260,6 +1260,28 @@ class _Supervisor:
             self.session.command("input.releaseActions", {"context": context})
         return {"ok": True, "context": context}
 
+    def _op_upload(self, request: dict) -> dict:
+        context, url = self._resolve(request)
+        origin = request.get("origin")
+        path = request.get("path")
+        if (not isinstance(origin, str) or not origin.startswith("https://")
+                or origin != "https://" + urlsplit(url).netloc or not url.startswith(origin + "/")):
+            raise ZenError("wrong_origin", "The upload page does not match the requested HTTPS origin.")
+        if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_file():
+            raise ZenError("invalid_file", "Supply the absolute path of one regular file.")
+        node = self._call(context, """(selector, origin) => {
+            if (window.top !== window || location.origin !== origin) return null;
+            const nodes = document.querySelectorAll(selector);
+            const field = nodes[0];
+            return nodes.length === 1 && field instanceof HTMLInputElement &&
+                field.type === "file" && !field.matches(":disabled") ? field : null;
+        }""", _selector(request), origin)
+        if not isinstance(node, dict) or "node" not in node:
+            raise ZenError("not_found", "Select one enabled file input on the requested site.")
+        self.session.command("input.setFiles", {"context": context, "element": {"sharedId": node["node"]},
+                                                "files": [path]})
+        return {"ok": True, "context": context}
+
     def _op_type(self, request: dict) -> dict:
         context, _ = self._resolve(request)
         text = request.get("text")
@@ -1347,7 +1369,7 @@ class _Supervisor:
 
     _OPS: dict[str, Callable[[_Supervisor, dict], dict]] = {
         "stop": _op_stop, "status": _op_status, "contexts": _op_contexts, "open": _op_open, "page": _op_page,
-        "text": _op_text, "inputs": _op_inputs, "click": _op_click, "type": _op_type, "select": _op_select,
+        "text": _op_text, "inputs": _op_inputs, "click": _op_click, "upload": _op_upload, "type": _op_type, "select": _op_select,
         "wait": _op_wait, "screenshot": _op_screenshot, "fill": _op_fill,
     }
 
@@ -1670,6 +1692,10 @@ def _build_parser() -> _SilentArgumentParser:
     command("inputs", "List forms, inputs and buttons with selectors, without their values.")
     clicking = command("click", "Click the one element matching a CSS selector, as a user would.")
     clicking.add_argument("selector")
+    upload = command("upload", "Attach one local file to an HTTPS page by exact origin.")
+    upload.add_argument("selector")
+    upload.add_argument("path")
+    upload.add_argument("--origin", required=True)
     typing = command("type", "Set a text field's value. Not for secrets: use fill for logins.")
     typing.add_argument("selector")
     typing.add_argument("text")
@@ -1709,7 +1735,7 @@ def _run(args: argparse.Namespace) -> dict:
     if args.command == "open" and not allowed_navigation(args.url):
         raise ZenError("url_not_allowed", "Only http, https and about:blank addresses can be opened.")
     payload: dict[str, object] = {"op": args.command}
-    for name in ("context", "url", "selector", "text", "value", "url_prefix", "timeout", "max_chars"):
+    for name in ("context", "url", "path", "origin", "selector", "text", "value", "url_prefix", "timeout", "max_chars"):
         if getattr(args, name, None) is not None:
             payload[name] = getattr(args, name)
     if args.command == "stop" and args.keep_artifacts:

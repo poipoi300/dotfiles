@@ -418,6 +418,26 @@ class LaunchSettingsTests(unittest.TestCase):
         self.assertNotIn("hw", zen.ALSA_CONFIG.replace("!default", ""))
 
 
+class UploadTests(unittest.TestCase):
+    def test_attach_one_document_on_expected_origin(self):
+        sup = mock.Mock()
+        sup._resolve.return_value = ("tab", "https://campus.example.test/course")
+        sup._call.return_value = {"node": "field"}
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = Path(tmp) / "dummy.docx"
+            doc.write_bytes(b"dummy")
+            req = dict(path=str(doc), selector="input[type=file]", origin="https://campus.example.test")
+            for bad in [dict(origin="https://other.example.test"), dict(path=tmp)]:
+                with self.assertRaises(zen.ZenError):
+                    zen._Supervisor._op_upload(sup, req | bad)
+            sup.session.command.assert_not_called()
+            result = zen._Supervisor._op_upload(sup, req)
+            self.assertEqual(result, {"ok": True, "context": "tab"})
+            sup.session.command.assert_called_once_with("input.setFiles", {
+                "context": "tab", "element": {"sharedId": "field"}, "files": [str(doc)],
+            })
+
+
 class UrlTests(unittest.TestCase):
     def test_printed_urls_drop_credentials_query_values_and_fragments(self):
         cases = {
