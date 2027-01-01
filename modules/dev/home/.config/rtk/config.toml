@@ -34,7 +34,8 @@ consent_given = false
 consent_date = "2026-06-24T13:54:13.336250500+00:00"
 
 [hooks]
-exclude_commands = ["ls"]
+# ^nx: the filter for the Nx build tool also takes any word with /nx- in it, and turns `A=/b/nx-c` into `rtk A=/b/nx-c`.
+exclude_commands = ["ls", "^nx"]
 transparent_prefixes = []
 
 [limits]
