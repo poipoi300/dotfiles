@@ -1,13 +1,14 @@
 ---
-name: sloptesting
+name: long-task-alignment
 description: Use when coordinating delegates over hours or days; when about to add a gate nobody asked for, start another review round, rerun a full suite, ask the user for a go-ahead, or write a rules, status or plan file during such work; and when the user says "sloptesting" or "idiocracy loop", asks again for a build, or complains that checks, reviews, rules or questions slow the work down. Not for a single long job such as a training run.
 ---
 
-# Sloptesting
+# Long task alignment
 
-Sloptesting is testing, reviewing, gating or note-keeping that cannot change
-what the user gets. It passes for diligence because its findings are true. They
-are about the harness, the gate, the plan or the previous fix.
+What pulls a long task away from the user is **sloptesting**: testing, reviewing,
+gating or note-keeping that cannot change what they get. It passes for diligence
+because its findings are true. They are about the harness, the gate, the plan or
+the previous fix.
 
 Left alone it becomes an **idiocracy loop**:
 
@@ -28,17 +29,17 @@ matters is (section 3).
 The coordinator is the thread that talks to the user. It does this before
 handing out work. Delegates do not.
 
-In T3, look in `list_scheduled_tasks` for a "Sloptesting check" on this thread.
-If there is one that is disabled, enable it. If there is none, call
+In T3, look in `list_scheduled_tasks` for this check on this thread. If there is
+one, enable it and give it the title and prompt below. If there is none, call
 `schedule_task` with exactly this:
 
 ```json
 {
-  "title": "Sloptesting check",
+  "title": "Long task alignment check",
   "bindToCurrentThread": true,
   "sendMode": "auto",
   "schedule": {"type": "interval", "everyMs": 1800000},
-  "prompt": "Load the sloptesting skill and run its check (section 2) on the live state. Start from the user's own messages in this thread."
+  "prompt": "Load the long-task-alignment skill and run its check (section 2) on the live state. Start from the user's own messages in this thread."
 }
 ```
 
@@ -64,7 +65,7 @@ Read the live state, not notes or a summary:
 - what the user wrote, and what of it still holds. In T3 this prints their words
   without the agents' messages. Read all of it after a compaction, and the last
   hour otherwise (`--hours 1`):
-  `python3 -I -B ~/.agents/skills/sloptesting/scripts/user_messages.py`
+  `python3 -I -B ~/.agents/skills/long-task-alignment/scripts/user_messages.py`
 - what they have now: the default branch, the installed build.
 - what is running, and whether it has moved.
 

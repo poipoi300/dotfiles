@@ -14,7 +14,7 @@ This skill composes with:
 
 - `AGENTS.md` for live model routing (`budget.py --route`), quota pace, and GUI/audio isolation.
 - [sol-loop](../sol-loop/SKILL.md) and [agent-roles](../agent-roles/SKILL.md) for the single coordinator-owned cross-family review loop (budget, ledger, severities).
-- [sloptesting](../sloptesting/SKILL.md) for the coordinator's recurring check, and for which tests, reviews and gates are worth running.
+- [long-task-alignment](../long-task-alignment/SKILL.md) for the coordinator's recurring check, and for which tests, reviews and gates are worth running.
 - [vcs](../vcs/SKILL.md) for commits, PRs, and PR babysitting.
 - [full-send](../full-send/SKILL.md) for the merge gate when the user authorized autonomous merging.
 
@@ -181,7 +181,7 @@ double-review by letting builders run same-family review subagents first. (Per-i
    the handoff brief if cold/large), and re-run slow gates through
    `gate_runner.py`.
 5. Stop at `APPROVE` (or nits-only). Another round needs a named failure it could
-   catch ([sloptesting](../sloptesting/SKILL.md)), within the risk-matched budget in
+   catch ([long-task-alignment](../long-task-alignment/SKILL.md)), within the risk-matched budget in
    `agent-roles` (0 for private experiments, 1 for routine changes, up to 3 for
    core features/laws, 5 only for security/auth/data-loss/concurrency/core laws
    with live evidence), then file/update and merge per [vcs](../vcs/SKILL.md).
@@ -190,7 +190,7 @@ double-review by letting builders run same-family review subagents first. (Per-i
    `blocker` or `should` you cannot settle parks the PR. Put that finding to the
    user, not a request for another round, and continue the independent waves.
 
-## 5. Monitoring long batches (zero-token watchdog + sloptesting check)
+## 5. Monitoring long batches (zero-token watchdog + alignment check)
 
 Never schedule an LLM turn every few minutes to poll RAM or disk. Split
 monitoring into two tiers:
@@ -220,7 +220,7 @@ python3 -I -B ~/.agents/skills/orchestration/scripts/resource_watch.py watch \
 
 ### B. The coordinator's recurring check
 
-Load the [sloptesting](../sloptesting/SKILL.md) skill and schedule its check
+Load the [long-task-alignment](../long-task-alignment/SKILL.md) skill and schedule its check
 before the first wave. It is the only recurring LLM turn of a batch. While
 builders run, look at the host in the same turn:
 

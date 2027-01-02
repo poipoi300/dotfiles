@@ -26,7 +26,7 @@ Every project uses forge for its gates, CI, working rules and GitHub search
 metadata. Load the `forge` skill whenever you create a project or change any of
 those in an existing one; this skill does not repeat its contents.
 
-## Load the sloptesting skill too
+## Load the long-task-alignment skill too
 
 It decides which tests, reviews and gates a project gets, and schedules the check
 that keeps a long-running coordinator on what the user wants. Load it before
