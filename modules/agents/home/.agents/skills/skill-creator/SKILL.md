@@ -172,4 +172,5 @@ Before shipping any skill with a new or edited `description`, test it against **
 - [ ] All bundled script unit tests pass (using temporary directories only; zero dirty repo artifacts).
 - [ ] Every relative Markdown link in the skill card and its `references/` resolves to an existing file.
 - [ ] Appropriate testing mode (A, B, or C) + trigger check completed for the skill's risk level.
+- [ ] The message that reports a new skill quotes its `description` in full, word for word, so the user sees when it will load.
 - [ ] For dotfiles-managed skills: follow `system-changes` (`arcus plan` -> `arcus apply -y < /dev/null` -> `python3 -I -B ~/.agents/launch.py sync` -> `python3 -I -B ~/.agents/sync.py check`), update `modules/agents/home/.agents/tests/test_portable_content.py` and READMEs when adding/renaming a shared skill, and verify discovery in a fresh provider session.
