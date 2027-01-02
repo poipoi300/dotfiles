@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sqlite3
 import sys
+import textwrap
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 QUERY = """
 SELECT created_at, json_extract(payload_json, '$.text')
@@ -22,6 +25,7 @@ WHERE thread_id = ? AND role = 'user'
   AND created_at >= ?
 ORDER BY created_at, message_id
 """
+T3_LINK = re.compile(r"\[([^\]]*)\]\((t3-[a-z]+://[^)\s]*)\)")
 
 
 def state_db() -> Path:
@@ -31,11 +35,21 @@ def state_db() -> Path:
     return Path(t3_home).expanduser() / "userdata/statev2.sqlite"
 
 
+def readable(link: re.Match[str]) -> str:
+    """Show a T3 link as its label, or as the quote and the comment the user left on it."""
+    label, url = link.groups()
+    if not url.startswith("t3-citation:"):
+        return f"[{label}]"
+    fields = parse_qs(urlsplit(url).query)
+    quote = textwrap.shorten(fields.get("text", [label])[0], 160, placeholder=" …")
+    return f"> {quote}\n{fields.get('comment', [''])[0]}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID", ""), help="default: this thread")
     parser.add_argument("--hours", type=float, help="only the last HOURS (default: all)")
-    parser.add_argument("--max-chars", type=int, default=600, help="cut each message here (default: 600)")
+    parser.add_argument("--max-chars", type=int, default=2000, help="cut each message here (default: 2000)")
     args = parser.parse_args()
     if not args.thread:
         parser.error("no thread: pass --thread or set T3CODE_THREAD_ID")
@@ -56,7 +70,7 @@ def main() -> int:
 
     for created_at, text in rows:
         when = datetime.fromisoformat(created_at).astimezone()
-        text = (text or "").strip()
+        text = T3_LINK.sub(readable, text or "").strip()
         cut = f" [+{len(text) - args.max_chars} characters]" if len(text) > args.max_chars else ""
         print(f"## {when:%a %d %b %H:%M}\n{text[: args.max_chars]}{cut}\n")
     window = f" in the last {args.hours:g} h" if args.hours is not None else ""

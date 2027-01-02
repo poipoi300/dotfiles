@@ -28,7 +28,7 @@ class UserMessagesTests(unittest.TestCase):
             ("mine", "user", "user", 30, "batch the restarts"),
             ("mine", "user", "agent", 2, "HOLD: needs the owner's approval"),
             ("mine", "assistant", "agent", 2, "All gates are green"),
-            ("mine", "user", "user", 0.1, "where is my build? " + "x" * 700),
+            ("mine", "user", "user", 0.1, "where is my build? " + "x" * 2100),
             ("other", "user", "user", 0.1, "another thread"),
         )):
             at = (now - timedelta(hours=age)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
@@ -56,6 +56,20 @@ class UserMessagesTests(unittest.TestCase):
         out = self.run_script("--hours", "1").stdout
         self.assertNotIn("batch the restarts", out)
         self.assertIn("[+119 characters]", out)
+
+    def test_a_comment_on_a_quote_reads_as_the_user_wrote_it(self) -> None:
+        link = "t3-citation://v1/env/other/" + "m" * 700 + "?text=All+gates%0Aare+green&comment=I+don%27t+care+%28ship+it%29"
+        text = f"[Assistant quote]({link}) \n\nlook at [Phone thread](t3-context://v1/thread?id={'i' * 700}) too"
+        conn = sqlite3.connect(self.state / "statev2.sqlite")
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('q', 'other', 'user', ?, ?)",
+            ("2027-01-02T00:00:00.000Z", json.dumps({"createdBy": "user", "text": text})),
+        )
+        conn.commit()
+        conn.close()
+        out = self.run_script("--thread", "other").stdout
+        self.assertIn("> All gates are green\nI don't care (ship it)", out)
+        self.assertIn("look at [Phone thread] too", out)
 
     def test_missing_database_is_an_error_not_an_empty_answer(self) -> None:
         result = self.run_script(state=self.state / "absent")
