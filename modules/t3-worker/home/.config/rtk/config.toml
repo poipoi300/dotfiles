@@ -32,7 +32,8 @@ max_file_size = 1048576
 enabled = false
 
 [hooks]
-exclude_commands = []
+# git diff and git show: a shortened diff looks whole to a reviewer (#64).
+exclude_commands = ['^git (-\S+ |-C \S+ )*(diff|show)\b']
 transparent_prefixes = []
 
 [limits]

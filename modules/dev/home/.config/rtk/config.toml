@@ -35,7 +35,8 @@ consent_date = "2026-06-24T13:54:13.336250500+00:00"
 
 [hooks]
 # ^nx: the filter for the Nx build tool also takes any word with /nx- in it, and turns `A=/b/nx-c` into `rtk A=/b/nx-c`.
-exclude_commands = ["ls", "^nx"]
+# git diff and git show: a shortened diff looks whole to a reviewer (#64).
+exclude_commands = ["ls", "^nx", '^git (-\S+ |-C \S+ )*(diff|show)\b']
 transparent_prefixes = []
 
 [limits]
