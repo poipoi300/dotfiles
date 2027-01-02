@@ -14,6 +14,7 @@ This skill composes with:
 
 - `AGENTS.md` for live model routing (`budget.py --route`), quota pace, and GUI/audio isolation.
 - [sol-loop](../sol-loop/SKILL.md) and [agent-roles](../agent-roles/SKILL.md) for the single coordinator-owned cross-family review loop (budget, ledger, severities).
+- [sloptesting](../sloptesting/SKILL.md) for the coordinator's recurring check, and for which tests, reviews and gates are worth running.
 - [vcs](../vcs/SKILL.md) for commits, PRs, and PR babysitting.
 - [full-send](../full-send/SKILL.md) for the merge gate when the user authorized autonomous merging.
 
@@ -177,18 +178,19 @@ double-review by letting builders run same-family review subagents first. (Per-i
 4. Fix tiny findings (a few obvious lines) directly yourself. For larger fixes,
    dispatch the agreed `R1..RN` findings to the builder (via `t3_thread_send`
    if still warm/small on the same issue, or a fresh worktree fix delegate with
-   the handoff brief if cold/large), re-run slow gates through `gate_runner.py`,
-   then launch the next fresh review round.
-5. Stop at `APPROVE` (or nits-only) within the risk-matched round budget in
+   the handoff brief if cold/large), and re-run slow gates through
+   `gate_runner.py`.
+5. Stop at `APPROVE` (or nits-only). Another round needs a named failure it could
+   catch ([sloptesting](../sloptesting/SKILL.md)), within the risk-matched budget in
    `agent-roles` (0 for private experiments, 1 for routine changes, up to 3 for
    core features/laws, 5 only for security/auth/data-loss/concurrency/core laws
    with live evidence), then file/update and merge per [vcs](../vcs/SKILL.md).
-   **Quarantine stuck PRs:** if any PR hits its cap without `APPROVE`, or shows
-   a rabbit-hole signal (`agent-roles` "Review loops") that an in-scope
-   redesign cannot clear, park that PR and escalate both sides to the user
-   while continuing independent waves.
+   **At the cap, or on a rabbit-hole signal** (`agent-roles` "Review loops"),
+   settle what is open: fix it, veto it with evidence, or cut the part. Only a
+   `blocker` or `should` you cannot settle parks the PR. Put that finding to the
+   user, not a request for another round, and continue the independent waves.
 
-## 5. Monitoring long batches (zero-token watchdog + 30-min audit)
+## 5. Monitoring long batches (zero-token watchdog + sloptesting check)
 
 Never schedule an LLM turn every few minutes to poll RAM or disk. Split
 monitoring into two tiers:
@@ -216,26 +218,21 @@ python3 -I -B ~/.agents/skills/orchestration/scripts/resource_watch.py watch \
   `/dev/shm` or `target/` dirs, verify `snapshot` is green, then restart the
   watchdog if the batch continues.
 
-### B. Periodic efficiency audit (30-min T3 automation)
+### B. The coordinator's recurring check
 
-For multi-hour autonomous batches in T3, register **one** interval automation
-via `schedule_task` (`schedule: {type: "interval", everyMs: 1800000}`,
-`bindToCurrentThread: false`, `freshSession: true`) on a cheap or free model,
-or bound to the orchestrator thread when you want direct wakeups. Keep its
-prompt self-contained:
+Load the [sloptesting](../sloptesting/SKILL.md) skill and schedule its check
+before the first wave. It is the only recurring LLM turn of a batch. While
+builders run, look at the host in the same turn:
 
-1. Run `python3 -I -B ~/.agents/skills/orchestration/scripts/resource_watch.py snapshot --path <repo> --stale-minutes 20 [--parent-thread <orchestrator-thread-id>]`.
-2. Check open PR backlog (`gh pr list --state open`), overlapping changed files
-   across active worktrees (`git worktree list`), and scratch/cache disk growth.
-3. Every ~60 min (or at each milestone), **re-read the user's original verbatim
-   brief** and check what actually improved in the shipped build that the user
-   would notice.
-4. Report **only concrete anomalies**: builders stalled >20 min, work unmerged
-   >60 min, private `.cache`/scratch repo clones or >20 GiB scratch growth,
-   review dispatches exceeding 40% of recent subagents, runaway review loops
-   (`>= 4` rounds), high-turn builders (`>= 5` runs), oversized diffs (`> 5k`
-   lines), overlapping hot-file edits, orphaned worktrees, or tightening
-   RAM/disk headroom. Reply in one line if everything is healthy.
+```sh
+python3 -I -B ~/.agents/skills/orchestration/scripts/resource_watch.py snapshot \
+  --path <repo> --stale-minutes 20 --parent-thread <orchestrator-thread-id>
+```
+
+Act on what it shows: look at the thread, process and log of a builder it calls
+stalled and replace it if nothing moves, hold new launches while memory
+or disk is tight, and clean up worktrees and scratch copies that this batch made
+and no longer uses.
 
 Cross-thread handoffs and status updates lead with **user-visible outcomes and
 what shipped**—never broadcast internal patch hashes or private `.cache` paths
