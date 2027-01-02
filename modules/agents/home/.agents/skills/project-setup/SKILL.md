@@ -26,6 +26,13 @@ Every project uses forge for its gates, CI, working rules and GitHub search
 metadata. Load the `forge` skill whenever you create a project or change any of
 those in an existing one; this skill does not repeat its contents.
 
+## Load the sloptesting skill too
+
+It decides which tests, reviews and gates a project gets, and schedules the check
+that keeps a long-running coordinator on what the user wants. Load it before
+choosing how changes are verified and delivered, and schedule the check before
+the first delegate starts.
+
 ## Route to language & concern references
 
 Load only the reference file(s) the current project needs (one or more):
