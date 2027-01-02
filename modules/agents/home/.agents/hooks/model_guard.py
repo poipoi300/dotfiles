@@ -1838,7 +1838,7 @@ def _check_thread_send(payload: dict, home: Path | None = None) -> dict | None:
                 return _deny(
                     f"Delegated builder thread already has {completed_runs} completed runs (cap {run_cap}). "
                     "Continuing to pump a bloated builder transcript degrades quality and wastes context. "
-                    "Apply small edits directly, quarantine and escalate the PR to the user, or start a fresh "
+                    "Apply small edits directly, or start a fresh "
                     "worktree fix delegate with a concise handoff (or start the message with "
                     "[extend-builder: <reason>] only if the user explicitly authorized extending)."
                 )
@@ -2967,9 +2967,10 @@ def query_review_rounds(
 
 def _deny_review_cap(reason: str) -> dict:
     return _deny(
-        f"{reason} Stop looping, quarantine this PR, summarize open/disputed findings for the user, "
-        "and wait for explicit user approval. For an approved fresh review, use the caller's "
-        "[extend-review: <reason>] metadata described in the agent-roles skill."
+        f"{reason} Do not ask the user for another round. Settle each open finding yourself: fix it, veto it with "
+        "evidence, or cut the part that keeps breeding findings. Only a blocker or should you cannot settle goes to "
+        "the user, as that finding. If the user asked for more review unprompted, use the [extend-review: <reason>] "
+        "metadata described in the agent-roles skill."
     )
 
 
@@ -3034,7 +3035,7 @@ def _check_native_continuation(
             if turns >= builder_cap:
                 return _deny(
                     f"Native builder subagent {target!r} already has {turns} turns (cap {builder_cap}). "
-                    "Apply small edits directly, quarantine and escalate to the user, or start a fresh "
+                    "Apply small edits directly, or start a fresh "
                     "builder with a concise handoff (or start the message with [extend-builder: <reason>] "
                     "only if the user explicitly authorized extending)."
                 )
