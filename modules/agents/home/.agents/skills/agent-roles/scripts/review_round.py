@@ -279,8 +279,8 @@ def cmd_open(args: argparse.Namespace) -> int:
     if over_cap and not args.allow_over_cap:
         _emit(output)
         print(
-            f"Review round cap ({cap}) exceeded for {loop_key!r}. Stop and get explicit user approval "
-            "before continuing. See agent-roles for supported caller approval metadata.",
+            f"Review round cap ({cap}) exceeded for {loop_key!r}. Settle each open finding yourself and do "
+            "not ask the user for another round. See agent-roles for a round the user asked for.",
             file=sys.stderr,
         )
         return 3

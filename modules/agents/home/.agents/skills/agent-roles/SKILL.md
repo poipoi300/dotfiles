@@ -105,11 +105,11 @@ and keep the generated name and description fields.
   check)—share the open round `r<N>` via `review_round.py seat`.
 - **New revision or intentionally separate follow-up:** call `review_round.py open`
   to advance to `r<N+1>`, even when git HEAD/diff is unchanged.
-- **Approval:** when the helper exits 3, stop and get explicit user approval.
-  With approval, rerun with `--allow-over-cap` and prefix the generated T3
-  `title` or Claude `Agent`/`Task` `description` with
-  `[extend-review: <reason>]`. Use a supported launch path for the extension.
-  If none is available, report the blocked review to the user.
+- **Cap reached:** when the helper exits 3, settle each open finding yourself
+  ("Budget, triage, and stopping"); never ask the user for another round.
+  When the user asked for more review unprompted, rerun with `--allow-over-cap`
+  and prefix the generated T3 `title` or Claude `Agent`/`Task` `description`
+  with `[extend-review: <reason>]`.
 
 ### Budget, triage, and stopping
 
