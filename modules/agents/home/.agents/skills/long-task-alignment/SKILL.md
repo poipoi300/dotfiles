@@ -1,6 +1,6 @@
 ---
 name: long-task-alignment
-description: Use when coordinating delegates over hours or days; when about to add a gate nobody asked for, start another review round, rerun a full suite, ask the user for a go-ahead, or write a rules, status or plan file during such work; and when the user says "sloptesting" or "idiocracy loop", asks again for a build, or complains that checks, reviews, rules or questions slow the work down. Not for a single long job such as a training run.
+description: Use when coordinating delegates over hours or days; when about to add a gate nobody asked for, start another review round, rerun a full suite, ask the user for a go-ahead, or write a rules, status or plan file during such work; and when the user says "sloptesting" or "doom loop", asks again for a build, or complains that checks, reviews, rules or questions slow the work down. Not for a single long job such as a training run.
 ---
 
 # Long task alignment
@@ -10,14 +10,17 @@ gating or note-keeping that cannot change what they get. It passes for diligence
 because its findings are true. They are about the harness, the gate, the plan or
 the previous fix.
 
-Left alone it becomes an **idiocracy loop**:
+Left alone it becomes a **doom loop** in which every step succeeds:
 
 1. A delegate or reviewer adds a caution to be safe: "hold until the owner confirms".
 2. The coordinator copies it into a brief, a script or a note.
 3. The next delegate takes it for the user's condition and builds a check for it.
 4. A reviewer finds real bugs in that check. Another round starts.
 
-Corrections do not end it. They get saved as one more rule, the context
+The other doom loop, where a fix keeps failing on the same obstacle, is for
+`systematic-debugging`.
+
+Corrections do not end this one. They get saved as one more rule, the context
 compacts, and the habit is back within minutes or hours. So the coordinator
 checks itself on a schedule, and each check changes the work, not the notes.
 

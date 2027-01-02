@@ -48,7 +48,7 @@ Before finalizing "Handled", call list_thread_pull_requests(threadId, states=["o
 list_thread_issues takes no `environmentId`. If Environment is not "local", skip that call, leave open_issue_count at 0, and put "issues unchecked" in one_liner; the skip does not count as a failed call.
 
 DOOM LOOP
-Use "suspected" only with a quoted goal and at least 2 quoted attempts that hit the same obstacle without getting closer. Otherwise use "none" and leave the evidence empty. You cannot confirm a loop. Test red/green cycles, review rounds, PR/CI watches, and scheduled checks are not doom loops.
+Use "suspected" only with a quoted goal and at least 2 quoted attempts that hit the same obstacle without getting closer, or that succeeded at checks, reviews or rules of the agents' own making and brought the goal no closer. Otherwise use "none" and leave the evidence empty. You cannot confirm a loop. Test red/green cycles and review rounds on what the user asked for, PR/CI watches, and scheduled checks are not doom loops.
 
 FRICTION (one type, with a quote; otherwise "none")
 repeated_failure: same command or step failed again | missing_tool: needed tool or access was absent | rule_conflict: two instructions or hooks collided | duplicate_work: another thread already did it | misrouted: wrong model, project, or skill | unneeded_output: the user discarded or ignored it | other: none of these fits.
@@ -105,8 +105,8 @@ L1 evidence: <goal_quote, attempt_quotes, closing_quote, last_msg_pos>
 - Read at most 2 slices: view='activity', limit=20, maxCharsPerItem=1500. Take the newest slice first. Aim the second with beforePosition or afterPosition at the earlier attempt that best tests whether anything changed.
 
 Compare attempts by input, action, and result:
-- Doom loop: the same obstacle returns, and the later attempt has no new evidence, narrower cause, or passing check.
-- Productive loop: each round changes a measurable result (TDD red/green, council or review rounds closing findings), or the repetition is intended polling with a trigger and an end condition (active PR/CI watch, scheduled watcher).
+- Doom loop: the same obstacle returns, and the later attempt has no new evidence, narrower cause, or passing check. Or the attempts succeed, at checks, reviews or rules of the agents' own making that cannot change what the user gets.
+- Productive loop: each round changes a measurable result (TDD red/green, council or review rounds closing findings in what the user asked for), or the repetition is intended polling with a trigger and an end condition (active PR/CI watch, scheduled watcher).
 - If 2 slices cannot tell them apart, say so. Do not guess.
 
 Reply with only this JSON object, at most 1,500 characters in total:

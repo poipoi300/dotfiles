@@ -43,7 +43,8 @@ Verdict:      adopt narrowed: "In docs-site, hide idle threads from the report o
 | Evidence | Verdict | Next step |
 |---|---|---|
 | Same obstacle at least twice; no new evidence, narrower cause, or passing check between attempts | Doom loop | `record --confirm-doom-loop <id>`; surface it with goal, attempts, and root cause |
-| Failing test, then fix, then pass; or review rounds that close findings | Productive | `record --clear-doom-loop <id>` |
+| Checks, reviews or rules of the agents' own making that pass or close findings, at least twice, and cannot change what the user gets | Doom loop | `record --confirm-doom-loop <id>`; surface it the same way. The cure is the `long-task-alignment` skill |
+| Failing test, then fix, then pass; or review rounds that close findings in what the user asked for | Productive | `record --clear-doom-loop <id>` |
 | PR/CI watch or scheduled check with a live trigger and an end condition | Productive | `record --clear-doom-loop <id>`; state is `Working or Waiting` |
 | Watch whose trigger is gone or whose deadline passed | Stalled, not a loop | `record --clear-doom-loop <id>`; state is `Blocked`, naming the missing trigger |
 | Forensic result is `indeterminate`, or the thread was not examined | Unproven | Keep `suspected`, do not settle, say what is unknown |
