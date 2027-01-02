@@ -3104,10 +3104,14 @@ def _check_review_round_cap_unit(
         return None
 
     if declared_round is not None and declared_round > cap:
-        return _deny_review_cap(
-            f"Review round {declared_round} exceeds the {cap}-round cap "
-            f"(agent-roles budget: 3 default, {cap} max)."
-        )
+        if _extract_review_round(slug, "", body) is None and re.search(rf"\br{declared_round}\b", title):
+            # Only the title says it, as a lowercase `r10`: that may be a version, so the launch history decides.
+            declared_round = None
+        else:
+            return _deny_review_cap(
+                f"Review round {declared_round} exceeds the {cap}-round cap "
+                f"(agent-roles budget: 3 default, {cap} max)."
+            )
 
     s_num, s_un = _review_rounds_in_statev2(
         home,

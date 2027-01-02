@@ -908,6 +908,27 @@ class ModelGuardTests(unittest.TestCase):
                 })
                 self.assertEqual(out_bad.get("permissionDecision"), "deny", bad_opt)
 
+    def test_version_in_review_title_is_not_a_review_round(self):
+        def review(slug, title, task="Review only."):
+            return self.decide("mcp__t3-code__delegate_task", {
+                "clientRequestId": slug, "title": title, "role": "review",
+                "task": task, "target": {"model": "gpt-6.2-sol"},
+            }).get("permissionDecision")
+
+        ts = "2026-11-28T12:00:00Z"
+        self._seed_statev2([
+            (f"thread:delegated-task:cmd%3Adelegate-task%3Alauncher-review-r{i}", f"Review launcher R{i}",
+             None, "subagent", "completed", None, None, ts, None, "coord-1")
+            for i in range(1, 6)
+        ])
+        with patch.dict(os.environ, {"T3CODE_THREAD_ID": "coord-1"}):
+            self.assertNotEqual(review("phone-r10-review-boot", "Review M2 r10: boot, update"), "deny")
+            self.assertNotEqual(review("phone-vpn-review", "Review release r18: VPN and lock screen"), "deny")
+            self.assertEqual(review("phone-review-r6", "Review phone"), "deny")
+            self.assertEqual(review("launcher-again", "Review launcher r6"), "deny")
+            self.assertEqual(review("auth-fresh", "Review auth R6"), "deny")
+            self.assertEqual(review("auth-fresh", "Review auth r6", "Round 6 review of auth."), "deny")
+
     def test_pending_review_round_counts_toward_cap_while_allowing_parallel_seat_and_failed_retry(self):
         ts = "2026-11-28T12:00:00Z"
         rows = [
